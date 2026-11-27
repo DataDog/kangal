@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -29,7 +30,7 @@ import (
 
 // parseLastCoreHooksPathFromBytes is test-only scaffolding: production parses config via the streaming
 // parseLastCoreHooksPathFromFile. It reimplements only the line-reading loop, reusing the shared
-// production helpers (splitConfigContinuation, coreHooksPathParseState, st.consume, maxConfigLineBytes)
+// production helpers (splitConfigContinuation, coreHooksPathParseState, st.consume)
 // so the [core] hooksPath state machine under test is exactly the one production uses.
 func parseLastCoreHooksPathFromBytes(data []byte) (raw string, defined bool, configError bool) {
 	var st coreHooksPathParseState
@@ -41,12 +42,6 @@ func parseLastCoreHooksPathFromBytes(data []byte) (raw string, defined bool, con
 		line, data, hasNewline = bytes.Cut(data, []byte{'\n'})
 		line = bytes.TrimSuffix(line, []byte{'\r'})
 		part, continued := splitConfigContinuation(line, hasNewline, inContinuation)
-		if len(logical)+len(part) > maxConfigLineBytes {
-			st.markConfigError()
-			logical = logical[:0]
-			inContinuation = false
-			continue
-		}
 		if inContinuation || continued {
 			logical = append(logical, part...)
 			if continued {
@@ -146,13 +141,12 @@ func TestGitHooksStatusReportsParserFailures(t *testing.T) {
 	t.Parallel()
 	stats := &gitHooksStats{}
 	stats.observeEmittedRecord(types.Record{Data: map[string]any{
-		"record_kind":                      "repository",
-		"hooks_read_error_count":           2,
-		"hooks_dir_read_error_count":       3,
-		"modules_walk_error_count":         4,
-		"core_hooks_path_config_truncated": true,
-		"core_hooks_path_config_error":     true,
-		"commondir_error":                  "cannot read commondir",
+		"record_kind":                  "repository",
+		"hooks_read_error_count":       2,
+		"hooks_dir_read_error_count":   3,
+		"modules_walk_error_count":     4,
+		"core_hooks_path_config_error": true,
+		"commondir_error":              "cannot read commondir",
 	}})
 	stats.observeEmittedRecord(types.Record{Data: map[string]any{
 		"record_kind":   "hook",
@@ -184,11 +178,10 @@ func TestGitHooksStatusReportsParserFailures(t *testing.T) {
 		"evidence_emitted":         4,
 		"repositories_emitted":     1,
 		"hooks_emitted":            3,
-		"parser_errors":            15,
+		"parser_errors":            14,
 		"hook_read_errors":         2,
 		"hook_directory_errors":    3,
 		"modules_walk_errors":      4,
-		"config_truncated_skipped": 1,
 		"config_errors":            1,
 		"commondir_errors":         1,
 		"shared_hook_read_errors":  2,
@@ -2366,7 +2359,7 @@ func TestStream_activeByGitRepoLocalScopeSurfaced(t *testing.T) {
 		t.Fatalf("active_by_git_uncertain = %v, want true for residual config uncertainty; hook=%v", m["active_by_git_uncertain"], m)
 	}
 	assertUncertainReason(t, m, activeByGitUncertainConfigUnevaluated)
-	assertNoUncertainReason(t, m, activeByGitUncertainConfigTruncated)
+	assertNoUncertainReason(t, m, activeByGitUncertainConfigError)
 }
 
 // TestStream_symlinkedModulesIntermediateDirSurfaced asserts that a modules/<sub> symlink to a
@@ -2768,19 +2761,84 @@ func TestParseGitConfigValue(t *testing.T) {
 	}
 }
 
-func TestBufferLooksBinary(t *testing.T) {
+func TestReadHookContentBinaryDetection(t *testing.T) {
 	t.Parallel()
-	if bufferLooksBinary([]byte("#!/bin/sh\necho hello\n")) {
-		t.Fatal("plain text should not be binary")
+	for _, tc := range []struct {
+		name string
+		in   []byte
+		want bool
+	}{
+		{"plain text", []byte("#!/bin/sh\necho hello\n"), false},
+		{"empty", []byte{}, false},
+		{"multi-byte runes", []byte("echo héllo 世界 🙂\n"), false},
+		{"null byte", []byte{0x00, 0x01, 0x02}, true},
+		{"invalid UTF-8", []byte{0xff, 0xfe}, true},
+		{"incomplete rune at EOF", []byte("echo \xe4\xb8"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// One byte per read splits every multi-byte rune across reads.
+			got, err := readHookContent(iotest.OneByteReader(bytes.NewReader(tc.in)))
+			if err != nil {
+				t.Fatalf("readHookContent: %v", err)
+			}
+			if got.isBinary != tc.want {
+				t.Fatalf("isBinary = %v, want %v", got.isBinary, tc.want)
+			}
+			if !tc.want && !bytes.Equal(got.body, tc.in) {
+				t.Fatalf("body = %q, want %q", got.body, tc.in)
+			}
+		})
 	}
-	if bufferLooksBinary([]byte{}) {
-		t.Fatal("empty buffer should not be binary")
+}
+
+func TestReadHookContentLargeBinaryKeepsOnlyDigest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		in   []byte
+	}{
+		{"null byte in first read", append([]byte{0x7f, 'E', 'L', 'F', 0x00}, bytes.Repeat([]byte("a"), 3*hookReadBufSize+17)...)},
+		{"invalid UTF-8 after first read", append(bytes.Repeat([]byte("a"), hookReadBufSize+5), append([]byte{0xff}, bytes.Repeat([]byte("b"), 2*hookReadBufSize)...)...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := readHookContent(bytes.NewReader(tc.in))
+			if err != nil {
+				t.Fatalf("readHookContent: %v", err)
+			}
+			want := sha1.Sum(tc.in)
+			if got.sha1 != hex.EncodeToString(want[:]) {
+				t.Fatalf("sha1 = %s, want %x", got.sha1, want)
+			}
+			if !got.isBinary {
+				t.Fatal("isBinary = false, want true")
+			}
+			if got.body != nil {
+				t.Fatalf("binary hook kept a %d-byte body, want nil", len(got.body))
+			}
+		})
 	}
-	if !bufferLooksBinary([]byte{0x00, 0x01, 0x02}) {
-		t.Fatal("buffer with null byte should be binary")
+}
+
+func TestReadHookContentLargeTextKeepsFullBody(t *testing.T) {
+	t.Parallel()
+	// "é" is two bytes: the first is the last byte of the first read, the second starts the next read.
+	in := append(bytes.Repeat([]byte("a"), hookReadBufSize-1), []byte("é")...)
+	in = append(in, bytes.Repeat([]byte("b"), 2*hookReadBufSize)...)
+	got, err := readHookContent(bytes.NewReader(in))
+	if err != nil {
+		t.Fatalf("readHookContent: %v", err)
 	}
-	if !bufferLooksBinary([]byte{0xff, 0xfe}) {
-		t.Fatal("invalid UTF-8 should be binary")
+	if got.isBinary {
+		t.Fatal("isBinary = true, want false for a rune split across reads")
+	}
+	if !bytes.Equal(got.body, in) {
+		t.Fatalf("body length = %d, want the full %d bytes", len(got.body), len(in))
+	}
+	want := sha1.Sum(in)
+	if got.sha1 != hex.EncodeToString(want[:]) {
+		t.Fatalf("sha1 = %s, want %x", got.sha1, want)
 	}
 }
 
@@ -2832,36 +2890,6 @@ func TestHookSourceForDirectory(t *testing.T) {
 	sub := "/repo/.git/modules/foo/hooks"
 	if got := hookSourceForDirectory(sub, noHP, def); got != "submodule_hooks" {
 		t.Fatalf("want submodule_hooks got %q", got)
-	}
-}
-
-func TestTruncatePreviewRunes(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name      string
-		in        string
-		max       int
-		wantOut   string
-		wantTrunc bool
-	}{
-		{"empty", "", 10, "", false},
-		{"under_limit", "hello", 10, "hello", false},
-		{"at_limit", "hello", 5, "hello", false},              // exactly at limit: no truncation
-		{"one_over", "hello!", 5, "hello…", true},             // one rune over limit
-		{"zero_max", "hello", 0, "", false},                   // zero max: empty, not truncated
-		{"multibyte_at_limit", "abcé", 4, "abcé", false},      // exactly at limit with 2-byte rune
-		{"multibyte_one_over", "abcdé", 4, "abcd…", true},     // one rune over limit, last rune is 2-byte é
-		{"multibyte_over_limit", "abcdeé", 5, "abcde…", true}, // 6 runes over 5-rune limit
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got, trunc := truncatePreviewRunes(tc.in, tc.max)
-			if got != tc.wantOut || trunc != tc.wantTrunc {
-				t.Errorf("truncatePreviewRunes(%q, %d) = (%q, %v), want (%q, %v)",
-					tc.in, tc.max, got, trunc, tc.wantOut, tc.wantTrunc)
-			}
-		})
 	}
 }
 
@@ -4026,14 +4054,14 @@ func TestStream_commondirUnreadable(t *testing.T) {
 
 // TestParseLastCoreHooksPathFromFile_pastOneMiB asserts the parser now streams the WHOLE config
 // file: a hooksPath defined well past the old 1 MiB read cap (after ~2 MiB of padding) is still
-// found, defined==true and raw correct, with no truncation (the default 256 MiB backstop is not hit).
+// found, defined==true and raw correct, with no config error.
 func TestParseLastCoreHooksPathFromFile_pastOneMiB(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config")
 	var sb strings.Builder
 	// ~2 MiB of comment padding (each line ~6 bytes incl newline), so the assignment sits well
-	// past the historical 1 MiB prefix cap but well under the 256 MiB DoS backstop.
+	// past the historical 1 MiB prefix cap.
 	for sb.Len() < 2<<20 {
 		sb.WriteString("# pad\n")
 	}
@@ -4042,167 +4070,20 @@ func TestParseLastCoreHooksPathFromFile_pastOneMiB(t *testing.T) {
 		t.Fatal(err)
 	}
 	fr := parseLastCoreHooksPathFromFile(cfg)
-	raw, defined, truncated, configError := fr.raw, fr.defined, fr.truncated, fr.configError
+	raw, defined, configError := fr.raw, fr.defined, fr.configError
 	if !defined {
 		t.Fatalf("defined = false, want true (hooksPath past 1 MiB must be found)")
 	}
 	if raw != "/x/y" {
 		t.Fatalf("raw = %q, want %q", raw, "/x/y")
 	}
-	if truncated {
-		t.Fatalf("truncated = true, want false (file is ~2 MiB, far under the 256 MiB backstop)")
-	}
 	if configError {
 		t.Fatalf("configError = true, want false")
 	}
 }
 
-// TestParseLastCoreHooksPathFromFile_exceedsCeiling asserts the DoS backstop: with
-// maxConfigScanBytes lowered, a config whose hooksPath sits past the cut is not read, and the parser
-// reports truncated==true with defined==false (the late hooksPath was never reached).
-func TestParseLastCoreHooksPathFromFile_exceedsCeiling(t *testing.T) {
-	// Not parallel: mutates the package-level maxConfigScanBytes seam.
-	saved := maxConfigScanBytes
-	t.Cleanup(func() { maxConfigScanBytes = saved })
-	maxConfigScanBytes = 4096
-
-	dir := t.TempDir()
-	cfg := filepath.Join(dir, "config")
-	var sb strings.Builder
-	for sb.Len() < 8192 { // exceed the lowered 4096-byte ceiling before the assignment
-		sb.WriteString("# pad\n")
-	}
-	sb.WriteString("[core]\n\thooksPath = /late/value\n")
-	if err := os.WriteFile(cfg, []byte(sb.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	fr := parseLastCoreHooksPathFromFile(cfg)
-	raw, defined, truncated, configError := fr.raw, fr.defined, fr.truncated, fr.configError
-	if !truncated {
-		t.Fatalf("truncated = false, want true (config exceeds the lowered byte ceiling)")
-	}
-	if defined {
-		t.Fatalf("defined = %v (raw=%q), want false (hooksPath sits past the cut)", defined, raw)
-	}
-	if configError {
-		t.Fatalf("configError = true, want false for a scan backstop")
-	}
-}
-
-// TestStream_configTruncatedDefaultHooksUncertain asserts the end-to-end uncertainty wiring (P1b):
-// with maxConfigScanBytes lowered so the repo config is truncated before any hooksPath is seen, the
-// repo record carries core_hooks_path_config_truncated==true and an active default_hooks row carries
-// active_by_git_uncertain==true while active_by_git stays true. Omits t.Parallel(); mutates seams.
-func TestStream_configTruncatedDefaultHooksUncertain(t *testing.T) {
-	saved := maxConfigScanBytes
-	t.Cleanup(func() { maxConfigScanBytes = saved })
-	maxConfigScanBytes = 4096
-
-	root := t.TempDir()
-	scan := filepath.Join(root, "scan")
-	gitDir := filepath.Join(scan, "r", ".git")
-	hooksDir := filepath.Join(gitDir, "hooks")
-	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// A config padded past the lowered ceiling with NO hooksPath in the read portion: the scan
-	// truncates with !defined, so default hooks are active "assuming hooksPath is unset".
-	var sb strings.Builder
-	for sb.Len() < 8192 {
-		sb.WriteString("# pad\n")
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(sb.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	body := []byte("#!/bin/sh\necho hi\n")
-	if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), body, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	useSearchRoots(t, scan)
-	var mod gitHooksModule
-	var records []types.Record
-	if err := mod.Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
-		records = append(records, r)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	rec := theRepoRecord(t, records)
-	if tr, _ := rec.Data["core_hooks_path_config_truncated"].(bool); !tr {
-		t.Fatalf("core_hooks_path_config_truncated = %v, want true; data=%v", rec.Data["core_hooks_path_config_truncated"], rec.Data)
-	}
-	assertHookFieldBool(t, records, rec, "pre-commit", "active_by_git", true)
-	m := findHookMap(t, records, rec, "pre-commit")
-	if u, _ := m["active_by_git_uncertain"].(bool); !u {
-		t.Fatalf("active_by_git_uncertain = %v, want true (config truncated, hooksPath unseen); hook=%v", m["active_by_git_uncertain"], m)
-	}
-	assertUncertainReason(t, m, activeByGitUncertainConfigTruncated)
-	assertUncertainReason(t, m, activeByGitUncertainConfigUnevaluated)
-}
-
-// TestStream_configTruncatedEarlyDevNullUncertain asserts the broadened uncertainty (P1): when an
-// early core.hooksPath=/dev/null disables default hooks (active_by_git==false) but the config scan
-// then truncates, that disable is non-definitive — a later hooksPath past the cut could re-enable
-// the dir. So a recognized+executable default_hooks row carries active_by_git_uncertain==true even
-// though active_by_git is false. Omits t.Parallel(); mutates the maxConfigScanBytes + useSearchRoots seams.
-func TestStream_configTruncatedEarlyDevNullUncertain(t *testing.T) {
-	saved := maxConfigScanBytes
-	t.Cleanup(func() { maxConfigScanBytes = saved })
-	maxConfigScanBytes = 4096
-
-	root := t.TempDir()
-	scan := filepath.Join(root, "scan")
-	gitDir := filepath.Join(scan, "r", ".git")
-	hooksDir := filepath.Join(gitDir, "hooks")
-	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// hooksPath=/dev/null disables default hooks (active_by_git==false), then padding past the
-	// lowered ceiling truncates the scan: the disable is no longer definitive (a later hooksPath
-	// could re-enable the dir), so the row is flagged uncertain.
-	var sb strings.Builder
-	sb.WriteString("[core]\n\thooksPath = /dev/null\n")
-	for sb.Len() < 8192 {
-		sb.WriteString("# pad\n")
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(sb.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	useSearchRoots(t, scan)
-	var mod gitHooksModule
-	var records []types.Record
-	if err := mod.Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
-		records = append(records, r)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	rec := theRepoRecord(t, records)
-	if tr, _ := rec.Data["core_hooks_path_config_truncated"].(bool); !tr {
-		t.Fatalf("core_hooks_path_config_truncated = %v, want true; data=%v", rec.Data["core_hooks_path_config_truncated"], rec.Data)
-	}
-	assertHookFieldBool(t, records, rec, "pre-commit", "active_by_git", false)
-	m := findHookMap(t, records, rec, "pre-commit")
-	if u, _ := m["active_by_git_uncertain"].(bool); !u {
-		t.Fatalf("active_by_git_uncertain = %v, want true (early /dev/null overridable past the cut); hook=%v", m["active_by_git_uncertain"], m)
-	}
-	assertUncertainReason(t, m, activeByGitUncertainConfigTruncated)
-	assertUncertainReason(t, m, activeByGitUncertainConfigUnevaluated)
-}
-
 // TestParseLastCoreHooksPathFromFile_unreadable asserts the open-failure path: a config that exists
-// but cannot be opened (mode 000, EACCES) reports truncated==true with defined==false, so a hooksPath
+// but cannot be opened (mode 000, EACCES) reports configError==true with defined==false, so a hooksPath
 // that may be hidden inside the unreadable file is treated as uncertainty, not a confident "unset".
 func TestParseLastCoreHooksPathFromFile_unreadable(t *testing.T) {
 	if os.Geteuid() == 0 {
@@ -4219,23 +4100,20 @@ func TestParseLastCoreHooksPathFromFile_unreadable(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(cfg, 0o644) })
 	fr := parseLastCoreHooksPathFromFile(cfg)
-	raw, defined, truncated, configError := fr.raw, fr.defined, fr.truncated, fr.configError
-	if !truncated {
-		t.Fatalf("truncated = false, want true (config exists but is unreadable)")
+	raw, defined, configError := fr.raw, fr.defined, fr.configError
+	if !configError {
+		t.Fatalf("configError = false, want true (config exists but is unreadable)")
 	}
 	if defined {
 		t.Fatalf("defined = %v (raw=%q), want false (unreadable file yields no value)", defined, raw)
 	}
-	if configError {
-		t.Fatalf("configError = true, want false for an unreadable file")
-	}
 }
 
 // TestStream_unreadableConfigDefaultHooksUncertain asserts the end-to-end uncertainty wiring for an
-// unreadable (not truncated-by-size) config: a repo whose .git/config exists but is mode 000 cannot
-// be read, so the repo record carries core_hooks_path_config_truncated==true and an active
-// default_hooks row carries active_by_git_uncertain==true while active_by_git stays true — the same
-// uncertainty an over-large/over-long config produces. Root-skip: mode-000 is still readable as root.
+// unreadable config: a repo whose .git/config exists but is mode 000 cannot be read, so the repo
+// record carries core_hooks_path_config_error==true and an active default_hooks row carries
+// active_by_git_uncertain==true while active_by_git stays true. Root-skip: mode-000 is still readable
+// as root.
 func TestStream_unreadableConfigDefaultHooksUncertain(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: mode-000 config is still readable, cannot exercise EACCES")
@@ -4276,20 +4154,20 @@ func TestStream_unreadableConfigDefaultHooksUncertain(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := theRepoRecord(t, records)
-	if tr, _ := rec.Data["core_hooks_path_config_truncated"].(bool); !tr {
-		t.Fatalf("core_hooks_path_config_truncated = %v, want true (config unreadable); data=%v", rec.Data["core_hooks_path_config_truncated"], rec.Data)
+	if ce, _ := rec.Data["core_hooks_path_config_error"].(bool); !ce {
+		t.Fatalf("core_hooks_path_config_error = %v, want true (config unreadable); data=%v", rec.Data["core_hooks_path_config_error"], rec.Data)
 	}
 	assertHookFieldBool(t, records, rec, "pre-commit", "active_by_git", true)
 	m := findHookMap(t, records, rec, "pre-commit")
 	if u, _ := m["active_by_git_uncertain"].(bool); !u {
 		t.Fatalf("active_by_git_uncertain = %v, want true (config unreadable, hooksPath unknowable); hook=%v", m["active_by_git_uncertain"], m)
 	}
-	assertUncertainReason(t, m, activeByGitUncertainConfigTruncated)
+	assertUncertainReason(t, m, activeByGitUncertainConfigError)
 	assertUncertainReason(t, m, activeByGitUncertainConfigUnevaluated)
 }
 
 // TestStream_invalidHooksPathEscapeConfigError asserts that an invalid quoted core.hooksPath escape
-// is not decoded into a confident hooksPath and is surfaced separately from scan truncation.
+// is not decoded into a confident hooksPath and is surfaced as a config error.
 // Omits t.Parallel() because it mutates the useSearchRoots seam.
 func TestStream_invalidHooksPathEscapeConfigError(t *testing.T) {
 	root := t.TempDir()
@@ -4344,9 +4222,6 @@ func TestStream_invalidHooksPathEscapeConfigError(t *testing.T) {
 	if got, _ := rec.Data["core_hooks_path_config_error"].(bool); !got {
 		t.Fatalf("core_hooks_path_config_error = %v, want true; data=%v", rec.Data["core_hooks_path_config_error"], rec.Data)
 	}
-	if got, _ := rec.Data["core_hooks_path_config_truncated"].(bool); got {
-		t.Fatalf("core_hooks_path_config_truncated = true, want false for malformed value; data=%v", rec.Data)
-	}
 	if _, ok := rec.Data["core_hooks_path_raw"]; ok {
 		t.Fatalf("core_hooks_path_raw present for malformed value; data=%v", rec.Data)
 	}
@@ -4368,7 +4243,6 @@ func TestStream_invalidHooksPathEscapeConfigError(t *testing.T) {
 	}
 	assertUncertainReason(t, m, activeByGitUncertainConfigError)
 	assertUncertainReason(t, m, activeByGitUncertainConfigUnevaluated)
-	assertNoUncertainReason(t, m, activeByGitUncertainConfigTruncated)
 }
 
 // TestStream_hooksPathLineContinuation asserts that repository config file scanning folds
@@ -4475,12 +4349,12 @@ func TestStream_bareHooksPathClearsPreviousCustomPath(t *testing.T) {
 	}
 }
 
-// TestStream_repoLocalScopeUncertaintyWhenConfigNotTruncated is the negative companion to the
-// truncation tests: a normal repo with a small, complete .git/config (no hooksPath) is read to EOF,
-// so configTruncated stays false, but active_by_git still carries config_includes_env_not_evaluated because
-// global/system/worktree/include config is outside this module's scope. Omits t.Parallel() because
-// it mutates the useSearchRoots seam (maxConfigScanBytes is left untouched).
-func TestStream_repoLocalScopeUncertaintyWhenConfigNotTruncated(t *testing.T) {
+// TestStream_repoLocalScopeUncertaintyWhenConfigReadWhole is the negative companion to the
+// unreadable-config tests: a normal repo with a small, complete .git/config (no hooksPath) is read to
+// EOF, so configError stays false, but active_by_git still carries config_includes_env_not_evaluated
+// because global/system/worktree/include config is outside this module's scope. Omits t.Parallel()
+// because it mutates the useSearchRoots seam.
+func TestStream_repoLocalScopeUncertaintyWhenConfigReadWhole(t *testing.T) {
 	root := t.TempDir()
 	scan := filepath.Join(root, "scan")
 	gitDir := filepath.Join(scan, "r", ".git")
@@ -4491,8 +4365,8 @@ func TestStream_repoLocalScopeUncertaintyWhenConfigNotTruncated(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// A small, valid config with no hooksPath: the streaming parser reads it to EOF, so the scan
-	// is NOT truncated and the default hooks dir is definitively active.
+	// A small, valid config with no hooksPath: the streaming parser reads it to EOF, so the default
+	// hooks dir is definitively active.
 	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -4511,8 +4385,8 @@ func TestStream_repoLocalScopeUncertaintyWhenConfigNotTruncated(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := theRepoRecord(t, records)
-	if tr, _ := rec.Data["core_hooks_path_config_truncated"].(bool); tr {
-		t.Fatalf("core_hooks_path_config_truncated = %v, want absent/false (config read to EOF); data=%v", rec.Data["core_hooks_path_config_truncated"], rec.Data)
+	if v, ok := rec.Data["core_hooks_path_config_error"]; ok {
+		t.Fatalf("core_hooks_path_config_error = %v, want absent (config read to EOF); data=%v", v, rec.Data)
 	}
 	assertHookFieldBool(t, records, rec, "pre-commit", "active_by_git", true)
 	m := findHookMap(t, records, rec, "pre-commit")
@@ -4520,78 +4394,7 @@ func TestStream_repoLocalScopeUncertaintyWhenConfigNotTruncated(t *testing.T) {
 		t.Fatalf("active_by_git_uncertain = %v, want true for repo-local config scope; hook=%v", m["active_by_git_uncertain"], m)
 	}
 	assertUncertainReason(t, m, activeByGitUncertainConfigUnevaluated)
-	assertNoUncertainReason(t, m, activeByGitUncertainConfigTruncated)
 	assertNoUncertainReason(t, m, activeByGitUncertainConfigError)
-}
-
-// TestStream_configTruncatedCoreHooksPathUncertain covers the core_hooks_path branch of the broadened
-// uncertainty predicate (P1): a repo whose .git/config defines core.hooksPath pointing at a custom
-// hooks dir BEFORE the truncation cut, then pads past the lowered maxConfigScanBytes. The hooksPath
-// assignment is seen (so the custom dir is classified hook_source=="core_hooks_path" and active), but
-// the scan still truncates — a later hooksPath past the cut could redirect Git away from this dir, so
-// the recognized+executable hook row is flagged active_by_git_uncertain==true while active_by_git
-// stays true. Repo-relative hooksPath resolves against the work tree (the dir holding .git). Omits
-// t.Parallel(); mutates the maxConfigScanBytes + useSearchRoots seams.
-func TestStream_configTruncatedCoreHooksPathUncertain(t *testing.T) {
-	saved := maxConfigScanBytes
-	t.Cleanup(func() { maxConfigScanBytes = saved })
-	maxConfigScanBytes = 4096
-
-	root := t.TempDir()
-	scan := filepath.Join(root, "scan")
-	repo := filepath.Join(scan, "r")
-	gitDir := filepath.Join(repo, ".git")
-	if err := os.MkdirAll(gitDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// Custom hooks dir at <repo>/.githooks, reached via a repo-relative hooksPath resolved against
-	// the work tree; it differs from the default <gitDir>/hooks dir, so it is classified
-	// core_hooks_path.
-	customHooks := filepath.Join(repo, ".githooks")
-	if err := os.MkdirAll(customHooks, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	body := []byte("#!/bin/sh\necho hi\n")
-	if err := os.WriteFile(filepath.Join(customHooks, "pre-commit"), body, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// hooksPath assignment lands before the cut; padding then pushes the file past the lowered
-	// ceiling so the scan truncates after the value is seen.
-	var sb strings.Builder
-	sb.WriteString("[core]\n\thooksPath = .githooks\n")
-	for sb.Len() < 8192 {
-		sb.WriteString("# pad\n")
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(sb.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	useSearchRoots(t, scan)
-	var mod gitHooksModule
-	var records []types.Record
-	if err := mod.Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
-		records = append(records, r)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	rec := theRepoRecord(t, records)
-	if tr, _ := rec.Data["core_hooks_path_config_truncated"].(bool); !tr {
-		t.Fatalf("core_hooks_path_config_truncated = %v, want true; data=%v", rec.Data["core_hooks_path_config_truncated"], rec.Data)
-	}
-	m := findHookMap(t, records, rec, "pre-commit")
-	if src, _ := m["hook_source"].(string); src != "core_hooks_path" {
-		t.Fatalf("hook_source = %q, want core_hooks_path; hook=%v", m["hook_source"], m)
-	}
-	assertHookFieldBool(t, records, rec, "pre-commit", "active_by_git", true)
-	if u, _ := m["active_by_git_uncertain"].(bool); !u {
-		t.Fatalf("active_by_git_uncertain = %v, want true (config truncated past the hooksPath assignment); hook=%v", m["active_by_git_uncertain"], m)
-	}
-	assertUncertainReason(t, m, activeByGitUncertainConfigTruncated)
-	assertUncertainReason(t, m, activeByGitUncertainConfigUnevaluated)
 }
 
 // findHookRecord returns the per-hook record (record_kind "hook") for the given hook_name, failing if
@@ -4677,10 +4480,13 @@ func TestStream_perHookRecordEnvelope(t *testing.T) {
 	assertHookSHA(t, records, rec, "pre-commit", sha1Hex(body))
 }
 
-// TestStream_largeHookBodyPreviewTruncated asserts that a hook whose body exceeds the 256 KiB read
-// window (maxHookPreviewBytes) sets file.preview_truncated, while still hashing the FULL body.
-// Omits t.Parallel(); mutates the useSearchRoots seam.
-func TestStream_largeHookBodyPreviewTruncated(t *testing.T) {
+// TestStream_largeHookBodyKeptWhole asserts that a text hook body over the old 256 KiB read window,
+// made of a control byte (0x1f) that JSON-escapes to six bytes so the encoded record is over the old
+// 920 KiB record limit, is kept whole in content_preview. The sha1 covers the whole file, no
+// preview_truncated or content_preview_size_capped flag is set, and the collection is not partial.
+// 0x1f is valid UTF-8 and not a NUL byte, so the body is text. Omits t.Parallel(); mutates the
+// useSearchRoots seam.
+func TestStream_largeHookBodyKeptWhole(t *testing.T) {
 	root := t.TempDir()
 	scan := filepath.Join(root, "scan")
 	repo := filepath.Join(scan, "r")
@@ -4692,57 +4498,7 @@ func TestStream_largeHookBodyPreviewTruncated(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	body := append([]byte("#!/bin/sh\n"), bytes.Repeat([]byte("a"), maxHookPreviewBytes+4096)...)
-	if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), body, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	useSearchRoots(t, scan)
-	var mod gitHooksModule
-	var records []types.Record
-	if err := mod.Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
-		records = append(records, r)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	rec := theRepoRecord(t, records)
-	m := findHookMap(t, records, rec, "pre-commit")
-	fm := m
-	if pt, _ := fm["preview_truncated"].(bool); !pt {
-		t.Fatalf("preview_truncated = %v, want true for a hook larger than %d bytes; file=%v", fm["preview_truncated"], maxHookPreviewBytes, fm)
-	}
-	// The body exceeds the preview window but the sha1 must still cover the WHOLE file, and no
-	// partial-hash flag is ever emitted (hashing is uncapped).
-	assertHookSHA(t, records, rec, "pre-commit", sha1Hex(body))
-	if _, ok := fm["sha1_truncated"]; ok {
-		t.Fatalf("file.sha1_truncated must never be emitted (hashing is uncapped); file=%v", fm)
-	}
-	if _, ok := m["sha1_truncated"]; ok {
-		t.Fatalf("top-level sha1_truncated must never be emitted (hashing is uncapped); hook=%v", m)
-	}
-}
-
-// TestStream_largeHookRecordEncodedSizeGuard asserts that a pathologically large hook body keeps the
-// emitted per-hook record under Datadog's 1 MiB (1048576 bytes) per-entry hard limit: the encoded-size
-// guard shrinks content_preview and sets file.content_preview_size_capped while keeping the full
-// sha1. Omits t.Parallel(); mutates the useSearchRoots seam.
-func TestStream_largeHookRecordEncodedSizeGuard(t *testing.T) {
-	root := t.TempDir()
-	scan := filepath.Join(root, "scan")
-	repo := filepath.Join(scan, "r")
-	gitDir := filepath.Join(repo, ".git")
-	hooksDir := filepath.Join(gitDir, "hooks")
-	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// Fill the entire 256 KiB read window with a control byte (0x1f) that JSON-escapes to ~6 bytes
-	// (""), so the encoded content_preview alone would blow past 1 MiB if not capped. 0x1f is
-	// valid UTF-8 and not a null byte, so the body is not classified as binary.
-	body := append([]byte("#!/bin/sh\n"), bytes.Repeat([]byte{0x1f}, maxHookPreviewBytes)...)
+	body := append([]byte("#!/bin/sh\n"), bytes.Repeat([]byte{0x1f}, 256<<10+4096)...)
 	if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), body, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -4759,28 +4515,64 @@ func TestStream_largeHookRecordEncodedSizeGuard(t *testing.T) {
 	rec := theRepoRecord(t, records)
 	repoPath, _ := rec.Data["repository_path"].(string)
 	hr := findHookRecord(t, records, repoPath, "pre-commit")
-
 	encoded, err := hr.JSONLine()
 	if err != nil {
 		t.Fatalf("JSONLine: %v", err)
 	}
-	const ddPerEntryLimit = 1048576
-	if len(encoded) >= ddPerEntryLimit {
-		t.Fatalf("encoded per-hook record = %d bytes, must be < %d (Datadog per-entry limit)", len(encoded), ddPerEntryLimit)
+	if len(encoded) <= 920<<10 {
+		t.Fatalf("encoded per-hook record = %d bytes, want over the old 920 KiB limit for this test", len(encoded))
 	}
-	if len(encoded) > maxHookRecordEncodedBytes {
-		t.Fatalf("encoded per-hook record = %d bytes, exceeds the guard cap %d", len(encoded), maxHookRecordEncodedBytes)
+	if got, _ := hr.Data["content_preview"].(string); got != string(body) {
+		t.Fatalf("content_preview length = %d, want the whole %d-byte body", len(got), len(body))
 	}
-	fm := hr.Data
-	if c, _ := fm["content_preview_size_capped"].(bool); !c {
-		t.Fatalf("content_preview_size_capped = %v, want true; file keys=%v", fm["content_preview_size_capped"], fm)
+	for _, key := range []string{"preview_truncated", "content_preview_size_capped", "sha1_truncated"} {
+		if v, ok := hr.Data[key]; ok {
+			t.Fatalf("%s = %v, want absent", key, v)
+		}
 	}
-	if pt, _ := fm["preview_truncated"].(bool); !pt {
-		t.Fatalf("preview_truncated = %v, want true after size capping", fm["preview_truncated"])
+	assertHookSHA(t, records, rec, "pre-commit", sha1Hex(body))
+	if status := findRecordByType(t, records, "collection_status"); status.Data["partial"] == true {
+		t.Fatalf("status partial = true, want false for a large hook body; status=%v", status.Data)
 	}
-	if got, _ := hr.Data["sha1"].(string); got != sha1Hex(body) {
-		t.Fatalf("sha1 = %q, want full-body hash %q", got, sha1Hex(body))
+}
+
+// TestStream_binaryHookKeepsDigestOnly asserts that a binary hook (a NUL byte past the old 256 KiB
+// read window) is marked is_binary and keeps only the whole-file sha1 and metadata: no
+// content_preview or shebang. Omits t.Parallel(); mutates the useSearchRoots seam.
+func TestStream_binaryHookKeepsDigestOnly(t *testing.T) {
+	scan := filepath.Join(t.TempDir(), "scan")
+	hooksDir := filepath.Join(scan, "r", ".git", "hooks")
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(scan, "r", ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := append(append([]byte("#!/bin/sh\n"), bytes.Repeat([]byte("a"), 256<<10)...), 0)
+	if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	useSearchRoots(t, scan)
+	var mod gitHooksModule
+	var records []types.Record
+	if err := mod.Stream(t.Context(), newGitHooksTestRun(t), func(r types.Record) error {
+		records = append(records, r)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := theRepoRecord(t, records)
+	m := findHookMap(t, records, rec, "pre-commit")
+	if b, _ := m["is_binary"].(bool); !b {
+		t.Fatalf("is_binary = %v, want true; hook keys=%v", m["is_binary"], m)
+	}
+	for _, key := range []string{"content_preview", "shebang"} {
+		if _, ok := m[key]; ok {
+			t.Fatalf("%s present on a binary hook, want absent", key)
+		}
+	}
+	assertHookSHA(t, records, rec, "pre-commit", sha1Hex(body))
 }
 
 // sharedHookRecords returns the "hook" records that are NOT correlated to any repository (no

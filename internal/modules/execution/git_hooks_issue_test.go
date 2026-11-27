@@ -15,17 +15,19 @@ import (
 	"testing"
 )
 
-// TestGitHooksParseConfigLimitAddsIssue checks that a line over the line limit adds an issue that
-// names the file and the limit, in addition to truncated.
-func TestGitHooksParseConfigLimitAddsIssue(t *testing.T) {
+// TestGitHooksParseConfigLongLinesKeptWhole checks that config lines over 1 MiB (the old line limit) are
+// read whole: a long comment does not stop the scan, and a long core.hooksPath value is kept in full
+// with no config error and no file issue.
+func TestGitHooksParseConfigLongLinesKeptWhole(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "gitconfig")
-	writeGitHooksTestFile(t, cfg, "# "+strings.Repeat("x", maxConfigLineBytes+16)+"\n")
+	value := "/" + strings.Repeat("h", 1<<20+16)
+	writeGitHooksTestFile(t, cfg, "# "+strings.Repeat("x", 1<<20+16)+"\n[core]\n\thooksPath = "+value+"\n")
 	res := parseGitHooksConfigWithTimeout(t, cfg)
-	if !res.truncated {
-		t.Fatalf("got %+v, want truncated", res)
+	if !res.defined || res.raw != value {
+		t.Fatalf("defined=%v len(raw)=%d, want the whole %d-byte value", res.defined, len(res.raw), len(value))
 	}
-	if len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], cfg) || !strings.Contains(res.fileIssues[0], "limit") {
-		t.Fatalf("fileIssues = %q, want one issue that names %q and the limit", res.fileIssues, cfg)
+	if res.configError || len(res.fileIssues) != 0 {
+		t.Fatalf("configError=%v fileIssues=%q, want none for long lines", res.configError, res.fileIssues)
 	}
 }
 

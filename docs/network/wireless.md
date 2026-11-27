@@ -4,7 +4,7 @@
 **Evidence type**: Preferences plists (binary)[^plist] + `system_profiler SPBluetoothDataType`[^system-profiler]<br>
 **Default paths**: `/Library/Preferences/com.apple.wifi.known-networks.plist`, `/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist`, `/Library/Preferences/com.apple.Bluetooth.plist` (+ Bluetooth via CLI)<br>
 **Source code**: `internal/modules/network/wireless.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -60,10 +60,6 @@ A source entry with the wrong shape. The record keeps its context, Go type, and 
 
 A source that Kangal read but could not decode: a plist file, or the `system_profiler` output. The record keeps all the bytes, so no evidence is missing.
 
-### `unparsed_source_chunk`
-
-One base64 part of the bytes of an `unparsed_source` record that is too large for one record.
-
 ### `excluded_entry`
 
 An optional history plist (Airport, Bluetooth) that is not on the host. The record has `path` and `reason` (`file does not exist`).
@@ -89,7 +85,7 @@ The `source_errors` key of a plist is its path, and the text starts with `read: 
 - **Plists:** decoded with `howett.net/plist`; every field preserved verbatim (`network_fields` / `bss_fields` / `prefs` / `plist` / `device_fields`); `<data>` values base64-encoded, `<date>` normalised to RFC3339Nano UTC.
 - **Network signature:** `IPv4NetworkSignature` parsed into `router_ip` + `router_hardware_address`.
 - **system_profiler (Bluetooth):** `-json` decoded into `map[string]any`; every field preserved in `bluetooth_live_detail.system_profiler_fields`.
-- **Decode failures:** `unparsed_source` carries `parse_error`, `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64` when the encoded record fits within 1 MB. Kangal splits larger raw payloads into `unparsed_source_chunk` records with `raw_chunk_index`, `raw_chunk_count`, and `raw_chunk_offset`.
+- **Decode failures:** `unparsed_source` carries `parse_error`, `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64`. `raw_b64` keeps all the bytes. The output writer splits a record above 920 KiB into `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -108,7 +104,7 @@ Missing, invalid, numeric, and zero-time values do not produce a derived timesta
 | Live Bluetooth records | Collection time | `collection_time (live system state)` |
 | Bluetooth history records | Bluetooth plist mtime | `bluetooth plist mtime` |
 | `malformed_entry` | Collection time for current WiFi/live Bluetooth; source mtime for Airport/Bluetooth history | Source-specific malformed-entry description |
-| `unparsed_source` and chunks | Collection time, except Airport/Bluetooth plist decode failures use the already-read source mtime | `collection_time (unparsed source)`, `airport preferences plist mtime (decode failed)`, or `bluetooth plist mtime (decode failed)` |
+| `unparsed_source` | Collection time, except Airport/Bluetooth plist decode failures use the already-read source mtime | `collection_time (unparsed source)`, `airport preferences plist mtime (decode failed)`, or `bluetooth plist mtime (decode failed)` |
 | `excluded_entry` | Collection time | `collection_time (excluded entry)` |
 | `collection_error` | Collection time | `collection_time (source error)` |
 | `collection_status` | Collection time | `collection_time (status record)` |
@@ -303,7 +299,7 @@ DeviceCache, PersistentPorts, or PairedDevices.
 
 **Source:** Derived
 
-airport_preferences for legacy networks. The source path or command on `unparsed_source` and chunk records. The `source_errors` key (the path, or `system_profiler`) on `collection_error` records.
+airport_preferences for legacy networks. The source path or command on `unparsed_source` records. The `source_errors` key (the path, or `system_profiler`) on `collection_error` records.
 
 ### `data.context`
 
@@ -351,13 +347,13 @@ The decode error on `unparsed_source` records.
 
 **Source:** Failed decode bytes
 
-Base64 of full failed-decode bytes, or one chunk. The parent `unparsed_source` record omits this field when full bytes do not fit. Group chunks by collection, source path, and `raw_sha1`; sort by index and join decoded bytes. Compare indices, offsets, count, length, and SHA-1 with the summary before you use the result.
+Base64 of all the failed-decode bytes.
 
 ### `data.raw_length`
 
 **Source:** Derived
 
-Full raw byte length, repeated on chunks.
+Full raw byte length.
 
 ### `data.raw_sha1`
 
@@ -370,24 +366,6 @@ Lower-case SHA-1 of all raw bytes.
 **Source:** Derived
 
 base64.
-
-### `data.raw_chunk_count`
-
-**Source:** Derived
-
-Total number of raw-evidence chunks. The parent `unparsed_source` record also has this field when the full bytes do not fit.
-
-### `data.raw_chunk_index`
-
-**Source:** Derived
-
-Zero-based index of this raw-evidence chunk.
-
-### `data.raw_chunk_offset`
-
-**Source:** Derived
-
-Byte offset of this chunk in the full captured source.
 
 ## Example output
 

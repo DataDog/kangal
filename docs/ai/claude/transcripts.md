@@ -4,7 +4,7 @@
 **Evidence type**: Claude Code CLI session transcripts (newline-delimited JSON)<br>
 **Default paths**: `~/.claude/projects/<encoded-dir>/` — session transcripts, subagent transcripts, and large tool outputs written to separate files<br>
 **Source code**: `internal/modules/ai/claude/transcripts.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -34,7 +34,7 @@ One file that contains large tool output from Claude Code. Kangal keeps the file
 
 ### `not_collected_entry`
 
-One path that exists but that Kangal did not collect. The path can be unreadable, a symbolic link, more than eight levels below `subagents/`, or outside the documented layouts. `data.reason` gives the cause. The record keeps the path metadata in `data.file` and the position in the session tree. Kangal writes it before the standard record for the same path.
+One path that exists but that Kangal did not collect. The path can be unreadable, a symbolic link, or outside the documented layouts. `data.reason` gives the cause. The record keeps the path metadata in `data.file` and the position in the session tree. Kangal writes it before the standard record for the same path.
 
 ### `excluded_entry`
 
@@ -66,7 +66,7 @@ One path that Kangal could not read. The record has `source`, `path` and `error`
 
 ### `collection_status`
 
-The last record of the run. The [status record](../../output/status-record.md) section gives the standard fields. This module adds the walk counters, `retention` and `note`. Each failed read has an entry in `source_errors` under its path, or under `home_discovery` when there is no path. Each directory more than eight levels below `subagents/` has a `max_subagent_depth_exceeded` issue in `source_issues`.
+The last record of the run. The [status record](../../output/status-record.md) section gives the standard fields. This module adds the walk counters, `retention` and `note`. Each failed read has an entry in `source_errors` under its path, or under `home_discovery` when there is no path.
 
 ## Data formatting
 
@@ -95,7 +95,7 @@ The last record of the run. The [status record](../../output/status-record.md) s
 
 
 
-The directory walk stops at eight levels. A directory beyond this limit produces a `not_collected_entry` record and an issue, and counts in `subagent_dirs_skipped`. Kangal opens source files and directories descriptor-relative and without following links. It reports symlinks without reading their targets.
+The walk reads all directory levels below `subagents/`. Kangal opens source files and directories descriptor-relative and without following links. It reports symlinks without reading their targets.
 
 ## Field reference
 
@@ -338,7 +338,6 @@ Accompanies `content_b64`; explains that it holds the source bytes.
 | `unrecognized_entry` | The entry is outside the recognised layout. | `excluded_entry` | `homes_excluded` or `artifacts_excluded` |
 | `directory_unreadable` | Kangal could not open or list a directory. | `collection_error` | `source_read_errors` and `directory_errors` |
 | `directory_identity_mismatch` | Directory identity changed between enumeration and open. Kangal did not walk the directory. | `collection_error` | `source_read_errors` |
-| `max_subagent_depth_exceeded` | Kangal did not walk a directory more than eight levels below `subagents/`. | an issue in `source_issues` | `subagent_dirs_skipped` |
 | `non_user_account` | Kangal excluded a `/Users` entry such as `Shared` or `Guest`. | `excluded_entry` | `homes_excluded` |
 | `home_unresolved` | Kangal could not find the home of the invoking user. | `collection_error` | `source_read_errors` |
 
@@ -391,12 +390,6 @@ Always; session directories successfully opened.
 **Source:** Nested subagent walk
 
 Always; nested directories successfully opened below `subagents/`, excluding its root.
-
-### `data.subagent_dirs_skipped`
-
-**Source:** Nested subagent walk
-
-Always; directories more than eight levels below `subagents/` that Kangal did not walk. Each has a `not_collected_entry` record and an issue. A value above 0 sets `partial`.
 
 ### `data.main_transcripts_count`
 

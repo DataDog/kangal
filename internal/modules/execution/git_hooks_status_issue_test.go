@@ -26,7 +26,7 @@ func TestGitHooksParseConfigDanglingSymlinkAddsIssue(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := parseGitHooksConfigWithTimeout(t, link)
-	if res.defined || res.configError || res.truncated {
+	if res.defined || res.configError {
 		t.Fatalf("got %+v, want not defined and no flags", res)
 	}
 	if len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], missing) {
@@ -34,44 +34,18 @@ func TestGitHooksParseConfigDanglingSymlinkAddsIssue(t *testing.T) {
 	}
 }
 
-// TestGitHooksParseConfigLimitKeepsSymlinkTarget checks that a limit cut on a symlinked config keeps
-// the symlink target in the issue text.
-func TestGitHooksParseConfigLimitKeepsSymlinkTarget(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "real")
-	writeGitHooksTestFile(t, target, "# "+strings.Repeat("x", maxConfigLineBytes+16)+"\n")
-	link := filepath.Join(dir, "gitconfig")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	res := parseGitHooksConfigWithTimeout(t, link)
-	if len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "limit") || !strings.Contains(res.fileIssues[0], target) {
-		t.Fatalf("fileIssues = %q, want one limit issue with the symlink target %q", res.fileIssues, target)
-	}
-}
-
-// TestGitHooksParseConfigByteLimitAddsIssue lowers the byte limit and checks the issue text.
-func TestGitHooksParseConfigByteLimitAddsIssue(t *testing.T) {
-	saved := maxConfigScanBytes
-	maxConfigScanBytes = 64
-	t.Cleanup(func() { maxConfigScanBytes = saved })
+// TestGitHooksParseConfigLongContinuationKeptWhole joins short physical lines with backslash
+// continuations into a logical core.hooksPath value over 1 MiB (the old line limit). The whole value
+// is kept, with no config error and no file issue.
+func TestGitHooksParseConfigLongContinuationKeptWhole(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "gitconfig")
-	writeGitHooksTestFile(t, cfg, strings.Repeat("# padding line\n", 16))
+	chunk := strings.Repeat("y", 1024)
+	n := 1<<10 + 2
+	writeGitHooksTestFile(t, cfg, "[core]\n\thooksPath = /"+strings.Repeat(chunk+"\\\n", n)+"end\n")
 	res := parseGitHooksConfigWithTimeout(t, cfg)
-	if !res.truncated || len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "scan limit") {
-		t.Fatalf("got %+v, want truncated with one scan-limit issue", res)
-	}
-}
-
-// TestGitHooksParseConfigContinuationLimitAddsIssue joins short physical lines with backslash
-// continuations into a logical line over the line limit.
-func TestGitHooksParseConfigContinuationLimitAddsIssue(t *testing.T) {
-	cfg := filepath.Join(t.TempDir(), "gitconfig")
-	part := strings.Repeat("y", 1024) + "\\\n"
-	writeGitHooksTestFile(t, cfg, "[core]\n\thooksPath = "+strings.Repeat(part, maxConfigLineBytes/1024+2)+"end\n")
-	res := parseGitHooksConfigWithTimeout(t, cfg)
-	if !res.truncated || len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "line limit") {
-		t.Fatalf("got truncated=%v fileIssues=%q, want truncated with one line-limit issue", res.truncated, res.fileIssues)
+	want := "/" + strings.Repeat(chunk, n) + "end"
+	if !res.defined || res.raw != want || res.configError || len(res.fileIssues) != 0 {
+		t.Fatalf("defined=%v len(raw)=%d configError=%v fileIssues=%q, want the whole %d-byte value", res.defined, len(res.raw), res.configError, res.fileIssues, len(want))
 	}
 }
 
@@ -178,25 +152,6 @@ func TestStream_gitHooksNoRepositoryStatusKeepsSystemIssues(t *testing.T) {
 	}
 }
 
-// TestGitHooksParseConfigSymlinkByteLimitKeepsTarget lowers the byte limit for a symlinked config: the
-// limit issue keeps the symlink target.
-func TestGitHooksParseConfigSymlinkByteLimitKeepsTarget(t *testing.T) {
-	saved := maxConfigScanBytes
-	maxConfigScanBytes = 64
-	t.Cleanup(func() { maxConfigScanBytes = saved })
-	dir := t.TempDir()
-	target := filepath.Join(dir, "real")
-	writeGitHooksTestFile(t, target, strings.Repeat("# padding line\n", 16))
-	link := filepath.Join(dir, "gitconfig")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	res := parseGitHooksConfigWithTimeout(t, link)
-	if len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "scan limit") || !strings.Contains(res.fileIssues[0], target) {
-		t.Fatalf("fileIssues = %q, want one scan-limit issue with the symlink target %q", res.fileIssues, target)
-	}
-}
-
 // gitHooksFailingReader returns its error on every read.
 type gitHooksFailingReader struct{ err error }
 
@@ -217,8 +172,26 @@ func TestGitHooksParseConfigSymlinkReadErrorKeepsTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := parseGitHooksConfigWithTimeout(t, link)
-	if !res.truncated || len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "injected read failure") || !strings.Contains(res.fileIssues[0], target) {
-		t.Fatalf("got truncated=%v fileIssues=%q, want one read issue with the symlink target %q", res.truncated, res.fileIssues, target)
+	if !res.configError || len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "injected read failure") || !strings.Contains(res.fileIssues[0], target) {
+		t.Fatalf("got configError=%v fileIssues=%q, want one read issue with the symlink target %q", res.configError, res.fileIssues, target)
+	}
+}
+
+// TestGitHooksParseConfigReadErrorAfterValueKeepsValue injects a read error after a hooksPath line:
+// the parsed value stays, and the failed read is a config error.
+func TestGitHooksParseConfigReadErrorAfterValueKeepsValue(t *testing.T) {
+	testGitHooksWrapConfigReader = func(src io.Reader) io.Reader {
+		return io.MultiReader(src, gitHooksFailingReader{err: errors.New("injected read failure")})
+	}
+	t.Cleanup(func() { testGitHooksWrapConfigReader = nil })
+	path := filepath.Join(t.TempDir(), "gitconfig")
+	writeGitHooksTestFile(t, path, "[core]\n\thooksPath = /dev/null\n")
+	res := parseGitHooksConfigWithTimeout(t, path)
+	if !res.defined || res.raw != "/dev/null" {
+		t.Errorf("got defined=%v raw=%q, want the value /dev/null", res.defined, res.raw)
+	}
+	if !res.configError || len(res.fileIssues) != 1 || !strings.Contains(res.fileIssues[0], "injected read failure") {
+		t.Fatalf("got configError=%v fileIssues=%q, want one read issue", res.configError, res.fileIssues)
 	}
 }
 

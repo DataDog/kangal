@@ -21,7 +21,6 @@ import (
 
 const (
 	defaultBundleCacheEntries  = 2048
-	maxBundleInfoPlistBytes    = 4 << 20
 	maxCachedBundleResultBytes = 8 << 10
 )
 
@@ -172,9 +171,9 @@ func decodeBundleExecutable(raw []byte) (executable string, decodeErr error) {
 	return strings.Clone(info.Executable), nil
 }
 
-// readExecutableName reopens the verified Info.plist, accepts at most
-// maxBundleInfoPlistBytes, and returns its validated CFBundleExecutable
-// basename. Size-limit, decode, and CFBundleExecutable validation failures
+// readExecutableName reopens the verified Info.plist, reads it whole, and
+// returns its validated CFBundleExecutable basename. Decode and
+// CFBundleExecutable validation failures
 // return a *stableBundleMetadataError; read, identity, and cancellation
 // failures stay retryable.
 func (s *bundleService) readExecutableName(ctx context.Context, bundlePath string, reference collection.FileReference) (string, error) {
@@ -182,7 +181,7 @@ func (s *bundleService) readExecutableName(ctx context.Context, bundlePath strin
 	if err != nil {
 		return "", err
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(contextReader{ctx: ctx, reader: opened.file}, maxBundleInfoPlistBytes+1))
+	raw, readErr := io.ReadAll(contextReader{ctx: ctx, reader: opened.file})
 	validationErr := opened.validateAndClose(ctx, "bundle-info-post-read")
 	if validationErr == nil {
 		validationErr = revalidateFullPath(ctx, reference.Path, reference.Identity, "bundle-info-post-read-full-path")
@@ -193,11 +192,6 @@ func (s *bundleService) readExecutableName(ctx context.Context, bundlePath strin
 			err = errors.Join(ctxErr, err)
 		}
 		return "", err
-	}
-	if len(raw) > maxBundleInfoPlistBytes {
-		return "", &stableBundleMetadataError{
-			message: fmt.Sprintf("bundle Info.plist %q exceeds %d bytes", reference.Path, maxBundleInfoPlistBytes),
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err

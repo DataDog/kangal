@@ -287,55 +287,38 @@ func TestNestedSubagentTranscriptsAreCollected(t *testing.T) {
 	}
 }
 
-// The depth bound keeps a pathological tree from stalling a collection, so the
-// directory it stops at has to become evidence: everything below it goes
-// uncollected, and a silent stop would look like an empty workflow.
-func TestSubagentNestingBeyondTheBoundIsReported(t *testing.T) {
+// Claude Code nests the agents of a workflow to any depth. The walk opens each
+// directory without following links, so it reads every level.
+func TestDeepSubagentNestingIsCollected(t *testing.T) {
 	home := t.TempDir()
 	setHomes(t, home)
 	dir := makeProjectDir(t, home, "-p")
 
-	levels := make([]string, 0, maxSubagentDepth+1)
-	for i := 0; i <= maxSubagentDepth; i++ {
+	// The old walk stopped below eight levels.
+	const depth = 12
+	levels := make([]string, 0, depth)
+	for i := range depth {
 		levels = append(levels, fmt.Sprintf("d%d", i))
 	}
 	deepest := filepath.Join(append([]string{dir, "sess-1", subagentsDirName}, levels...)...)
 	writeFile(t, filepath.Join(deepest, "agent-deep.jsonl"), sampleEntry+"\n")
 
 	recs := collect(t)
-	if got := len(byKind(recs, recordKindEntry)); got != 0 {
-		t.Errorf("%d entries emitted from below the depth bound", got)
+	if got := len(byKind(recs, recordKindEntry)); got != 1 {
+		t.Errorf("%d entries emitted from the deepest directory, want 1", got)
 	}
-
-	errs := byKind(recs, recordKindNotCollected)
-	if len(errs) != 1 {
-		t.Fatalf("expected 1 not_collected_entry record, got %d: %#v", len(errs), errs)
+	if got := len(byKind(recs, recordKindNotCollected)); got != 0 {
+		t.Errorf("%d not_collected_entry records, want 0", got)
 	}
-	if got := errs[0].Data["reason"]; got != reasonMaxDepth {
-		t.Errorf("reason = %v, want %s", got, reasonMaxDepth)
-	}
-	if got := errs[0].Data["subagent_dir_from_path"]; got != filepath.Join(levels...) {
-		t.Errorf("subagent_dir_from_path = %v, want %s", got, filepath.Join(levels...))
-	}
-	if got := errs[0].Data["error"]; got == nil {
-		t.Error("not_collected_entry carries no error describing the bound")
-	}
-
 	st := statusRecord(t, recs)
-	if got := st.Data["subagent_dirs_count"]; got != maxSubagentDepth {
-		t.Errorf("subagent_dirs_count = %v, want %d", got, maxSubagentDepth)
+	if got := st.Data["subagent_dirs_count"]; got != depth {
+		t.Errorf("subagent_dirs_count = %v, want %d", got, depth)
 	}
-	if st.Data["subagent_dirs_skipped"] != 1 || st.Data["partial"] != true {
-		t.Errorf("subagent_dirs_skipped = %v, partial = %v, want 1 and true", st.Data["subagent_dirs_skipped"], st.Data["partial"])
+	if st.Data["partial"] == true {
+		t.Errorf("partial = true for a deep subagent tree: %v", st.Data["source_issues"])
 	}
-	// A limit is not a source failure: the status has an issue and no
-	// collection_error record.
-	if got := len(byKind(recs, collection.ErrorRecordKind)); got != 0 {
-		t.Errorf("%d collection_error records for a directory past the depth limit, want 0", got)
-	}
-	issues, _ := st.Data["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != reasonMaxDepth || issues[0]["path"] != errs[0].SourcePath {
-		t.Errorf("source_issues = %#v, want one %s issue for %s", st.Data["source_issues"], reasonMaxDepth, errs[0].SourcePath)
+	if _, ok := st.Data["subagent_dirs_skipped"]; ok {
+		t.Error("status has the removed subagent_dirs_skipped counter")
 	}
 }
 

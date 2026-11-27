@@ -89,7 +89,6 @@ const (
 	reasonUnrecognized   = "unrecognized_entry"
 	reasonDirUnreadable  = "directory_unreadable"
 	reasonDirIdentity    = "directory_identity_mismatch"
-	reasonMaxDepth       = "max_subagent_depth_exceeded"
 	reasonNonUserAccount = "non_user_account"
 	reasonHomeUnresolved = "home_unresolved"
 
@@ -104,13 +103,6 @@ const (
 	// than transcript lines routinely are, and it fails the read rather than
 	// growing.
 	readerBufferBytes = 1 << 20
-
-	// maxSubagentDepth bounds how far below subagents/ the walk descends.
-	// Claude Code nests the agents a workflow spawns, so the level count is not
-	// fixed and the walk has to recurse; the bound only keeps a pathological tree
-	// from stalling a collection. A directory beyond it is reported, never
-	// silently skipped.
-	maxSubagentDepth = 8
 
 	// maxSymlinkTargetBytes bounds the buffer readlinkAt grows to. PATH_MAX is
 	// the kernel's own limit on darwin, so the headroom above it only exists so
@@ -177,7 +169,6 @@ type collectStats struct {
 	timestampMissing int
 	sourceReadErrors int
 	directoryErrors  int
-	subagentDirsSkip int
 	keyCollisions    int
 	retention        []map[string]any
 }
@@ -631,15 +622,6 @@ func (o artifactOrigin) inSubagentDir(name string) artifactOrigin {
 	return o
 }
 
-// subagentDepth counts the directory levels below subagents/, 0 directly inside
-// it.
-func (o artifactOrigin) subagentDepth() int {
-	if o.subagentDir == "" {
-		return 0
-	}
-	return strings.Count(o.subagentDir, string(filepath.Separator)) + 1
-}
-
 // collectProject walks one encoded project directory. It holds the top-level
 // <session-id>.jsonl transcripts and a <session-id>/ directory per session.
 func collectProject(ctx context.Context, dir *dirHandle, origin artifactOrigin, collectedAt time.Time, st *collectStats, fn func(types.Record) error) error {
@@ -747,7 +729,8 @@ func collectSessionDir(ctx context.Context, dir *dirHandle, origin artifactOrigi
 // agents a workflow spawns are written one level deeper
 // (subagents/workflows/wf_<id>/agent-<id>.jsonl), so reporting a directory here
 // as unrecognized would leave those transcripts uncollected; the walk descends
-// instead, bounded by maxSubagentDepth.
+// instead. Each directory is opened without following links, so the walk
+// cannot loop.
 func collectSubagents(ctx context.Context, dir *dirHandle, origin artifactOrigin, collectedAt time.Time, st *collectStats, fn func(types.Record) error) error {
 	entries, err := dir.entries()
 	if err != nil {
@@ -791,13 +774,6 @@ func collectSubagents(ctx context.Context, dir *dirHandle, origin artifactOrigin
 // descriptor that pins it, and walks it the same way as the level above.
 func collectNestedSubagents(ctx context.Context, dir *dirHandle, name string, origin artifactOrigin, collectedAt time.Time, st *collectStats, fn func(types.Record) error) error {
 	nested := origin.inSubagentDir(name)
-	if nested.subagentDepth() > maxSubagentDepth {
-		err := fmt.Errorf("more than %d directory levels below %s; not traversed", maxSubagentDepth, subagentsDirName)
-		log.Debug().Err(err).Str("path", filepath.Join(dir.path, name)).
-			Msg(moduleName + ": subagent nesting too deep")
-		return emitSourceError(fn, collectedAt, st, entryLoc(dir, name), nested, reasonMaxDepth, err)
-	}
-
 	child, cerr := dir.child(name)
 	if cerr != nil {
 		log.Debug().Err(cerr).Str("path", filepath.Join(dir.path, name)).
@@ -1140,8 +1116,6 @@ func emitSourceError(fn func(types.Record) error, collectedAt time.Time, st *col
 //   - a symlink, a non-user account or an entry of an unknown type is
 //     excluded by design: an excluded_entry record and homes_excluded or
 //     artifacts_excluded (R6). It does not set partial.
-//   - a directory past the depth limit is skipped: subagent_dirs_skipped and
-//     an issue. It sets partial.
 //   - a read failure is a source failure: a collection_error record,
 //     source_read_errors and a source_errors entry (R1). It sets partial.
 //
@@ -1214,14 +1188,6 @@ func emitNotCollected(fn func(types.Record) error, collectedAt time.Time, st *co
 // could not find are never classified.
 func recordNotCollected(st *collectStats, path, reason string, cause error, home bool, file map[string]any) error {
 	switch reason {
-	case reasonMaxDepth:
-		st.subagentDirsSkip++
-		issue := collection.Issue{Kind: reasonMaxDepth, Path: path}
-		if cause != nil {
-			issue.Error = cause.Error()
-		}
-		st.status.Issue(issue)
-		return nil
 	case reasonSymlink, reasonNonRegular, reasonUnrecognized, reasonNonUserAccount:
 		counter := "artifacts_excluded"
 		if home {
@@ -1270,7 +1236,6 @@ func addStatusFields(st *collectStats) {
 		{"project_dirs_count", st.projectDirs},
 		{"session_dirs_count", st.sessionDirs},
 		{"subagent_dirs_count", st.subagentDirs},
-		{"subagent_dirs_skipped", st.subagentDirsSkip},
 		{"main_transcripts_count", st.mainTranscripts},
 		{"subagent_transcripts_count", st.subagentScripts},
 		{"subagent_metadata_count", st.subagentMetadata},

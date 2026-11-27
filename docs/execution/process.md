@@ -4,7 +4,7 @@
 **Evidence type**: live tool output (`ps` + `lsof`)<br>
 **Default paths**: N/A — read from `/bin/ps` and `/usr/sbin/lsof`, not disk<br>
 **Source code**: `internal/modules/execution/process.go`<br>
-**Last updated**: 2026-10-22
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -29,16 +29,12 @@ The record keeps its own identity, working directory, and eligible file descript
 
 ### `file_descriptor_chunk`
 
-A linked part of a descriptor array that cannot fit in its parent record.
+A linked part of a large descriptor array. Chunks keep each part a separate, searchable event.
 See [Descriptor storage and overflow](#descriptor-storage-and-overflow) for the join keys.
 
 ### `parser_diagnostic`
 
-A parser or join diagnostic for one item of `ps` or `lsof` output, or for an unterminated tail of a failed tool. `source`, `class`, and `message` identify it. When the raw value stays in a record, the diagnostic counts in [`parse_unparsed_count`](#dataparse_unparsed_count) and does not set `partial`. When the raw value is cut or not kept, the diagnostic has `evidence_partial: true`, counts in [`parse_errors`](#dataparse_errors), and gets a `source_issues` entry.
-
-### `unrepresentable_record`
-
-One record that the module cannot emit within the record size limit. It has `evidence_partial: true` and counts in [`emission_errors`](#dataemission_errors). The run then stops.
+A parser or join diagnostic for one item of `ps` or `lsof` output, or for an unterminated tail of a failed tool. `source`, `class`, and `message` identify it. When the raw value stays in a record, the diagnostic counts in [`parse_unparsed_count`](#dataparse_unparsed_count) and does not set `partial`. This is different when the raw value is not kept or when the diagnostic is for the tail of a failed tool. Then the diagnostic has `evidence_partial: true`, counts in [`parse_errors`](#dataparse_errors) and gets a `source_issues` entry.
 
 ### `collection_error`
 
@@ -54,11 +50,11 @@ This module adds:
 - Args rows: [`ps_args_rows_matched_count`](#dataps_args_rows_matched_count), [`ps_args_rows_mismatched_count`](#dataps_args_rows_mismatched_count), [`ps_args_rows_unverified_count`](#dataps_args_rows_unverified_count).
 - Descriptors: [`file_descriptors_listed_count`](#datafile_descriptors_listed_count), [`socket_fds_excluded`](#datasocket_fds_excluded), [`pseudo_fds_excluded`](#datapseudo_fds_excluded), [`file_descriptors_eligible_count`](#datafile_descriptors_eligible_count), [`file_descriptors_matched_count`](#datafile_descriptors_matched_count), [`file_descriptors_mismatched_count`](#datafile_descriptors_mismatched_count), [`file_descriptors_unverified_count`](#datafile_descriptors_unverified_count), [`file_descriptors_emitted`](#datafile_descriptors_emitted), [`file_descriptors_unemitted_count`](#datafile_descriptors_unemitted_count), [`file_descriptors_inline_count`](#datafile_descriptors_inline_count), [`file_descriptors_chunked_count`](#datafile_descriptors_chunked_count), [`descriptor_chunks_emitted`](#datadescriptor_chunks_emitted), [`descriptor_sets_chunked_count`](#datadescriptor_sets_chunked_count), [`descriptor_owner_observations_emitted`](#datadescriptor_owner_observations_emitted).
 - Working directories: [`working_directories_resolved_count`](#dataworking_directories_resolved_count), [`orphaned_cwd_count`](#dataorphaned_cwd_count).
-- Errors: [`parse_errors`](#dataparse_errors), [`parse_unparsed_count`](#dataparse_unparsed_count), [`emission_errors`](#dataemission_errors).
+- Errors: [`parse_errors`](#dataparse_errors), [`parse_unparsed_count`](#dataparse_unparsed_count).
 - Invocation: [`concurrent_invocation`](#dataconcurrent_invocation).
 - Tool stderr: [`lsof_stderr`](#datalsof_stderr), [`ps_stderr`](#dataps_stderr), [`ps_args_stderr`](#dataps_args_stderr).
 
-A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` or `lsof`, as `<stage>: <error text>`. A failed tool that printed usable output gets this entry only, and the module parses its output. A failed tool without usable output also gets a `collection_error` record. Each line of lsof stderr becomes a `source_issues` entry of kind `stderr`. The full stderr of each tool is also in `lsof_stderr`, `ps_stderr`, and `ps_args_stderr`, with no cap. A `stderr` issue keeps the evidence, so it does not set `partial`. A failure because a record cannot fit the output limit goes under `output`.
+A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` or `lsof`, as `<stage>: <error text>`. A failed tool that printed usable output gets this entry only, and the module parses its output. A failed tool without usable output also gets a `collection_error` record. Each line of lsof stderr becomes a `source_issues` entry of kind `stderr`. The full stderr of each tool is also in `lsof_stderr`, `ps_stderr`, and `ps_args_stderr`, with no cap. A `stderr` issue keeps the evidence, so it does not set `partial`.
 
 ## Data formatting
 
@@ -73,9 +69,11 @@ A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` o
   non-empty value; source values such as `"0"` remain strings.
 - `file_descriptors` is a JSON array of objects. It is never flattened into
   repeated process fields, truncated, or split within one descriptor object.
-- The module emits no binary data.
-- Bounded diagnostic excerpts explicitly carry a matching `*_truncated` flag
-  when their tail was omitted.
+- A diagnostic `raw` value is the full source line or token. Kangal does not
+  truncate it.
+- JSON output changes bytes that are not valid UTF-8 to U+FFFD. Every text
+  field from `ps` or `lsof` output or stderr that has such bytes also gets
+  [`<field>_base64`](#datafield_base64) with the exact bytes.
 
 **Collection and coverage**
 
@@ -98,9 +96,10 @@ Darwin renders the `nobody` UID (`UINT32_MAX-1`) as signed `-2` in both tools;
 the module preserves and compares that value as valid identity evidence.
 
 When a tool fails after writing usable stdout, the module keeps the complete records.
-It omits an unterminated tail and reports the tail as a `parser_diagnostic` of class
-`ps_truncated_tail`, `ps_args_truncated_tail`, or `lsof_truncated_tail`, with
-`evidence_partial: true`. The module accepts the CR/LF framing after
+The parsers do not get an unterminated tail. The tail bytes go into `raw` of a
+`parser_diagnostic` of class `ps_truncated_tail`, `ps_args_truncated_tail`, or
+`lsof_truncated_tail`. The diagnostic has `evidence_partial: true` because the
+tool failed and the rest of that line is lost. The module accepts the CR/LF framing after
 the final NUL-delimited field of lsof as framing, not truncation.
 
 The structured and command-line `ps` snapshots are also concurrent. The args
@@ -131,9 +130,10 @@ Normally the parent carries:
 }
 ```
 
-Every complete record is JSON-encoded with its final envelope, including
-`collection_id`, before emission. If the inline parent exceeds 920 KiB, the
-parent instead carries:
+The module JSON-encodes the inline parent with its final envelope, including
+`collection_id`. If the result is larger than 920 KiB, the parent instead
+has these fields. The 920 KiB value is not a limit on evidence. It makes each
+descriptor group a separate event that you can search:
 
 ```json
 {
@@ -163,14 +163,9 @@ and concatenating `file_descriptors` reconstructs the parent's complete array;
 `descriptor_start_index` and the count fields provide independent continuity
 checks. Process and lsof context are not repeated on chunks.
 
-The module checks the size of the complete parent and every planned chunk before it
-emits the parent. The descriptor-less parent or one individual descriptor can still
-be too large for 920 KiB. Then the module emits a bounded
-`unrepresentable_record` diagnostic of class `record_unrepresentable`.
-It also returns an error and reports `termination: failed`.
-It never truncates or silently drops the descriptor.
-This preflight prevents a representability failure from emitting a partial
-set. As with any stream, an external callback failure after emission starts
+Each chunk has at least one descriptor. A descriptor larger than 920 KiB is
+kept whole in its own chunk. The output writer splits any large record without
+loss. As with any stream, an external callback failure after emission starts
 can still interrupt delivery. A callback failure stops the run immediately.
 The module does not try to send a status record through the failed callback.
 
@@ -181,8 +176,8 @@ The module does not try to send a status record through the failed callback.
 **Source:** Derived — Kangal record classification
 
 Selects the schema: `process`, `descriptor_owner`,
-`file_descriptor_chunk`, `parser_diagnostic`, `unrepresentable_record`,
-`collection_error`, or `collection_status`.
+`file_descriptor_chunk`, `parser_diagnostic`, `collection_error`, or
+`collection_status`.
 
 **process conditions**
 
@@ -212,8 +207,7 @@ description. Minimal args-only processes use snapshot start because their
 start-time field is association evidence, not a safely joined process time.
 
 `descriptor_owner`, `file_descriptor_chunk`, `parser_diagnostic`,
-`unrepresentable_record`, `collection_error`, and `collection_status` use the
-snapshot-start time. For `collection_status`,
+`collection_error`, and `collection_status` use the snapshot-start time. For `collection_status`,
 `event_time` is equal to `collected`. The
 matching `event_time_desc` states those semantics explicitly.
 
@@ -244,8 +238,8 @@ Victim PID when attribution is supported
 All field paths below start at the record root. Fields for another record kind are not present.
 Optional source fields are not present when the source did not supply the required value.
 
-Numeric identity fields are omitted, not zeroed, when conversion fails. A
-bounded `ps_unparseable_field` diagnostic retains the field name, occurrence
+Numeric identity fields are omitted, not zeroed, when conversion fails. The raw token is in `<field>_raw`. One
+per-field `ps_unparseable_field` diagnostic keeps the field name, occurrence
 count, and first raw token.
 
 ### `data.parent_process_id`
@@ -512,8 +506,6 @@ These fields appear on a chunked parent and its chunks. Join
 `descriptor_set_id` with the envelope `collection_id`;
 `descriptor_chunk_count` states how many linked chunks must be present.
 
-Identifies an unrepresentable descriptor or finalized chunk
-
 ### `data.descriptor_chunk_count`
 
 **Source:** Derived — collection-local overflow linkage
@@ -535,8 +527,6 @@ Record kind of the parent. Included on each `file_descriptor_chunk`.
 These fields appear on `file_descriptor_chunk`. Together with
 `descriptor_chunk_count`, they identify the parent kind, chunk order, starting
 descriptor offset, and number of descriptors in the chunk.
-
-Identifies an unrepresentable descriptor or finalized chunk
 
 ### `data.descriptor_start_index`
 
@@ -608,7 +598,7 @@ Device identifier, when reported
 
 **Source:** Derived
 
-Failing source: `ps` or `lsof`, or `output` on `unrepresentable_record`. On `collection_error`, it is the key in `source_errors`.
+Failing source: `ps` or `lsof`. On `collection_error`, it is the key in `source_errors`.
 
 ### `data.class`
 
@@ -622,33 +612,31 @@ Stable diagnostic category used to group the failure
 
 Sanitised explanation without raw argv, paths, or endpoints
 
-`parser_diagnostic` and `unrepresentable_record` use `source`, `class`, and a
-sanitised `message`. The module never puts raw host evidence into the message.
-Where required, bounded data fields retain the raw token or excerpt.
-
-`unrepresentable_record` includes `failed_record_kind`, `limit_bytes`, the
-encoded size when available, PID and lsof observation identifiers when known,
-and a bounded command excerpt for a process parent. For a single oversized
-descriptor it also includes `fd` and `descriptor_index`. The descriptor name
-itself is not copied into the diagnostic because it caused the overflow.
+`parser_diagnostic` uses `source`, `class`, and a sanitised `message`. The module never puts raw host evidence into the message.
+Where required, data fields keep the full raw token or line.
 
 ### `data.raw`
 
-**Source:** Source token/line plus derived truncation flag
+**Source:** Source token or line
 
-Bounded malformed source evidence. A complete value (no `raw_truncated`) keeps the evidence, so the diagnostic counts in `parse_unparsed_count`.
+The full malformed source line or token. It keeps the evidence, so the diagnostic counts in `parse_unparsed_count`. On a `*_truncated_tail` diagnostic, it is the unterminated tail of a failed tool, and the diagnostic counts in `parse_errors`.
 
-### `data.raw_truncated`
+### `data.<field>_base64`
 
-**Source:** Source token/line plus derived truncation flag
+**Source:** `ps` or `lsof` output or stderr
 
-Bounded malformed source evidence
+Base64 of the exact bytes of a text field that is not valid UTF-8. Kangal writes it only for such a value, next to the text field. It applies to:
+
+- Process and owner records: `command`, `ps_comm`, `real_username`, `effective_username`, `process_status_raw`, `elapsed_time`, `process_start_time_raw`, `<field>_raw`, `ps_args_effective_uid_raw`, `ps_args_start_time_raw`, `lsof_command`, `lsof_login`, `lsof_uid`, and `working_directory`.
+- Each `file_descriptors` object, also in chunk records: `name`, `file_type`, `access`, `protocol`, `size`, `offset`, `inode`, and `device`.
+- `parser_diagnostic` records: `raw`.
+- The status record: `lsof_stderr`, `ps_stderr`, and `ps_args_stderr`.
 
 ### `data.evidence_partial`
 
 **Source:** Derived
 
-`true` on a `parser_diagnostic` whose raw value is cut or not kept, and on every `unrepresentable_record`. The status counts these records in `evidence_partial_emitted`.
+`true` on a `parser_diagnostic` whose raw value is not kept and on a `*_truncated_tail` diagnostic. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.<field>_raw`
 
@@ -660,55 +648,13 @@ On a `process` record, the raw token of a numeric identity field that is not an 
 
 **Source:** Derived
 
-Name of the field that caused this bounded diagnostic.
+Name of the field that caused this per-field diagnostic.
 
 ### `data.count`
 
 **Source:** Derived
 
-Number of failures counted by this bounded diagnostic.
-
-### `data.failed_record_kind`
-
-**Source:** Derived
-
-Record shape that could not be emitted losslessly
-
-### `data.limit_bytes`
-
-**Source:** Derived
-
-Configured ceiling and measured encoded size when available
-
-### `data.encoded_bytes`
-
-**Source:** Derived
-
-Configured ceiling and measured encoded size when available
-
-### `data.descriptor_index`
-
-**Source:** lsof plus derived linkage
-
-Identifies an unrepresentable descriptor or finalized chunk
-
-### `data.fd`
-
-**Source:** lsof plus derived linkage
-
-Identifies an unrepresentable descriptor or finalized chunk
-
-### `data.command_excerpt`
-
-**Source:** `ps args` plus derived truncation flag
-
-Bounded identity for an unrepresentable process parent
-
-### `data.command_excerpt_truncated`
-
-**Source:** `ps args` plus derived truncation flag
-
-Bounded identity for an unrepresentable process parent
+Number of failures counted by this per-field diagnostic.
 
 **Collection status**
 
@@ -732,8 +678,8 @@ describe source coverage. A source failure with usable salvaged evidence can
 still finish with `termination: completed` and `partial: true`. A structured ps
 invocation with no usable process row fails even when the command exited
 successfully. It emits a `collection_error` with the `ps structured` stage, sets `ps_snapshot_truncated: true`,
-and still salvages independent args/lsof evidence. Cancellation and
-unrepresentable records also stop the run.
+and still salvages independent args/lsof evidence. Cancellation also
+stops the run.
 
 ### `data.processes_listed_count`
 
@@ -883,19 +829,13 @@ Number of lsof working-directory observations whose PID is absent from the struc
 
 **Source:** Kangal record construction
 
-Source parse failures whose raw value is cut or not kept. Each diagnostic has `evidence_partial: true` and a `source_issues` entry. A value above 0 sets `partial`. A bounded per-field diagnostic counts every occurrence.
+Source parse failures whose raw value is not kept, and unterminated tails of failed tools. Each diagnostic has `evidence_partial: true` and a `source_issues` entry. A value above 0 sets `partial`. A per-field diagnostic counts every occurrence.
 
 ### `data.parse_unparsed_count`
 
 **Source:** Kangal record construction
 
-Source parse failures whose raw value stays in a record. The raw value is in the `process` record (`<field>_raw`, `process_start_time_raw`, `ps_args_effective_uid_raw`) or in a complete diagnostic `raw` excerpt. A join that loses no value also counts here. Each one has a `parser_diagnostic` record. It does not set `partial`.
-
-### `data.emission_errors`
-
-**Source:** Kangal record construction
-
-Hard record-representability failures. Each one has an `unrepresentable_record` record and stops the run. The run error goes to `source_errors["output"]`.
+Source parse failures whose raw value stays in a record. The raw value is in the `process` record (`<field>_raw`, `process_start_time_raw`, `ps_args_effective_uid_raw`) or in the full diagnostic `raw` value. A join that loses no value also counts here. Each one has a `parser_diagnostic` record. It does not set `partial`.
 
 ### `data.concurrent_invocation`
 

@@ -99,10 +99,10 @@ func TestStream_gitHooksOtherInstallErrorCandidate(t *testing.T) {
 	}
 }
 
-// TestStream_gitHooksOtherInstallTruncatedCandidate puts an oversized line in the Homebrew x86_64
-// gitconfig while /etc/gitconfig sets core.hooksPath. The winner stays the /etc value, and the
-// truncation is on the candidate and on the repository record.
-func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
+// TestStream_gitHooksOtherInstallLongLineKeepsValue puts a line over 1 MiB (the old line limit) before
+// core.hooksPath in the Homebrew x86_64 gitconfig while /etc/gitconfig sets core.hooksPath. The scan
+// reads past the long line: the candidate carries its value, and no config error is set.
+func TestStream_gitHooksOtherInstallLongLineKeepsValue(t *testing.T) {
 	root := t.TempDir()
 	scan := setupGitHooksHooklessRepo(t, root)
 	useSearchRoots(t, scan)
@@ -110,22 +110,26 @@ func TestStream_gitHooksOtherInstallTruncatedCandidate(t *testing.T) {
 	appleHooks := filepath.Join(root, "apple_hooks")
 	makeGitHooksTestHookDir(t, appleHooks, "#!/bin/sh\necho apple\n")
 	writeGitHooksTestFile(t, p.etcGitconfig, "[core]\n\thooksPath = "+appleHooks+"\n")
-	writeGitHooksTestFile(t, p.homebrewX8664Gitconfig, "# "+strings.Repeat("x", maxConfigLineBytes+16)+"\n")
+	x86Hooks := filepath.Join(root, "x86_hooks")
+	writeGitHooksTestFile(t, p.homebrewX8664Gitconfig, "# "+strings.Repeat("x", 1<<20+16)+"\n[core]\n\thooksPath = "+x86Hooks+"\n")
 	useGitHooksSystemPaths(t, p)
 
 	rec := theRepoRecord(t, runGitHooksStreamRecords(t))
 	if got, _ := rec.Data["core_hooks_path_config_origin"].(string); got != p.etcGitconfig {
 		t.Fatalf("core_hooks_path_config_origin = %q, want %q", got, p.etcGitconfig)
 	}
-	if got, _ := rec.Data["core_hooks_path_config_truncated"].(bool); !got {
-		t.Fatalf("core_hooks_path_config_truncated = %v, want true", rec.Data["core_hooks_path_config_truncated"])
+	if v, ok := rec.Data["core_hooks_path_config_error"]; ok {
+		t.Fatalf("core_hooks_path_config_error = %v, want absent", v)
 	}
 	c := gitHooksCandidateByInstall(gitHooksCandidateEntries(t, rec), gitHooksInstallHomebrewX8664)
 	if c == nil {
 		t.Fatalf("no homebrew_x86_64 candidate; candidates=%v", rec.Data["core_hooks_path_system_candidates"])
 	}
-	if got, _ := c["config_truncated"].(bool); !got {
-		t.Fatalf("candidate config_truncated = %v, want true; candidate=%v", c["config_truncated"], c)
+	if got, _ := c["raw"].(string); got != x86Hooks {
+		t.Fatalf("candidate raw = %q, want %q; candidate=%v", got, x86Hooks, c)
+	}
+	if v, ok := c["config_error"]; ok {
+		t.Fatalf("candidate config_error = %v, want absent; candidate=%v", v, c)
 	}
 }
 
@@ -340,10 +344,8 @@ func TestStream_gitHooksCrossInstallFlagsOffWhenHigherScopeWins(t *testing.T) {
 			if got := rec.Data["core_hooks_path_scope"]; got != scope {
 				t.Fatalf("core_hooks_path_scope = %v, want %q", got, scope)
 			}
-			for _, key := range []string{"core_hooks_path_config_error", "core_hooks_path_config_truncated"} {
-				if v, ok := rec.Data[key]; ok {
-					t.Fatalf("%s = %v, want absent when %s wins", key, v, scope)
-				}
+			if v, ok := rec.Data["core_hooks_path_config_error"]; ok {
+				t.Fatalf("core_hooks_path_config_error = %v, want absent when %s wins", v, scope)
 			}
 			if paths := gitHooksConfigFileIssuePaths(t, rec.Data["config_file_issues"]); !slices.Contains(paths, p.homebrewArm64Gitconfig) {
 				t.Fatalf("config_file_issues paths = %v, want %q", paths, p.homebrewArm64Gitconfig)

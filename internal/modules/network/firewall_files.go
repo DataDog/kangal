@@ -149,7 +149,7 @@ func readFirewallEntry(dir *os.File, name string) firewallRead {
 	case baseline.Mode().IsRegular():
 		raw, info, err := safefile.ReadAllAt(dir, name, baseline)
 		if err != nil {
-			return firewallRead{state: firewallReadFailed, info: baseline, source: collection.FileSourceFstatat, stage: "read", err: err}
+			return firewallRead{state: firewallReadFailed, info: baseline, source: collection.FileSourceFstatat, stage: "read", err: err, raw: raw}
 		}
 		return firewallRead{state: firewallReadRegular, info: info, source: collection.FileSourceFstat, raw: raw}
 	default:

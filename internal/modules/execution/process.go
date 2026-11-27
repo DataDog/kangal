@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,13 +42,9 @@ const (
 	// processKindDiagnostic is a parser or join diagnostic for one item of
 	// ps or lsof output.
 	processKindDiagnostic = "parser_diagnostic"
-	// processKindUnrepresentable is the diagnostic of one record that the
-	// module cannot emit within the record size limit.
-	processKindUnrepresentable = "unrepresentable_record"
 
-	processSourcePS     = "ps"
-	processSourceLSOF   = "lsof"
-	processSourceOutput = "output"
+	processSourcePS   = "ps"
+	processSourceLSOF = "lsof"
 
 	// Stages in the source_errors text of a failed tool.
 	processStagePSStructured = "ps structured"
@@ -86,9 +83,9 @@ const (
 	descriptorStorageInline  = "inline"
 	descriptorStorageChunked = "chunked"
 
-	// processMaxRawEvidenceBytes caps bounded raw excerpts (duplicate args
-	// rows) and the tool stderr in Debug logs.
-	processMaxRawEvidenceBytes = 512
+	// processMaxDebugStderrBytes limits the tool stderr in Debug logs only.
+	// The status record keeps the full stderr.
+	processMaxDebugStderrBytes = 512
 
 	// ps/lsof are read-only OS-vendor tools.
 	processPSPath      = "/bin/ps"
@@ -96,8 +93,12 @@ const (
 	processPSTimeout   = 10 * time.Second
 	processLSOFTimeout = 30 * time.Second
 
-	// Every emitted record is JSON-encoded and checked against this ceiling.
-	processMaxRecordEncodedBytes = 920 << 10
+	// processDescriptorChunkBytes is the encoded size above which a
+	// descriptor set moves to file_descriptor_chunk records. It is not a
+	// limit on evidence: the output writer splits any large record without
+	// loss. Chunks keep each descriptor group a separate, searchable Datadog
+	// event. A single descriptor larger than this value gets its own chunk.
+	processDescriptorChunkBytes = 920 << 10
 
 	// lsof pseudo-FDs that are not numeric descriptors. cwd is consumed as
 	// working-directory metadata; the rest are excluded.
@@ -240,7 +241,6 @@ type processStats struct {
 	orphanedCWD                  int
 	parseErrors                  int
 	parseUnparsed                int
-	emissionErrors               int
 	lsofStderr                   string // lsof stderr of the run, durable coverage evidence
 	psStderr                     string // structured ps stderr of the run, kept in full
 	psArgsStderr                 string // args ps stderr of the run, kept in full
@@ -253,9 +253,9 @@ func newProcessStats() *processStats { return &processStats{concurrentInvocation
 
 // Stream runs ps and lsof concurrently, joins their snapshots by PID, and
 // emits process, descriptor_owner, file_descriptor_chunk, parser_diagnostic,
-// unrepresentable_record, collection_error, and collection_status records. A
-// structured ps failure with no usable row, context cancellation, an
-// unrepresentable record, or a sink callback failure ends the module.
+// collection_error, and collection_status records. A structured ps failure
+// with no usable row, context cancellation, or a sink callback failure ends
+// the module.
 // Args-ps and lsof failures degrade to salvaged evidence: a failed tool with
 // usable output gets a source error, and a failed tool without usable output
 // gets a collection_error record.
@@ -296,9 +296,6 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 
 	emit := func(record types.Record) error {
 		record.CollectionID = state.collectionID
-		if err := validateRecordSize(record); err != nil {
-			return err
-		}
 		if err := st.Emit(record); err != nil {
 			return fmt.Errorf("process: emit %v record: %w", record.Data["record_kind"], err)
 		}
@@ -319,7 +316,7 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 	aRes, bRes, lRes := <-aCh, <-bCh, <-lCh
 
 	collectErr := collect(ctx, state, aRes, bRes, lRes, emit)
-	addProcessStatus(ctx, st, state, collectErr)
+	addProcessStatus(st, state)
 	// A fatal ps failure is already in source_errors. Finish gets its text
 	// as the run error, so the text is not added again under lsof.
 	finishErr := collectErr
@@ -342,8 +339,7 @@ func (m processModule) Stream(ctx context.Context, run *collection.Run, sink fun
 		Int("processes_emitted", state.stats.processesEmitted).
 		Int("file_descriptors_emitted", state.stats.fileDescriptorsEmitted).
 		Int("parse_errors", state.stats.parseErrors).
-		Int("parse_unparsed", state.stats.parseUnparsed).
-		Int("emission_errors", state.stats.emissionErrors)
+		Int("parse_unparsed", state.stats.parseUnparsed)
 	if collectErr != nil {
 		finished = finished.Err(collectErr)
 	}
@@ -396,7 +392,7 @@ func emitParseErrors(
 func emitDiagnostic(state *processRunState, source string, e processParseError, emit func(types.Record) error) error {
 	logParseError(source, e)
 	rec := newProcessDiagnosticRecord(state, source, e.class, e.message, e.pid, e.data)
-	if e.rawKept() {
+	if e.hasRaw() && !e.lost {
 		state.stats.parseUnparsed += e.occurrences()
 	} else {
 		state.stats.parseErrors += e.occurrences()
@@ -414,10 +410,11 @@ func processToolPath(source string) string {
 	return processPSPath
 }
 
-// salvageStdout returns the stdout of a possibly-failed invocation with any
-// unterminated tail segment dropped. A partial line is not whole evidence:
-// when a drop occurs it is surfaced as a parser_diagnostic with
-// evidence_partial and counted in parse_errors. Stderr never enters this path (it may carry
+// salvageStdout returns the stdout of a possibly-failed invocation without
+// the unterminated tail segment. The parsers do not get a partial line, but
+// the tail bytes stay as raw in a parser_diagnostic. The diagnostic has
+// evidence_partial and counts in parse_errors because the tool failed and
+// the rest of that line is lost. Stderr never enters this path (it may carry
 // private paths or argv); callers log it truncated at Debug.
 func salvageStdout(
 	state *processRunState,
@@ -430,9 +427,11 @@ func salvageStdout(
 	if res.err == nil || len(res.res.stdout) == 0 {
 		return res.res.stdout, nil
 	}
-	out, dropped := dropUnterminatedTail(res.res.stdout, delimiter, trailingFraming)
-	if dropped {
-		if err := emitDiagnostic(state, source, processParseError{class: class, message: message}, emit); err != nil {
+	out, tail, cut := splitUnterminatedTail(res.res.stdout, delimiter, trailingFraming)
+	if cut {
+		diagnostic := processParseError{class: class, message: message, lost: true,
+			data: map[string]any{"raw": string(tail)}}
+		if err := emitDiagnostic(state, source, diagnostic, emit); err != nil {
 			return nil, err
 		}
 	}
@@ -499,21 +498,22 @@ func collect(
 
 	// A failing tool may still have produced usable stdout; salvage it. A
 	// killed process can also leave an unterminated tail segment, and a
-	// partial line is not whole evidence: drop it and surface the drop.
+	// partial line is not whole evidence: keep it out of the parsers and keep
+	// its bytes as raw in a diagnostic.
 	// stderr stays out of these paths; addProcessStatus keeps it in full in
 	// the status record, and it is logged truncated at Debug.
 	aStdout, err := salvageStdout(state, aRes, processSourcePS, "ps_truncated_tail",
-		"ps structured output ended mid-line; the partial tail line was omitted", '\n', "", emit)
+		"ps structured output ended mid-line; the partial tail line is kept as raw only", '\n', "", emit)
 	if err != nil {
 		return err
 	}
 	bStdout, err := salvageStdout(state, bRes, processSourcePS, "ps_args_truncated_tail",
-		"ps args output ended mid-line; the partial tail line was omitted", '\n', "", emit)
+		"ps args output ended mid-line; the partial tail line is kept as raw only", '\n', "", emit)
 	if err != nil {
 		return err
 	}
 	lStdout, err := salvageStdout(state, lRes, processSourceLSOF, "lsof_truncated_tail",
-		"lsof output ended mid-field; the partial tail field was omitted", 0, "\r\n", emit)
+		"lsof output ended mid-field; the partial tail field is kept as raw only", 0, "\r\n", emit)
 	if err != nil {
 		return err
 	}
@@ -690,7 +690,7 @@ func emitProcessRecords(
 				return err
 			}
 		} else {
-			if err := emitStandaloneRecord(state, rec, emit); err != nil {
+			if err := emit(rec); err != nil {
 				return err
 			}
 			state.stats.processesEmitted++
@@ -723,7 +723,7 @@ func emitMinimalProcessRecords(
 		if contestedByPID[pid] {
 			rec.Data["command_contested"] = true
 		}
-		if err := emitStandaloneRecord(state, rec, emit); err != nil {
+		if err := emit(rec); err != nil {
 			return err
 		}
 		state.stats.processesEmitted++
@@ -890,30 +890,32 @@ func corroborateProcessAssociation(identity lsofIdentity, core processCore) (des
 }
 
 // processParseError is a sanitized parse failure. The optional data map
-// carries durable bounded evidence payloads (a raw excerpt, a field name and
+// carries durable evidence payloads (the full raw line, a field name and
 // occurrence count) — the message stays evidence-safe; raw evidence lives in
-// data fields, the process_start_time_raw precedent.
+// data fields, the process_start_time_raw precedent. lost marks a failure
+// where evidence is gone even though raw is kept (a failed tool's tail).
 type processParseError struct {
 	class   string
 	message string
 	pid     int
 	data    map[string]any
+	lost    bool
 }
 
-// rawKept reports whether the raw value of the failure stays in a record
+// hasRaw reports whether the raw value of the failure stays in a record
 // (R4). The value of these classes stays in the process record or the
 // diagnostic: an unparsed numeric field (<field>_raw), an unparsed or
 // ambiguous lstart (process_start_time_raw), an unparsed args UID
 // (ps_args_effective_uid_raw), and joins that lose no value. Every other
-// class keeps its raw value only as an excerpt that is not truncated.
-func (e processParseError) rawKept() bool {
+// class keeps its value as the full raw line in the diagnostic.
+func (e processParseError) hasRaw() bool {
 	switch e.class {
 	case "ps_unparseable_field", "ps_unparseable_lstart", "ps_ambiguous_lstart",
 		"ps_args_unparseable_uid", "ps_args_unjoinable_pid", "lsof_uid_unavailable":
 		return true
 	}
-	_, hasRaw := e.data["raw"]
-	return hasRaw && e.data["raw_truncated"] != true
+	_, ok := e.data["raw"]
+	return ok
 }
 
 // logParseError mirrors a durable parser diagnostic to the debug log without
@@ -1011,14 +1013,9 @@ func parsePSStructured(out []byte, snapshotStart time.Time) (map[int]processCore
 		if len(line) == 0 {
 			continue
 		}
-		// A dropped line is still evidence: carry a bounded excerpt (structured
-		// ps rows contain no argv, only comm, so the excerpt is evidence-safe),
-		// marked when truncation occurred like every other capped raw field.
-		lineExcerpt, lineExcerptTruncated := truncateRunes(string(line), processMaxRawEvidenceBytes)
-		lineData := map[string]any{"raw": lineExcerpt}
-		if lineExcerptTruncated {
-			lineData["raw_truncated"] = true
-		}
+		// A dropped line is still evidence: carry the full line (structured
+		// ps rows contain no argv, only comm, so the line is evidence-safe).
+		lineData := map[string]any{"raw": string(line)}
 		// pid ppid ruid uid svuid rgid gid svgid ruser user stat | lstart(5) |
 		// etime(1) = 17 fixed tokens. comm is the untouched remainder after
 		// exactly one ps field separator, so repeated whitespace remains source
@@ -1259,11 +1256,7 @@ func parsePSArgs(out []byte, cores map[int]processCore, structuredTruncated bool
 		if len(line) == 0 {
 			continue
 		}
-		excerpt, excerptTruncated := truncateRunes(string(line), processMaxRawEvidenceBytes)
-		lineData := map[string]any{"raw": excerpt}
-		if excerptTruncated {
-			lineData["raw_truncated"] = true
-		}
+		lineData := map[string]any{"raw": string(line)}
 		fields, command, ok := splitPSFixedFields(line, 7)
 		if !ok {
 			errs = append(errs, processParseError{
@@ -1445,13 +1438,8 @@ func parseLsof(out []byte, stats *processStats) ([]lsofProcessObservation, []pro
 				// A block whose PID cannot be parsed must not inherit the
 				// previous block's PID: its descriptors are emitted against
 				// an unknown (0) PID and the failure is surfaced.
-				excerpt, excerptTruncated := truncateRunes(value, processMaxRawEvidenceBytes)
-				unparseablePIDData := map[string]any{"raw": excerpt}
-				if excerptTruncated {
-					unparseablePIDData["raw_truncated"] = true
-				}
 				errs = append(errs, processParseError{class: "lsof_unparseable_pid",
-					message: "lsof p field is not an integer PID", data: unparseablePIDData})
+					message: "lsof p field is not an integer PID", data: map[string]any{"raw": value}})
 				continue
 			}
 			current.pid = newPID
@@ -1594,7 +1582,7 @@ func putPSNumericIdentity(data map[string]any, core processCore) {
 		data["saved_gid"] = core.savedGID
 	}
 	for field, raw := range core.unparsedFields {
-		data[field+"_raw"] = raw
+		putProcessText(data, field+"_raw", raw)
 	}
 }
 
@@ -1610,15 +1598,15 @@ func newProcessRecord(
 	commandAssociation descriptorAssociation,
 ) types.Record {
 	data := map[string]any{
-		"record_kind":        processKindProcess,
-		"process_id":         core.pid,
-		"real_username":      core.realUsername,
-		"effective_username": core.effectiveUsername,
-		"process_status_raw": core.statusRaw,
-		"elapsed_time":       core.etime,
+		"record_kind": processKindProcess,
+		"process_id":  core.pid,
 	}
+	putProcessText(data, "real_username", core.realUsername)
+	putProcessText(data, "effective_username", core.effectiveUsername)
+	putProcessText(data, "process_status_raw", core.statusRaw)
+	putProcessText(data, "elapsed_time", core.etime)
 	if commandMatched {
-		data["command"] = command
+		putProcessText(data, "command", command)
 	}
 	data["command_association_state"] = commandAssociation.state
 	data["command_association_reason"] = commandAssociation.reason
@@ -1627,7 +1615,7 @@ func newProcessRecord(
 		// ps comm is source-reported command identity. It may be a path, a
 		// basename, or another kernel-supplied label; it is not a verified
 		// executable path.
-		data["ps_comm"] = core.comm
+		putProcessText(data, "ps_comm", core.comm)
 	}
 	var eventTime time.Time
 	var eventDesc string
@@ -1636,7 +1624,7 @@ func newProcessRecord(
 		data["process_start_time"] = eventTime.Format(time.RFC3339Nano)
 		eventDesc = processEventTimeProcess
 		if core.startTimeAmbiguous {
-			data["process_start_time_raw"] = core.lstartRaw
+			putProcessText(data, "process_start_time_raw", core.lstartRaw)
 			data["process_start_time_ambiguous"] = true
 			eventDesc = "kernel process start time (ambiguous local wall time; one possible instant emitted)"
 		}
@@ -1644,7 +1632,7 @@ func newProcessRecord(
 		eventTime = state.snapshotStart
 		eventDesc = "kernel process start time (unparseable lstart; using snapshot start time)"
 		if core.lstartRaw != "" {
-			data["process_start_time_raw"] = core.lstartRaw
+			putProcessText(data, "process_start_time_raw", core.lstartRaw)
 		}
 	}
 	return types.Record{
@@ -1671,16 +1659,16 @@ func putLSOFObservation(state *processRunState, data map[string]any, observation
 	data["lsof_observation_index"] = observation.index
 	data["file_descriptors_observed_at"] = state.snapshotStart.Format(time.RFC3339Nano)
 	if observation.identity.command != "" {
-		data["lsof_command"] = observation.identity.command
+		putProcessText(data, "lsof_command", observation.identity.command)
 	}
 	if observation.identity.login != "" {
-		data["lsof_login"] = observation.identity.login
+		putProcessText(data, "lsof_login", observation.identity.login)
 	}
 	if observation.identity.uid != "" {
-		data["lsof_uid"] = observation.identity.uid
+		putProcessText(data, "lsof_uid", observation.identity.uid)
 	}
 	if observation.cwd != "" {
-		data["working_directory"] = observation.cwd
+		putProcessText(data, "working_directory", observation.cwd)
 	}
 	if observation.association.state == processAssociationMismatch {
 		data["uid_mismatch"] = true
@@ -1714,28 +1702,20 @@ func newDescriptorOwner(state *processRunState, observation lsofProcessObservati
 // newDescriptorData builds the lossless descriptor object embedded in an
 // owner or process record (or, on overflow, in a linked chunk record).
 func newDescriptorData(fd lsofFD) map[string]any {
-	data := map[string]any{
-		"fd":        fd.fd,
-		"file_type": fd.fileType,
-		"name":      fd.name,
-	}
-	if fd.access != "" {
-		data["access"] = fd.access
-	}
-	if fd.protocol != "" {
-		data["protocol"] = fd.protocol
-	}
-	if fd.size != "" {
-		data["size"] = fd.size
-	}
-	if fd.offset != "" {
-		data["offset"] = fd.offset
-	}
-	if fd.inode != "" {
-		data["inode"] = fd.inode
-	}
-	if fd.device != "" {
-		data["device"] = fd.device
+	data := map[string]any{"fd": fd.fd}
+	putProcessText(data, "file_type", fd.fileType)
+	putProcessText(data, "name", fd.name)
+	for _, field := range []struct{ key, value string }{
+		{"access", fd.access},
+		{"protocol", fd.protocol},
+		{"size", fd.size},
+		{"offset", fd.offset},
+		{"inode", fd.inode},
+		{"device", fd.device},
+	} {
+		if field.value != "" {
+			putProcessText(data, field.key, field.value)
+		}
 	}
 	return data
 }
@@ -1746,10 +1726,9 @@ type descriptorChunkRange struct {
 }
 
 // emitDescriptorSet emits an owner and all of its descriptors as one record
-// whenever possible. On overflow it plans deterministic contiguous chunks,
-// validates the parent and every chunk before emitting the parent, then emits
-// them in order. This preflight prevents representability failures from
-// leaving a partial descriptor set.
+// when the record is not larger than processDescriptorChunkBytes. A larger
+// set moves to deterministic contiguous chunks: the parent first, then every
+// chunk in order.
 func emitDescriptorSet(
 	ctx context.Context,
 	state *processRunState,
@@ -1766,11 +1745,7 @@ func emitDescriptorSet(
 	inline.Data["file_descriptor_storage"] = descriptorStorageInline
 	inline.Data["file_descriptor_count"] = len(descriptors)
 	inline.Data["file_descriptors"] = descriptors
-	inlineSize, err := encodedRecordSize(inline)
-	if err != nil {
-		return false, emitUnrepresentableRecord(state, inline, 0, err, nil, emit)
-	}
-	if inlineSize <= processMaxRecordEncodedBytes {
+	if encodedRecordSize(inline) <= processDescriptorChunkBytes || len(descriptors) == 0 {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -1781,48 +1756,14 @@ func emitDescriptorSet(
 		state.stats.fileDescriptorsEmitted += len(descriptors)
 		return true, nil
 	}
-	if len(descriptors) == 0 {
-		return false, emitUnrepresentableRecord(state, inline, inlineSize, nil, nil, emit)
-	}
 
 	descriptorSetID := fmt.Sprintf("lsof:%d", observation.index)
-	ranges, err := planDescriptorChunks(state, parent, observation, descriptorSetID, descriptors)
-	if err != nil {
-		var unrepresentable *descriptorUnrepresentableError
-		if errors.As(err, &unrepresentable) {
-			return false, emitUnrepresentableRecord(state, unrepresentable.record, unrepresentable.encodedBytes,
-				unrepresentable.cause, unrepresentable.extra, emit)
-		}
-		return false, fmt.Errorf("process: plan descriptor chunks: %w", err)
-	}
+	ranges := planDescriptorChunks(state, parent, observation, descriptorSetID, descriptors)
 	chunkedParent := cloneProcessRecord(parent)
 	chunkedParent.Data["file_descriptor_storage"] = descriptorStorageChunked
 	chunkedParent.Data["file_descriptor_count"] = len(descriptors)
 	chunkedParent.Data["descriptor_set_id"] = descriptorSetID
 	chunkedParent.Data["descriptor_chunk_count"] = len(ranges)
-
-	chunks := make([]types.Record, 0, len(ranges))
-	for i, chunkRange := range ranges {
-		chunk := newDescriptorChunk(state, chunkedParent, observation, descriptorSetID,
-			i, len(ranges), chunkRange.start, descriptors[chunkRange.start:chunkRange.end])
-		chunks = append(chunks, chunk)
-	}
-
-	// Recheck the finalized records with the exact chunk count before any
-	// member of the set reaches the callback.
-	if size, sizeErr := encodedRecordSize(chunkedParent); sizeErr != nil || size > processMaxRecordEncodedBytes {
-		return false, emitUnrepresentableRecord(state, chunkedParent, size, sizeErr, nil, emit)
-	}
-	for i, chunk := range chunks {
-		size, sizeErr := encodedRecordSize(chunk)
-		if sizeErr != nil || size > processMaxRecordEncodedBytes {
-			extra := map[string]any{
-				"descriptor_set_id":      descriptorSetID,
-				"descriptor_chunk_index": i,
-			}
-			return false, emitUnrepresentableRecord(state, chunk, size, sizeErr, extra, emit)
-		}
-	}
 
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -1830,14 +1771,16 @@ func emitDescriptorSet(
 	if err := emit(chunkedParent); err != nil {
 		return false, err
 	}
-	for i, chunk := range chunks {
+	for i, chunkRange := range ranges {
 		if err := ctx.Err(); err != nil {
 			return true, err
 		}
+		chunk := newDescriptorChunk(state, chunkedParent, observation, descriptorSetID,
+			i, len(ranges), chunkRange.start, descriptors[chunkRange.start:chunkRange.end])
 		if err := emit(chunk); err != nil {
 			return true, err
 		}
-		count := ranges[i].end - ranges[i].start
+		count := chunkRange.end - chunkRange.start
 		state.stats.fileDescriptorsChunked += count
 		state.stats.fileDescriptorsEmitted += count
 		state.stats.descriptorChunksEmitted++
@@ -1847,48 +1790,32 @@ func emitDescriptorSet(
 }
 
 // planDescriptorChunks encodes each descriptor once, then greedily packs the
-// largest contiguous range using an exact empty-chunk baseline plus JSON array
-// payload and integer-width deltas. This keeps planning linear in descriptor
-// bytes. It starts with a one-digit chunk-count hint and replans only when the
-// result crosses a decimal-width boundary.
+// largest contiguous range that fits processDescriptorChunkBytes using an
+// exact empty-chunk baseline plus JSON array payload and integer-width
+// deltas. Every chunk takes at least one descriptor, so a descriptor larger
+// than the chunk size is kept whole in its own chunk. This keeps planning
+// linear in descriptor bytes. It starts with a one-digit chunk-count hint and
+// replans only when the result crosses a decimal-width boundary.
 func planDescriptorChunks(
 	state *processRunState,
 	parent types.Record,
 	observation lsofProcessObservation,
 	descriptorSetID string,
 	descriptors []map[string]any,
-) ([]descriptorChunkRange, error) {
+) []descriptorChunkRange {
 	descriptorSizes := make([]int, len(descriptors))
 	for i, descriptor := range descriptors {
-		size, err := jsonValueSize(descriptor)
-		if err != nil {
-			candidate := newDescriptorChunk(state, parent, observation, descriptorSetID,
-				0, len(descriptors), i, descriptors[i:i+1])
-			fd, _ := descriptor["fd"].(int)
-			return nil, &descriptorUnrepresentableError{
-				record: candidate,
-				cause:  err,
-				extra: map[string]any{
-					"descriptor_set_id": descriptorSetID,
-					"descriptor_index":  i,
-					"fd":                fd,
-				},
-			}
-		}
-		descriptorSizes[i] = size
+		descriptorSizes[i] = jsonValueSize(descriptor)
 	}
 	chunkCountHint := 1
 	for {
-		ranges, err := packDescriptorChunks(state, parent, observation, descriptorSetID,
+		ranges := packDescriptorChunks(state, parent, observation, descriptorSetID,
 			descriptors, descriptorSizes, chunkCountHint)
-		if err != nil {
-			return nil, err
-		}
 		// Only decimal width affects encoded size. Replan when the result
 		// crosses a digit boundary; otherwise the exact finalized count has
 		// the same size as the hint used for packing.
 		if len(strconv.Itoa(len(ranges))) <= len(strconv.Itoa(chunkCountHint)) {
-			return ranges, nil
+			return ranges
 		}
 		chunkCountHint = len(ranges)
 	}
@@ -1902,22 +1829,12 @@ func packDescriptorChunks(
 	descriptors []map[string]any,
 	descriptorSizes []int,
 	chunkCountHint int,
-) ([]descriptorChunkRange, error) {
+) []descriptorChunkRange {
 	ranges := make([]descriptorChunkRange, 0)
 	for start := 0; start < len(descriptors); {
 		emptyChunk := newDescriptorChunk(state, parent, observation, descriptorSetID,
 			len(ranges), chunkCountHint, start, descriptors[start:start])
-		baseSize, err := encodedRecordSize(emptyChunk)
-		if err != nil {
-			return nil, &descriptorUnrepresentableError{
-				record: emptyChunk,
-				cause:  err,
-				extra: map[string]any{
-					"descriptor_set_id": descriptorSetID,
-					"descriptor_index":  start,
-				},
-			}
-		}
+		baseSize := encodedRecordSize(emptyChunk)
 
 		end := start
 		payloadSize := 0
@@ -1928,58 +1845,26 @@ func packDescriptorChunks(
 				nextPayloadSize++ // comma between adjacent array elements
 			}
 			countWidthDelta := len(strconv.Itoa(count)) - 1 // baseline contains 0
-			if baseSize+nextPayloadSize+countWidthDelta > processMaxRecordEncodedBytes {
+			if end > start && baseSize+nextPayloadSize+countWidthDelta > processDescriptorChunkBytes {
 				break
 			}
 			payloadSize = nextPayloadSize
 			end++
 		}
-		if end == start {
-			fd, _ := descriptors[start]["fd"].(int)
-			candidate := newDescriptorChunk(state, parent, observation, descriptorSetID,
-				len(ranges), chunkCountHint, start, descriptors[start:start+1])
-			size, sizeErr := encodedRecordSize(candidate)
-			return nil, &descriptorUnrepresentableError{
-				record:       candidate,
-				encodedBytes: size,
-				cause:        sizeErr,
-				extra: map[string]any{
-					"descriptor_set_id": descriptorSetID,
-					"descriptor_index":  start,
-					"fd":                fd,
-				},
-			}
-		}
 		ranges = append(ranges, descriptorChunkRange{start: start, end: end})
 		start = end
 	}
-	return ranges, nil
+	return ranges
 }
 
 // jsonValueSize returns the compact encoded size of one JSON value using the
 // same HTML-escaping policy as Record.JSONLine.
-func jsonValueSize(value any) (int, error) {
+func jsonValueSize(value any) int {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(value); err != nil {
-		return 0, err
-	}
-	return len(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})), nil
-}
-
-type descriptorUnrepresentableError struct {
-	record       types.Record
-	encodedBytes int
-	cause        error
-	extra        map[string]any
-}
-
-func (e *descriptorUnrepresentableError) Error() string {
-	if e.cause != nil {
-		return fmt.Sprintf("descriptor record cannot be encoded: %v", e.cause)
-	}
-	return fmt.Sprintf("descriptor record is %d bytes, exceeding the %d-byte limit", e.encodedBytes, processMaxRecordEncodedBytes)
+	_ = encoder.Encode(value)
+	return len(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}))
 }
 
 // newDescriptorChunk builds a link-only overflow record. Process
@@ -2023,8 +1908,8 @@ func newDescriptorChunk(
 }
 
 // newProcessDiagnosticRecord builds a parser_diagnostic record. The
-// optional extra data maps are merged in for diagnostics that carry bounded
-// raw evidence; the message itself stays sanitized.
+// optional extra data maps are merged in for diagnostics that carry raw
+// evidence; the message itself stays sanitized.
 func newProcessDiagnosticRecord(state *processRunState, source, class, message string, pid int, extra ...map[string]any) types.Record {
 	data := map[string]any{
 		"record_kind": processKindDiagnostic,
@@ -2037,6 +1922,9 @@ func newProcessDiagnosticRecord(state *processRunState, source, class, message s
 	}
 	for _, m := range extra {
 		maps.Copy(data, m)
+	}
+	if raw, ok := data["raw"].(string); ok {
+		putProcessText(data, "raw", raw)
 	}
 	return types.Record{
 		Module:        processModuleName,
@@ -2055,9 +1943,8 @@ func newProcessDiagnosticRecord(state *processRunState, source, class, message s
 // addProcessStatus writes the counters of the run to the status. Each lsof
 // stderr line becomes an issue of kind stderr: the line is kept, so it does
 // not set partial. The full stderr of lsof and of the two ps runs is also
-// kept, with no cap, as lsof_stderr, ps_stderr and ps_args_stderr (R13). collect records the failed ps and lsof sources. A record
-// that cannot be emitted puts the run error under source_errors["output"].
-func addProcessStatus(ctx context.Context, st *collection.Status, state *processRunState, collectErr error) {
+// kept, with no cap, as lsof_stderr, ps_stderr and ps_args_stderr (R13). collect records the failed ps and lsof sources.
+func addProcessStatus(st *collection.Status, state *processRunState) {
 	stats := state.stats
 	eligibleDescriptors := stats.fileDescriptorsListed - stats.socketFDsExcluded
 	for _, counter := range []struct {
@@ -2089,7 +1976,6 @@ func addProcessStatus(ctx context.Context, st *collection.Status, state *process
 		{"orphaned_cwd_count", stats.orphanedCWD},
 		{"parse_errors", stats.parseErrors},
 		{"parse_unparsed_count", stats.parseUnparsed},
-		{"emission_errors", stats.emissionErrors},
 	} {
 		st.Add(counter.name, counter.n)
 	}
@@ -2104,17 +1990,15 @@ func addProcessStatus(ctx context.Context, st *collection.Status, state *process
 	} {
 		if stderr.text != "" {
 			st.Set(stderr.key, stderr.text)
+			if !utf8.ValidString(stderr.text) {
+				st.Set(stderr.key+"_base64", base64.StdEncoding.EncodeToString([]byte(stderr.text)))
+			}
 		}
 	}
 	for _, line := range strings.Split(stats.lsofStderr, "\n") {
 		if line = strings.TrimRight(line, "\r"); strings.TrimSpace(line) != "" {
 			st.Issue(collection.Issue{Kind: "stderr", Path: processLSOFPath, Error: line})
 		}
-	}
-	var sinkErr *collection.SinkError
-	if stats.emissionErrors > 0 && collectErr != nil && ctx.Err() == nil && !errors.As(collectErr, &sinkErr) {
-		st.SourceError(processSourceOutput, collectErr.Error())
-		state.fatalSourceText = ""
 	}
 }
 
@@ -2123,95 +2007,13 @@ func cloneProcessRecord(record types.Record) types.Record {
 	return record
 }
 
-func encodedRecordSize(record types.Record) (int, error) {
-	encoded, err := record.JSONLine()
-	return len(encoded), err
-}
-
-func validateRecordSize(record types.Record) error {
-	size, err := encodedRecordSize(record)
-	if err != nil {
-		return fmt.Errorf("process: encode %v record: %w", record.Data["record_kind"], err)
-	}
-	if size > processMaxRecordEncodedBytes {
-		return fmt.Errorf("process: %v record is %d bytes, exceeding the %d-byte limit",
-			record.Data["record_kind"], size, processMaxRecordEncodedBytes)
-	}
-	return nil
-}
-
-// emitStandaloneRecord applies the same fail-closed record-size contract to
-// records that do not own descriptor sets.
-func emitStandaloneRecord(state *processRunState, record types.Record, emit func(types.Record) error) error {
-	size, err := encodedRecordSize(record)
-	if err != nil || size > processMaxRecordEncodedBytes {
-		return emitUnrepresentableRecord(state, record, size, err, nil, emit)
-	}
-	return emit(record)
-}
-
-// emitUnrepresentableRecord emits one bounded diagnostic, then returns a hard
-// error. It never substitutes the diagnostic for the missing evidence and
-// continues: callers terminate the run so data loss cannot look complete.
-func emitUnrepresentableRecord(
-	state *processRunState,
-	record types.Record,
-	encodedBytes int,
-	cause error,
-	extra map[string]any,
-	emit func(types.Record) error,
-) error {
-	state.stats.emissionErrors++
-	data := victimData(record)
-	data["limit_bytes"] = processMaxRecordEncodedBytes
-	if encodedBytes > 0 {
-		data["encoded_bytes"] = encodedBytes
-	}
-	maps.Copy(data, extra)
-	message := "record exceeded the encoded size limit; collection stopped before emitting the incomplete record set"
-	problem := fmt.Errorf("process: %v record cannot be emitted losslessly", record.Data["record_kind"])
-	if cause != nil {
-		message = "record could not be JSON-encoded; collection stopped before emitting the incomplete record set"
-		problem = errors.Join(problem, cause)
-	}
-	diag := newProcessDiagnosticRecord(state, processSourceOutput, "record_unrepresentable",
-		message, victimPID(record), data)
-	diag.Data["record_kind"] = processKindUnrepresentable
-	diag.Data["evidence_partial"] = true
-	emitErr := emit(diag)
-	if emitErr != nil {
-		return errors.Join(problem, emitErr)
-	}
-	return problem
-}
-
-// victimPID returns the process an unrepresentable record was about, or 0
-// when the record carries no PID.
-func victimPID(record types.Record) int {
-	pid, _ := record.Data["process_id"].(int)
-	return pid
-}
-
-// victimData carries bounded victim identity on a hard size failure.
-func victimData(record types.Record) map[string]any {
-	data := map[string]any{"failed_record_kind": record.Data["record_kind"]}
-	if fd, ok := record.Data["fd"].(int); ok {
-		data["fd"] = fd
-	}
-	if observationIndex, ok := record.Data["lsof_observation_index"].(int); ok {
-		data["lsof_observation_index"] = observationIndex
-	}
-	if descriptorSetID, ok := record.Data["descriptor_set_id"].(string); ok {
-		data["descriptor_set_id"] = descriptorSetID
-	}
-	if cmd, ok := record.Data["command"].(string); ok && cmd != "" {
-		excerpt, truncated := truncateRunes(cmd, processMaxRawEvidenceBytes)
-		data["command_excerpt"] = excerpt
-		if truncated {
-			data["command_excerpt_truncated"] = true
-		}
-	}
-	return data
+// encodedRecordSize returns the encoded size of a record, which sets the
+// descriptor chunk bounds. Process records hold only strings, integers and
+// booleans from ps and lsof, and times from the ps lstart layout, so the
+// encode cannot fail. The writer encodes the emitted record again.
+func encodedRecordSize(record types.Record) int {
+	encoded, _ := record.JSONLine()
+	return len(encoded)
 }
 
 // newMinimalProcessRecord builds an args-only process record that could not be
@@ -2221,17 +2023,17 @@ func newMinimalProcessRecord(state *processRunState, pid int, evidence minimalPr
 	data := map[string]any{
 		"record_kind":        processKindProcess,
 		"process_id":         pid,
-		"command":            evidence.command,
 		"association_state":  evidence.association.state,
 		"association_reason": evidence.association.reason,
 	}
+	putProcessText(data, "command", evidence.command)
 	if evidence.effectiveUIDOK {
 		data["ps_args_effective_uid"] = evidence.effectiveUID
 	} else if evidence.effectiveUIDRaw != "" {
-		data["ps_args_effective_uid_raw"] = evidence.effectiveUIDRaw
+		putProcessText(data, "ps_args_effective_uid_raw", evidence.effectiveUIDRaw)
 	}
 	if evidence.lstartRaw != "" {
-		data["ps_args_start_time_raw"] = evidence.lstartRaw
+		putProcessText(data, "ps_args_start_time_raw", evidence.lstartRaw)
 	}
 	return types.Record{
 		Module:        processModuleName,
@@ -2247,15 +2049,15 @@ func newMinimalProcessRecord(state *processRunState, pid int, evidence minimalPr
 	}
 }
 
-// dropUnterminatedTail removes the trailing segment of a failed tool's
-// output that the tool never terminated: a killed process can stop
-// mid-line, and a partial line is not whole evidence. Some tools write
-// framing bytes after their final delimiter; trailingFraming declares those
-// bytes so complete output is not mistaken for a partial tail. It reports
-// whether a tail was dropped.
-func dropUnterminatedTail(out []byte, sep byte, trailingFraming string) ([]byte, bool) {
+// splitUnterminatedTail splits the trailing segment that a failed tool never
+// terminated from the rest of its output: a killed process can stop
+// mid-line. Some tools write framing bytes after their final delimiter;
+// trailingFraming declares those bytes so complete output is not mistaken for
+// a partial tail. It returns the terminated output, the tail bytes, and
+// whether a tail was found.
+func splitUnterminatedTail(out []byte, sep byte, trailingFraming string) ([]byte, []byte, bool) {
 	if len(out) == 0 {
-		return out, false
+		return out, nil, false
 	}
 
 	terminatedEnd := len(out)
@@ -2263,20 +2065,26 @@ func dropUnterminatedTail(out []byte, sep byte, trailingFraming string) ([]byte,
 		terminatedEnd--
 	}
 	if terminatedEnd > 0 && out[terminatedEnd-1] == sep {
-		return out, false
+		return out, nil, false
 	}
 
 	idx := bytes.LastIndexByte(out[:terminatedEnd], sep)
-	if idx < 0 {
-		return nil, true
-	}
-	return out[:idx+1], true
+	return out[:idx+1], out[idx+1:], true
 }
 
-// truncateRunes caps s at max bytes without splitting a UTF-8 rune, so
-// truncation never manufactures invalid bytes that encoding/json would
-// silently rewrite to U+FFFD — corrupted evidence. It reports whether
-// truncation occurred.
+// putProcessText writes value under key. When value is not valid UTF-8, it
+// also writes the exact bytes to key + "_base64", because JSON output
+// replaces those bytes with U+FFFD.
+func putProcessText(data map[string]any, key, value string) {
+	data[key] = value
+	if !utf8.ValidString(value) {
+		data[key+"_base64"] = base64.StdEncoding.EncodeToString([]byte(value))
+	}
+}
+
+// truncateRunes caps s at max bytes without splitting a UTF-8 rune, so a
+// Debug log line never ends in a broken character. It reports whether
+// truncation occurred. Evidence fields are never truncated.
 func truncateRunes(s string, maxBytes int) (string, bool) {
 	if len(s) <= maxBytes {
 		return s, false
@@ -2306,10 +2114,9 @@ func sanitizeErr(err error) string {
 // addProcessStatus keeps the full lsof and ps stderr in the status record.
 func logToolFailure(tool string, err error, stderr string) {
 	event := log.Debug().Str("tool", tool).Err(err)
-	// Rune-aware so a debug line never ends in a mangled character (the same
-	// standard truncateRunes applies to the evidence path).
+	// Rune-aware so a debug line never ends in a mangled character.
 	if stderr != "" {
-		if t, truncated := truncateRunes(stderr, processMaxRawEvidenceBytes); truncated {
+		if t, truncated := truncateRunes(stderr, processMaxDebugStderrBytes); truncated {
 			stderr = t + "..."
 		} else {
 			stderr = t

@@ -60,9 +60,6 @@ const (
 	systemProfilerTool    = "system_profiler"
 	bluetoothDataType     = "SPBluetoothDataType"
 	systemProfilerTimeout = 30 * time.Second
-	datadogLogSizeLimit   = 1_000_000
-	collectionIDSizeCheck = "00000000-0000-0000-0000-000000000000"
-	rawChunkSize          = 512_000
 	ssidKeyPrefix         = "wifi.network.ssid."
 )
 
@@ -673,88 +670,29 @@ func (wirelessModule) sourceFailure(path string, cause error, st *collection.Sta
 }
 
 // unparsedSource writes the raw bytes of a source that Kangal read but could
-// not decode. The unparsed_source record keeps all the bytes. When the
-// record is too large, unparsed_source_chunk records keep the bytes. No
-// evidence is missing, so the source does not set partial (R4).
+// not decode. The unparsed_source record keeps all the bytes. No evidence
+// is missing, so the source does not set partial (R4).
 func (wirelessModule) unparsedSource(source string, cause error, raw []byte, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, st *collection.Status) error {
 	log.Debug().Err(cause).Str("source", source).Int("bytes", len(raw)).Msg("wireless_devices: source did not decode; emitted raw bytes")
 
-	hash := rawSHA1(raw)
 	data := map[string]any{
 		"record_kind":  "unparsed_source",
 		"source":       source,
 		"parse_error":  cause.Error(),
 		"raw_length":   len(raw),
-		"raw_sha1":     hash,
+		"raw_sha1":     rawSHA1(raw),
 		"raw_encoding": "base64",
 		"raw_b64":      base64.StdEncoding.EncodeToString(raw),
 	}
 	rec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", data)
-	fits, err := recordFitsDatadogLimit(rec)
-	if err != nil {
-		return err
-	}
-	if fits {
-		if err := st.Emit(rec); err != nil {
-			return err
-		}
-		stats.unparsed++
-		return nil
-	}
-
-	delete(data, "raw_b64")
-	chunkCount := (len(raw) + rawChunkSize - 1) / rawChunkSize
-	data["raw_chunk_count"] = chunkCount
-	parentRec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", data)
-	if err := emitRecordWithinDatadogLimit(source, parentRec, st); err != nil {
+	if err := st.Emit(rec); err != nil {
 		return err
 	}
 	stats.unparsed++
-	for i := 0; i < chunkCount; i++ {
-		start := i * rawChunkSize
-		end := min(start+rawChunkSize, len(raw))
-		chunkData := map[string]any{
-			"record_kind":      "unparsed_source_chunk",
-			"source":           source,
-			"raw_encoding":     "base64",
-			"raw_length":       len(raw),
-			"raw_sha1":         hash,
-			"raw_chunk_index":  i,
-			"raw_chunk_count":  chunkCount,
-			"raw_chunk_offset": start,
-			"raw_b64":          base64.StdEncoding.EncodeToString(raw[start:end]),
-		}
-		chunkRec := newWirelessRecord(wirelessModuleName, "kangal", collectedAt, eventTime, eventDesc, source, cachedHostname(), "", chunkData)
-		if err := emitRecordWithinDatadogLimit(source, chunkRec, st); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
 func rawSHA1(raw []byte) string {
 	sum := sha1.Sum(raw)
 	return fmt.Sprintf("%x", sum[:])
-}
-
-func emitRecordWithinDatadogLimit(source string, rec types.Record, st *collection.Status) error {
-	fits, err := recordFitsDatadogLimit(rec)
-	if err != nil {
-		return err
-	}
-	if !fits {
-		return fmt.Errorf("%s: unparsed source record for %s exceeds %d bytes", wirelessModuleName, source, datadogLogSizeLimit)
-	}
-	return st.Emit(rec)
-}
-
-func recordFitsDatadogLimit(rec types.Record) (bool, error) {
-	if rec.CollectionID == "" {
-		rec.CollectionID = collectionIDSizeCheck
-	}
-	line, err := rec.JSONLine()
-	if err != nil {
-		return false, fmt.Errorf("%s: encode record for size check: %w", wirelessModuleName, err)
-	}
-	return len(line) <= datadogLogSizeLimit, nil
 }

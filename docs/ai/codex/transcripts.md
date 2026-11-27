@@ -4,7 +4,7 @@
 **Evidence type**: JSONL + SQLite<br>
 **Default paths**: `~/.codex/sessions/`, `~/.codex/archived_sessions/`, `~/.codex/history.jsonl`, `~/.codex/session_index.jsonl`, `~/.codex/state_<version>.sqlite`<br>
 **Source code**: `internal/modules/ai/codex/transcripts.go`, `internal/modules/ai/codex/threads.go`, `internal/modules/ai/codex/homes.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -109,9 +109,9 @@ This module adds these counters:
 - Scope: [`data.artifacts_excluded`](#dataartifacts_excluded), [`data.entries_excluded`](#dataentries_excluded), [`data.symlinks_excluded`](#datasymlinks_excluded), [`data.data_vaults_excluded`](#datadata_vaults_excluded-dataprotected_by_macos_excluded) and [`data.protected_by_macos_excluded`](#datadata_vaults_excluded-dataprotected_by_macos_excluded).
 - Records written: [`data.transcript_entries_emitted`](#datatranscript_entries_emitted), [`data.history_entries_emitted`](#datahistory_entries_emitted), [`data.session_index_entries_emitted`](#datasession_index_entries_emitted), [`data.threads_emitted`](#datathreads_emitted), [`data.state_databases_emitted`](#datastate_databases_emitted) and [`data.jsonl_files_emitted`](#datajsonl_files_emitted).
 - Neutral counts: [`data.state_databases_count`](#datastate_databases_count), [`data.lines_read_count`](#datalines_read_count), [`data.blank_lines_count`](#datablank_lines_count), [`data.unparsed_count`](#dataunparsed_count) and [`data.timestamp_missing_count`](#datatimestamp_missing_count).
-- Lost evidence: [`data.read_errors`](#dataread_errors), [`data.depth_skipped`](#datadepth_skipped) and [`data.compressed_rollouts_skipped`](#datacompressed_rollouts_skipped).
+- Lost evidence: [`data.read_errors`](#dataread_errors) and [`data.compressed_rollouts_skipped`](#datacompressed_rollouts_skipped).
 
-The issue kinds are `read`, `max_depth` and `compressed_rollout`, which set `partial`, and the home discovery reasons. A `read`, `max_depth` or `compressed_rollout` issue has the `account` of the home. `shared_home` and `home_without_account` do not lose evidence. The other discovery reasons are `home_symlink`, `home_not_directory`, `home_unreadable`, `unusable_uid`, `unlisted_home_symlink` and `current_user_unavailable`. See [Coverage](../../output/coverage.md) for these reasons.
+The issue kinds are `read` and `compressed_rollout`, which set `partial`, and the home discovery reasons. A `read` or `compressed_rollout` issue has the `account` of the home. `shared_home` and `home_without_account` do not lose evidence. The other discovery reasons are `home_symlink`, `home_not_directory`, `home_unreadable`, `unusable_uid`, `unlisted_home_symlink` and `current_user_unavailable`. See [Coverage](../../output/coverage.md) for these reasons.
 
 ## Data formatting
 
@@ -418,12 +418,6 @@ The rollout lines that have no `timestamp` key, or a `timestamp` that is `null`.
 **Source:** Derived
 
 The JSONL files that Kangal could not open or read in full, and the state databases that Kangal copied and could not read. It sets `partial`.
-
-### `data.depth_skipped`
-
-**Source:** Derived
-
-The directories that are more than 16 levels below `sessions/` or `archived_sessions/`. Kangal does not read them. Kangal counts only the top directory that it skipped. It does not count the directories below that directory. It sets `partial`, and each counted directory has an issue of kind `max_depth`.
 
 ### `data.compressed_rollouts_skipped`
 
