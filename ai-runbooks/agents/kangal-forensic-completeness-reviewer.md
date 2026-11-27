@@ -180,10 +180,11 @@ These are calibration anchors — the kind and shape of finding you must produce
 - `notifications.go:124-149` — Preferences stat/read/`json.Unmarshal`
   failure returns nil maps; Debug log only; no record emitted. **Principle 1,
   rows #4/#8.** Lost: all notification-permission evidence for the profile.
-  The module reads the Preferences file whole, with no size cap. Fix: a stat
-  or read failure is an item failure: emit the file's record with an inline
-  `stat_error` or `read_error` with `evidence_partial` (OUT-7); a decode
-  failure keeps `parse_error` and the raw bytes in full (not partial).
+  Fix: a stat or read failure is an item failure: emit the file's record with
+  an inline `stat_error` or `read_error` with `evidence_partial` (OUT-7); a
+  decode failure keeps `parse_error` and the raw bytes in full (not partial).
+  The 32 MiB Preferences cap is an existing cap (BOUNDS): a change that
+  touches this reader removes it and reads the file whole.
 - `leveldb.go:121-130 / :154-183` — CRC-mismatch `continue` and oversized-fragment
   `discard` abandon records silently or with only a log. **Principle 1, rows
   #1/#4/#7.** Fix: emit a placeholder carrying the raw payload (OUT-6) + a
