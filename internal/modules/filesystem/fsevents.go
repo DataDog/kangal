@@ -551,7 +551,20 @@ func (c *collector) collectUUID(ctx context.Context, store storeInfo, name strin
 		return "", c.entryFailure(path, "uuid_open", err, &meta)
 	}
 	defer closeDebug(file, path)
-	meta = buildFileMeta(path, collection.FileSourceFstat, openedInfo)
+	return c.readUUID(ctx, store, path, buildFileMeta(path, collection.FileSourceFstat, openedInfo), file)
+}
+
+// uuidSource is the open UUID file. It is a private seam for read-failure
+// tests, not a source override.
+type uuidSource interface {
+	io.ReaderAt
+	Stat() (os.FileInfo, error)
+}
+
+// readUUID reads the open UUID file whole and emits its record. A read
+// failure keeps the bytes that the read got, with read_error and
+// evidence_partial, and records a source failure.
+func (c *collector) readUUID(ctx context.Context, store storeInfo, path string, meta fileMeta, file uuidSource) (string, error) {
 	content, readErr := io.ReadAll(io.NewSectionReader(file, 0, meta.Size))
 	contentSum := sha256.Sum256(content)
 	if err := ctx.Err(); err != nil {
@@ -852,7 +865,7 @@ func (c *collector) emitJournalPage(store *storeInfo, journal *journalInfo, page
 // evidence_partial, and counts in malformed_truncated_skipped, with an issue.
 func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, issue parseIssue, pass string, source io.ReaderAt) error {
 	var rereadErr error
-	if source != nil && (issue.Stage == "gzip_header" || issue.Stage == "gzip_stream") {
+	if issue.Stage == "gzip_header" || issue.Stage == "gzip_stream" {
 		raw := make([]byte, max(journal.Meta.Size, 0))
 		n, err := io.ReadFull(io.NewSectionReader(source, 0, journal.Meta.Size), raw)
 		if err != nil {
@@ -895,15 +908,14 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 		data["raw_b64"] = base64.StdEncoding.EncodeToString(issue.Raw)
 	}
 	if !rawComplete {
+		// Only a failed reread cuts the raw bytes: every other issue keeps
+		// all of them.
 		data["evidence_partial"] = true
-		message := fmt.Sprintf("%s: %s; the record keeps %d of %d raw bytes", issue.Stage, issue.Message, len(issue.Raw), issue.RawTotalLength)
-		if rereadErr != nil {
-			message = fmt.Sprintf("%s: %s; the record keeps %d of %d journal bytes: %v", issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, rereadErr)
-		}
 		c.st.Issue(collection.Issue{
-			Kind:  issue.RecordKind + "_raw_truncated",
-			Path:  journal.Path,
-			Error: message,
+			Kind: issue.RecordKind + "_raw_truncated",
+			Path: journal.Path,
+			Error: fmt.Sprintf("%s: %s; the record keeps %d of %d journal bytes: %v",
+				issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, rereadErr),
 		})
 	}
 	log.Debug().

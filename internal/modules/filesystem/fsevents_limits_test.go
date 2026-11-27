@@ -11,11 +11,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -164,5 +167,100 @@ func TestLargeUUIDKeepsWholeFile(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("missing UUID metadata record")
+	}
+}
+
+// uuidTestFile is an open UUID file whose reads go to reader.
+type uuidTestFile struct {
+	*os.File
+	reader io.ReaderAt
+}
+
+func (f uuidTestFile) ReadAt(p []byte, offset int64) (int, error) {
+	return f.reader.ReadAt(p, offset)
+}
+
+type readAtFunc func(p []byte, offset int64) (int, error)
+
+func (f readAtFunc) ReadAt(p []byte, offset int64) (int, error) { return f(p, offset) }
+
+// openUUIDTestFile writes raw as the UUID file of a new store and opens it.
+func openUUIDTestFile(t *testing.T, raw []byte) (storeInfo, string, *os.File, fileMeta) {
+	t.Helper()
+	store := createTestStore(t)
+	path := filepath.Join(store, fseventsUUIDName)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return storeInfo{Path: store, VolumeRoot: "/"}, path, file, buildFileMeta(path, collection.FileSourceFstat, info)
+}
+
+// TestUUIDReadFailure proves that a failed UUID read keeps the bytes that the
+// read got, marks the record partial and records a uuid_read source failure.
+func TestUUIDReadFailure(t *testing.T) {
+	raw := []byte("01234567-89AB-CDEF-0123-456789ABCDEF\n")
+	store, path, file, meta := openUUIDTestFile(t, raw)
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	uuid, err := c.readUUID(t.Context(), store, path, meta, uuidTestFile{File: file, reader: tailFailReader{source: file, limit: 8}})
+	if err != nil || uuid != "" {
+		t.Fatalf("readUUID() = %q, %v, want no UUID and no error", uuid, err)
+	}
+	if err := c.finish(t.Context(), []string{store.Path}, nil); err != nil {
+		t.Fatalf("finish() error = %v", err)
+	}
+	status, kinds := splitModuleRecords(t, records)
+	if len(kinds["volume_store"]) != 1 {
+		t.Fatalf("volume_store records = %d, want 1", len(kinds["volume_store"]))
+	}
+	record := kinds["volume_store"][0]
+	sum := sha256.Sum256(raw[:8])
+	if record.Data["entry_kind"] != "fseventsd_uuid" || record.Data["valid"] != false || record.Data["uuid"] != nil ||
+		record.Data["read_error"] == nil || record.Data["evidence_partial"] != true || record.Data["parse_error"] != nil ||
+		record.Data["raw_length"] != 8 || record.Data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
+		record.Data["raw_b64"] != base64.StdEncoding.EncodeToString(raw[:8]) {
+		t.Errorf("UUID record = %#v, want the 8 bytes read, read_error and evidence_partial", record.Data)
+	}
+	if len(kinds["collection_error"]) != 1 || errorStage(kinds["collection_error"][0]) != "uuid_read" {
+		t.Fatalf("collection_error records = %#v, want one uuid_read failure", kinds["collection_error"])
+	}
+	if status.Data["store_errors"] != 1 || status.Data["uuid_unparsed_count"] != 0 || status.Data["partial"] != true {
+		t.Errorf("status = %#v, want store_errors 1, uuid_unparsed_count 0 and partial", status.Data)
+	}
+}
+
+// TestUUIDReadCancellation proves that a context canceled during the UUID read
+// stops the read with the context error and emits no record.
+func TestUUIDReadCancellation(t *testing.T) {
+	store, path, file, meta := openUUIDTestFile(t, []byte("01234567-89AB-CDEF-0123-456789ABCDEF\n"))
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	reader := readAtFunc(func(p []byte, offset int64) (int, error) {
+		cancel()
+		return file.ReadAt(p, offset)
+	})
+	emitted := 0
+	c := newCollector(newTestRun(t).Snapshot(), func(types.Record) error {
+		emitted++
+		return nil
+	})
+	uuid, err := c.readUUID(ctx, store, path, meta, uuidTestFile{File: file, reader: reader})
+	if !errors.Is(err, context.Canceled) || uuid != "" {
+		t.Fatalf("readUUID() = %q, %v, want context.Canceled", uuid, err)
+	}
+	if emitted != 0 {
+		t.Errorf("emitted records = %d, want 0", emitted)
 	}
 }

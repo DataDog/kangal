@@ -1903,10 +1903,15 @@ func TestParseIssueRawKeptOrCut(t *testing.T) {
 	})
 	store := &storeInfo{Path: "/Volumes/X/.fseventsd", VolumeRoot: "/Volumes/X"}
 	journal := &journalInfo{Path: "/Volumes/X/.fseventsd/0000000000000001", Name: "0000000000000001"}
+	journalRaw := []byte("not a gzip journal")
+	journal.Meta.Size = int64(len(journalRaw))
+	// A gzip_stream issue reads the journal again; the reread fails after 3
+	// bytes, so the record keeps only those bytes.
+	source := tailFailReader{source: bytes.NewReader(journalRaw), limit: 3}
 	kept := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 3}
-	cut := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 9000}
+	cut := parseIssue{RecordKind: "malformed_record", Stage: "gzip_stream", Message: "bad stream", RawTotalLength: journal.Meta.Size}
 	for _, issue := range []parseIssue{kept, cut} {
-		if err := c.recordParseIssue(store, journal, issue, "event_collection", nil); err != nil {
+		if err := c.recordParseIssue(store, journal, issue, "event_collection", source); err != nil {
 			t.Fatalf("recordParseIssue() error = %v", err)
 		}
 	}
@@ -1919,8 +1924,8 @@ func TestParseIssueRawKeptOrCut(t *testing.T) {
 	if records[0].Data["evidence_partial"] != nil || records[0].Data["raw_b64"] == nil {
 		t.Errorf("kept record = %#v, want raw_b64 and no evidence_partial", records[0].Data)
 	}
-	if records[1].Data["evidence_partial"] != true {
-		t.Errorf("cut record = %#v, want evidence_partial", records[1].Data)
+	if records[1].Data["evidence_partial"] != true || records[1].Data["raw_b64"] != base64.StdEncoding.EncodeToString(journalRaw[:3]) {
+		t.Errorf("cut record = %#v, want the 3 bytes read and evidence_partial", records[1].Data)
 	}
 	status := records[len(records)-1]
 	if status.Data["malformed_emitted"] != 1 || status.Data["malformed_truncated_skipped"] != 1 ||
