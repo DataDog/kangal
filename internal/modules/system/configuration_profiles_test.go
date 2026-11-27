@@ -441,17 +441,18 @@ func TestConfigProfilesCollect_PayloadItemsCaptured(t *testing.T) {
 	}
 }
 
-func TestConfigProfilesCollect_OversizedPayloadGuarded(t *testing.T) {
+func TestConfigProfilesCollect_LargePayloadKeptWhole(t *testing.T) {
+	rules := strings.Repeat("A", 2<<20)
 	out := buildProfilesOutput(t, profileFixture{
-		Identifier:        "com.example.oversized-payload",
-		UUID:              "UUID-OVERSIZED",
+		Identifier:        "com.example.large-payload",
+		UUID:              "UUID-LARGE",
 		InstallDateString: "2026-01-15 10:00:00 +0000",
 		PayloadItems: []map[string]any{
 			{
 				"PayloadType":       "com.apple.webcontent-filter",
 				"PayloadIdentifier": "com.example.payload.large",
 				"PayloadContent": map[string]any{
-					"Rules": strings.Repeat("A", maxConfigProfileRecordEncodedBytes),
+					"Rules": rules,
 				},
 			},
 		},
@@ -464,31 +465,24 @@ func TestConfigProfilesCollect_OversizedPayloadGuarded(t *testing.T) {
 	}
 	rec := requireConfigProfileRecords(t, recs, 1)[0]
 	status := requireStatusRecord(t, recs)
-	if _, ok := rec.Data["payload_items"]; ok {
-		t.Fatal("payload_items present on oversized record, want omitted")
+	items, ok := rec.Data["payload_items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("payload_items = %T len %d, want the one large payload kept", rec.Data["payload_items"], len(items))
 	}
-	if got, want := rec.Data["payload_items_omitted"], any(true); got != want {
-		t.Errorf("payload_items_omitted = %v, want %v", got, want)
+	content, _ := items[0].(map[string]any)["payload_content"].(map[string]any)
+	if got, _ := content["Rules"].(string); got != rules {
+		t.Errorf("payload_content.Rules = %d bytes, want all %d bytes", len(got), len(rules))
 	}
-	if rec.Data["payload_items_bytes"] == nil {
-		t.Error("payload_items_bytes missing")
+	for _, key := range []string{"payload_items_omitted", "payload_items_bytes", "evidence_partial"} {
+		if _, ok := rec.Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, rec.Data[key])
+		}
 	}
-	pts, ok := rec.Data["payload_types"].([]string)
-	if !ok {
-		t.Fatalf("payload_types type = %T, want []string", rec.Data["payload_types"])
+	if _, ok := status.Data["payload_items_skipped"]; ok {
+		t.Errorf("status payload_items_skipped = %v, want absent", status.Data["payload_items_skipped"])
 	}
-	if !slices.Equal(pts, []string{"com.apple.webcontent-filter"}) {
-		t.Errorf("payload_types = %v, want [com.apple.webcontent-filter]", pts)
-	}
-	line, err := rec.JSONLine()
-	if err != nil {
-		t.Fatalf("JSONLine failed: %v", err)
-	}
-	if len(line) >= 1<<20 {
-		t.Fatalf("record JSON line len = %d, want below 1 MiB", len(line))
-	}
-	if got, want := status.Data["payload_items_skipped"], any(1); got != want {
-		t.Errorf("status payload_items_skipped = %v, want %v", got, want)
+	if status.Data["partial"] == true {
+		t.Error("status partial = true, want false for a large payload")
 	}
 }
 

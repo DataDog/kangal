@@ -579,25 +579,19 @@ func refsFromCLI(ctx context.Context) ([]authMechanismRef, []string, []rightFail
 		}
 		callCtx, cancel := context.WithTimeout(ctx, securityTimeout)
 		cmd := securityCommand(callCtx, "authorizationdb", "read", label)
-		capture := &authCapture{}
-		cmd.Stdout, cmd.Stderr = capture, capture
-		err := cmd.Run()
-		out, total := capture.snapshot()
-		if total > len(out) {
-			err = errors.Join(err, fmt.Errorf("security authorizationdb output exceeded capture limit: %d bytes observed, %d retained", total, len(out)))
-		}
+		out, err := cmd.CombinedOutput()
 		if err != nil && callCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 			err = fmt.Errorf("security authorizationdb read timed out after %s: %w", securityTimeout, err)
 		}
 		cancel()
 		if err != nil {
-			failures = append(failures, rightFailure{label: label, errMsg: err.Error(), rawOutput: authorizationFailureOutput(out, total)})
+			failures = append(failures, rightFailure{label: label, errMsg: err.Error(), rawOutput: authorizationFailureOutput(out)})
 			log.Debug().Err(err).Str("right", label).Msg("authorization_plugins: right or rule read failed; skipping")
 			continue
 		}
 		rightRefs, err := parseAuthorizationRead(out, label)
 		if err != nil {
-			failures = append(failures, rightFailure{label: label, errMsg: err.Error(), rawOutput: authorizationFailureOutput(out, total)})
+			failures = append(failures, rightFailure{label: label, errMsg: err.Error(), rawOutput: authorizationFailureOutput(out)})
 			log.Debug().Err(err).Str("right", label).Msg("authorization_plugins: right or rule parse failed; skipping")
 			continue
 		}
@@ -617,16 +611,11 @@ type rightFailure struct {
 	rawOutput map[string]any
 }
 
-// Bound retained failure evidence independently of the command capture cap.
-const authOutputLimit = 64 * 1024
-
-func authorizationFailureOutput(out []byte, total int) map[string]any {
-	captured := min(len(out), authOutputLimit)
+// authorizationFailureOutput keeps all the output of a failed read.
+func authorizationFailureOutput(out []byte) map[string]any {
 	return map[string]any{
-		"base64":          base64.StdEncoding.EncodeToString(out[:captured]),
-		"length":          total,
-		"captured_length": captured,
-		"truncated":       captured < total,
+		"base64": base64.StdEncoding.EncodeToString(out),
+		"length": len(out),
 	}
 }
 
