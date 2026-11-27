@@ -181,9 +181,7 @@ These are calibration anchors — the kind and shape of finding you must produce
   a stat or read failure is an item failure: emit the file's record with an
   inline `stat_error` or `read_error` with `evidence_partial` (OUT-7); a
   decode failure keeps `parse_error` and the raw bytes in full (not
-  partial). The Preferences size cap is a known follow-up (BOUNDS known
-  capped readers): until a fix removes it, an over-limit file keeps the
-  legacy over-limit rule (BOUNDS artifact retention).
+  partial).
 - `leveldb.go:121-130 / :154-183` — CRC-mismatch `continue` and oversized-fragment
   `discard` abandon records silently or with only a log. **Principle 1, rows
   #1/#4/#7.** Fix: emit a placeholder carrying the raw payload (OUT-6) + a

@@ -399,25 +399,20 @@ handling (the legacy over-limit bullet below):
   256 KiB plist, target and filedata limits), `at_jobs` (job file and output
   spool), `emond`, `tal_apps_relaunch`, `shell_startup_files` (startup file
   and ZDOTDIR resolution), `connected_devices` (`maxDisplayHistoryBytes`);
-- `browser`: Safari plists (`maxPlistFileBytes`), Chrome extension manifests
-  (`maxManifestFileBytes`), Chrome notification preferences
-  (`maxPrefsFileSize`, also used by the Chrome extensions and common
-  Preferences readers), Chrome LevelDB fragments and fields;
-- `apps`: the `vscode_extensions` and `cursor_extensions` JSON readers
-  (`maxExtensionJSONBytes`);
-- `activity`: `utmpx`; `filesystem`: the FSEvents page limit and the
+- `browser`: Chrome LevelDB fragments and fields;
+- `filesystem`: the FSEvents page limit and the
   `fseventsd-uuid` limit (`fseventsUUIDLimit`); `execution`: the `git_hooks`
   config-line, config-scan (`maxConfigScanBytes`) and `commondir`
   (`maxCommondirBytes`) limits;
-- the `ide_automation` and npm manifest readers
-  ([filesystem orchestration](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming));
 - shared providers: the bundle provider's `Info.plist` limit and the Unified
   Log line limit ([Unified Log](kangal-collection-orchestration/unified-log.md#unified-log-streaming)).
 
 These readers follow the rule: the plugin-bundle `Info.plist` reader
 (`readPluginPlist`: `directory_service_plugins`, `preference_panes`,
-`spotlight_importers`, `quicklook_plugins`), `install_history` and the
-`keychain_items` search-list reader.
+`spotlight_importers`, `quicklook_plugins`), `install_history`, the
+`keychain_items` search-list reader, and the Safari plist, Chrome manifest and
+`Preferences`, `vscode_extensions`, `cursor_extensions`, `ide_automation`, npm
+manifest and `utmpx` readers.
 
 | Limit | Value |
 |---|---|
@@ -516,7 +511,8 @@ Rules:
 - Read an artifact file whole, with no read limit (BOUNDS). A known capped
   reader keeps its BOUNDS legacy over-limit handling until a fix moves it.
 - To read one user-writable file as root, use `internal/safefile`:
-  `OpenRegularNoFollow` and a whole read, or `ReadRegularSame` (by path) or
+  `ReadRegularNoFollow` (by path) or `ReadAllAt` (by directory descriptor)
+  for a whole read, or `ReadRegularSame` (by path) or
   `ReadRegularAt` (by directory descriptor) with the size that the module
   observed as the limit. These helpers return a `*safefile.TruncatedError`
   when the file grew after the observation. Map that error to

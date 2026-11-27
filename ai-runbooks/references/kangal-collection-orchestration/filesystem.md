@@ -444,8 +444,7 @@ diagnostic is a failed enrichment; it does not make the child partial
 is available, use the path-derived fallback and emit
 `installed_by_lookup_error`. A project parent (not a package slot) can have no
 non-empty string `name` or no `package.json`. That is not a failed lookup. Use
-the project directory name with no `installed_by_lookup_error`. An oversized name must stay complete in the parent
-record's `data.manifest`. The module must not retain a full package graph or wait
+the project directory name with no `installed_by_lookup_error`. The module must not retain a full package graph or wait
 for the walk to finish. It performs no private recursive walk and keeps no
 complete candidate catalog. It emits one terminal
 status record with source-global, routed, parsed, partial, pruned, symlink,
