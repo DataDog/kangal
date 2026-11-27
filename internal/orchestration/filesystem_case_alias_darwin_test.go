@@ -95,7 +95,7 @@ func TestFilesystemTimelineCaseAliasRespectsMountBoundary(t *testing.T) {
 				t.Fatalf("partition alias was not recognized: %v", err)
 			}
 			return nil
-		}, 8, filesystemIssueLimit)
+		}, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestFilesystemTimelineRootNormalizationFailurePreservesOtherConsumers(t *te
 				return fn(path, filesystemTestDirEntry{name: path, typeMode: fs.ModeDir}, nil)
 			}
 			return getattrlistbulkWalkDir(path, fn)
-		}, 8, filesystemIssueLimit)
+		}, 8)
 	if err != nil {
 		t.Fatal(err)
 	}

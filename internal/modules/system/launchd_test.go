@@ -1521,35 +1521,29 @@ func TestUserHomesCurrentUserFallbackNameWins(t *testing.T) {
 	}
 }
 
-func TestHomeDiscoveryStatusIssueLimit(t *testing.T) {
-	for _, count := range []int{collection.MaxStatusIssues - 1, collection.MaxStatusIssues, collection.MaxStatusIssues + 1} {
-		for _, lostAfterLimit := range []bool{false, true} {
-			t.Run(fmt.Sprintf("count_%d_lost_%t", count, lostAfterLimit), func(t *testing.T) {
-				issues := make([]dsclDiscoveryIssue, count)
-				for i := range issues {
-					issues[i] = dsclDiscoveryIssue{Home: fmt.Sprintf("/Users/home%d", i), Reason: "home_without_account"}
-				}
-				if lostAfterLimit {
-					issues[len(issues)-1].Reason = "home_unreadable"
-				}
-				issues = append(issues, dsclDiscoveryIssue{Reason: "missing_home"}, dsclDiscoveryIssue{Reason: "users_shared"})
-				data := addHomeDiscoveryStatus(t, issues)
-				if got := len(data["source_issues"].([]map[string]any)); got != min(count, collection.MaxStatusIssues) {
-					t.Errorf("source_issues length = %d, want %d", got, min(count, collection.MaxStatusIssues))
-				}
-				if got := data["source_issues_truncated"] == true; got != (count > collection.MaxStatusIssues) {
-					t.Errorf("source_issues_truncated = %v, count = %d", got, count)
-				}
-				if data["source_issue_count"] != count {
-					t.Errorf("source_issue_count = %v, want %d", data["source_issue_count"], count)
-				}
-				// An issue that loses evidence sets partial also when it is
-				// not in the sample.
-				if data["partial"] != lostAfterLimit || data["accounts_excluded"] != 1 || data["homes_excluded"] != 1 {
-					t.Errorf("status = %#v; want partial %v and both excluded counts 1", data, lostAfterLimit)
-				}
-			})
-		}
+func TestHomeDiscoveryStatusListsEveryIssue(t *testing.T) {
+	const count = 2000
+	for _, lostLast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost_last_%t", lostLast), func(t *testing.T) {
+			issues := make([]dsclDiscoveryIssue, count)
+			for i := range issues {
+				issues[i] = dsclDiscoveryIssue{Home: fmt.Sprintf("/Users/home%d", i), Reason: "home_without_account"}
+			}
+			if lostLast {
+				issues[len(issues)-1].Reason = "home_unreadable"
+			}
+			issues = append(issues, dsclDiscoveryIssue{Reason: "missing_home"}, dsclDiscoveryIssue{Reason: "users_shared"})
+			data := addHomeDiscoveryStatus(t, issues)
+			if got := len(data["source_issues"].([]map[string]any)); got != count {
+				t.Errorf("source_issues length = %d, want %d", got, count)
+			}
+			if data["source_issue_count"] != count {
+				t.Errorf("source_issue_count = %v, want %d", data["source_issue_count"], count)
+			}
+			if data["partial"] != lostLast || data["accounts_excluded"] != 1 || data["homes_excluded"] != 1 {
+				t.Errorf("status = %#v; want partial %v and both excluded counts 1", data, lostLast)
+			}
+		})
 	}
 }
 

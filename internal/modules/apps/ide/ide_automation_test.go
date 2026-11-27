@@ -1146,15 +1146,14 @@ func TestIDEFilesystemMetadataIssuesUseOnlyAvailableComparableFields(t *testing.
 	}
 }
 
-func TestIDEAutomationStatusIncludesRetainedIssues(t *testing.T) {
+func TestIDEAutomationStatusIncludesWalkerIssues(t *testing.T) {
 	handle := &fakeIDEFilesystemHandle{summary: collection.FilesystemSummary{
-		IssueCount:      2,
-		Issues:          []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
-		IssuesTruncated: true,
+		IssueCount: 1,
+		Issues:     []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
 	}}
 	records := streamIDEAutomationTest(t, handle)
 	status := records[0].Data
-	if status["source_issue_count"] != 2 || status["source_issues_truncated"] != true {
+	if status["source_issue_count"] != 1 {
 		t.Errorf("status issue summary = %#v", status)
 	}
 	if !strings.Contains(status["source_issues"].([]map[string]any)[0]["error"].(string), "denied") {
@@ -1162,7 +1161,7 @@ func TestIDEAutomationStatusIncludesRetainedIssues(t *testing.T) {
 	}
 }
 
-func TestIDEAutomationStatusUsesExactWalkerIssueCount(t *testing.T) {
+func TestIDEAutomationStatusPartialOnlyForWalkerIssues(t *testing.T) {
 	tests := []struct {
 		name    string
 		summary collection.FilesystemSummary
@@ -1170,15 +1169,15 @@ func TestIDEAutomationStatusUsesExactWalkerIssueCount(t *testing.T) {
 	}{
 		{
 			name:    "only excluded symlinks",
-			summary: collection.FilesystemSummary{SymlinksExcluded: collection.MaxStatusIssues + 1},
+			summary: collection.FilesystemSummary{SymlinksExcluded: 2000},
 			want:    false,
 		},
 		{
-			name: "one unretained coverage issue exists",
+			name: "one coverage issue exists",
 			summary: collection.FilesystemSummary{
 				IssueCount:       1,
-				IssuesTruncated:  true,
-				SymlinksExcluded: collection.MaxStatusIssues + 1,
+				Issues:           []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
+				SymlinksExcluded: 2000,
 			},
 			want: true,
 		},

@@ -80,7 +80,7 @@ func TestParallelFilesystemActualTimelineParity(t *testing.T) {
 					}
 					source, handles, err := newFilesystemSource(ctx, request,
 						func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
-						walk, 1, filesystemIssueLimit)
+						walk, 1)
 					if err != nil {
 						return nil, nil, err
 					}

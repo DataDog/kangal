@@ -151,15 +151,8 @@ func Validate(recs []types.Record) error {
 	count, ok := integer(data["source_issue_count"])
 	if !ok {
 		fail("status source_issue_count = %#v, want an integer", data["source_issue_count"])
-	} else if count < int64(issueLen) {
-		fail("status source_issue_count %d is below len(source_issues) %d", count, issueLen)
-	}
-	if v, present := data["source_issues_truncated"]; present {
-		if v != true {
-			fail("status source_issues_truncated = %#v, want it only when true", v)
-		} else if count <= int64(issueLen) {
-			fail("status source_issues_truncated is true, but source_issue_count %d is not above len(source_issues) %d", count, issueLen)
-		}
+	} else if count != int64(issueLen) {
+		fail("status source_issue_count %d is not len(source_issues) %d", count, issueLen)
 	}
 
 	for _, key := range slices.Sorted(maps.Keys(data)) {
@@ -296,9 +289,6 @@ func validateIssues(v any, fail func(string, ...any)) int {
 	default:
 		fail("status source_issues = %T, want a list of maps", v)
 		return 0
-	}
-	if len(entries) > collection.MaxStatusIssues {
-		fail("status source_issues has %d entries, want at most %d", len(entries), collection.MaxStatusIssues)
 	}
 	for i, entry := range entries {
 		for _, key := range []string{"kind", "path", "error"} {

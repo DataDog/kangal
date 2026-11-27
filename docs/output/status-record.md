@@ -17,15 +17,12 @@ record does not show that the module found no evidence.
 | `records_emitted` | The number of records before the status record. |
 | `evidence_partial_emitted` | The number of records with `evidence_partial: true`. |
 | `source_errors` | A map from each failed source to its error text, as `<stage>: <error>`. The key is usually a path, a tool name, a provider name or `home_discovery`. A module can also use another source name, for example `enrichment_services`. A module error with no source goes under the last source of the module, or under the module name. Present only when a source failed. |
-| `source_issues` | A sample of up to 1,024 issues about single items. Each issue has `kind`, `path`, `error` and, when the issue belongs to one account, `account`. Present only when there is an issue. |
-| `source_issue_count` | The number of all issues, also the issues that are not in the sample. |
-| `source_issues_truncated` | `true` when the sample does not list all the issues. |
+| `source_issues` | All the issues about single items. Each issue has `kind`, `path`, `error` and, when the issue belongs to one account, `account`. Present only when there is an issue. |
+| `source_issue_count` | The number of entries in `source_issues`. |
 
-To keep the status record under the output limit of 920 KiB, Kangal
-removes issues from the end of `source_issues`, and
-`source_issues_truncated` and `source_issue_count` stay correct. When the
-other fields alone are larger than the limit, Kangal keeps all the issues:
-the output writer then splits the record into chunks.
+Kangal keeps every issue. When the status record is larger than 920 KiB,
+the output writer splits it into chunks without loss. See
+[large output records](../guide/output.md#large-output-records).
 
 Each other integer field is a counter. Its suffix gives its meaning:
 
@@ -47,7 +44,6 @@ filesystem walker and Unified Log key sets have no suffix.
 - An `_errors` or `_skipped` counter is above 0.
 - An issue loses evidence.
 - A record has `evidence_partial: true`.
-- Kangal cut the Unified Log `stderr` text.
 
 These items do not set `partial`:
 
@@ -209,5 +205,4 @@ failed phase goes to `source_errors["unified_log"]`, for example
 | `backpressure_events` | The number of times that the provider waited for the module. |
 | `backpressure_duration_ms` | The total time that the provider waited for the module. |
 | `source_reported_count` | The count that `log` reported, only when it reported one. |
-| `stderr` | The `stderr` text of `log`, only when there is some. |
-| `stderr_truncated` | `true` when Kangal cut the `stderr` text. This sets `partial`. |
+| `stderr` | The full `stderr` text of `log`, only when there is some. It does not set `partial`. |

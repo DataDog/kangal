@@ -47,7 +47,6 @@ func TestPlanExecuteStreamsOneFilesystemWalkToMultipleModules(t *testing.T) {
 					return filepath.WalkDir(path, fn)
 				},
 				2,
-				filesystemIssueLimit,
 			)
 			if err != nil {
 				return nil, nil, err
@@ -152,7 +151,6 @@ func TestPlanExecuteSharesFilesystemSourceWithTimeline(t *testing.T) {
 					return nil
 				},
 				4,
-				filesystemIssueLimit,
 			)
 			if err != nil {
 				return nil, nil, err
@@ -434,7 +432,6 @@ func TestPlanExecuteDetachesFailedFilesystemConsumer(t *testing.T) {
 					return filepath.WalkDir(path, fn)
 				},
 				1,
-				filesystemIssueLimit,
 			)
 			if err != nil {
 				return nil, nil, err
@@ -515,7 +512,6 @@ func TestPlanExecuteCancellationStopsRealFilesystemSourceAndConsumers(t *testing
 					return context.Cause(ctx)
 				},
 				1,
-				filesystemIssueLimit,
 			)
 			if err != nil {
 				return nil, nil, err

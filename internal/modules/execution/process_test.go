@@ -549,13 +549,13 @@ func TestProcess_LSOFWarningsInStatus(t *testing.T) {
 }
 
 // TestProcess_FullStderrInStatus validates that the full stderr of lsof and
-// of both ps runs stays in the status with no cap (R13), also when the
-// per-line stderr issues pass the shared issue sample.
+// of both ps runs stays in the status with no cap (R13), also when lsof
+// prints many stderr lines.
 func TestProcess_FullStderrInStatus(t *testing.T) {
 	psA := "  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 /sbin/launchd\n"
 	psB := psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd")
 	var lines []string
-	for i := range collection.MaxStatusIssues + 10 {
+	for i := range 2000 {
 		lines = append(lines, fmt.Sprintf("lsof: WARNING: cannot stat() file: /private/%d %s", i, strings.Repeat("x", 64)))
 	}
 	lsofStderr := strings.Join(lines, "\n")
@@ -580,6 +580,15 @@ func TestProcess_FullStderrInStatus(t *testing.T) {
 		if st[key] != want {
 			t.Errorf("%s = %q, want the full stderr %q", key, st[key], want)
 		}
+	}
+	listed := 0
+	for _, issue := range st["source_issues"].([]map[string]any) {
+		if text, _ := issue["error"].(string); strings.Contains(text, "cannot stat() file") {
+			listed++
+		}
+	}
+	if listed != len(lines) {
+		t.Errorf("lsof stderr issues = %d, want %d: every line is listed", listed, len(lines))
 	}
 }
 

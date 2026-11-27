@@ -257,15 +257,8 @@ func TestStatusPartialDerivation(t *testing.T) {
 		{"filesystem symlinks only", func(s *collection.Status) {
 			s.AddFilesystemSummary(collection.FilesystemSummary{SymlinksExcluded: 3})
 		}, false},
-		{"filesystem one issue", func(s *collection.Status) {
-			// The issue detail is not in the sample. The count alone sets partial.
-			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 1, SymlinksExcluded: 3, IssuesTruncated: true})
-		}, true},
 		{"filesystem issues without count", func(s *collection.Status) {
 			s.AddFilesystemSummary(collection.FilesystemSummary{Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/x", Error: "e"}}})
-		}, true},
-		{"unified log stderr truncated", func(s *collection.Status) {
-			s.AddUnifiedLogSummary(collection.UnifiedLogQuery{}, collection.UnifiedLogSummary{Stderr: "x", StderrTruncated: true})
 		}, true},
 		{"unified log stderr only", func(s *collection.Status) {
 			s.AddUnifiedLogSummary(collection.UnifiedLogQuery{}, collection.UnifiedLogSummary{Stderr: "x"})
@@ -287,22 +280,6 @@ func TestStatusPartialDerivation(t *testing.T) {
 				t.Errorf("termination = %v, want completed", data["termination"])
 			}
 		})
-	}
-}
-
-func TestStatusLossyIssueBeyondSampleStillSetsPartial(t *testing.T) {
-	sink := &recordSink{}
-	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
-	for range collection.MaxStatusIssues {
-		st.Issue(collection.Issue{Kind: "stderr", Error: "kept"})
-	}
-	st.Issue(collection.Issue{Kind: "walk", Path: "/lost", Error: "lost"})
-	if err := st.Finish(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	data := sink.status(t).Data
-	if data["partial"] != true {
-		t.Errorf("partial = %v, want true", data["partial"])
 	}
 }
 
@@ -589,33 +566,39 @@ func TestStatusEmitAfterFinish(t *testing.T) {
 	}
 }
 
-func TestStatusIssueSampleCountAndTruncated(t *testing.T) {
+// TestStatusKeepsEveryIssue checks that source_issues lists every issue, also
+// when the issues make the record larger than one output line. The output
+// writer splits a large record into chunks with no loss.
+func TestStatusKeepsEveryIssue(t *testing.T) {
 	sink := &recordSink{}
 	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
-	total := collection.MaxStatusIssues + 10
+	const total = 2000
+	big := strings.Repeat("x", 1<<10)
 	for i := range total {
-		st.Issue(collection.Issue{Kind: "walk", Path: fmt.Sprintf("/p/%d", i), Error: "e"})
+		st.Issue(collection.Issue{Kind: "walk", Path: fmt.Sprintf("/p/%d", i), Error: big})
 	}
 	if err := st.Finish(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	data := sink.status(t).Data
 	issues := data["source_issues"].([]map[string]any)
-	if len(issues) != collection.MaxStatusIssues {
-		t.Errorf("len(source_issues) = %d, want %d", len(issues), collection.MaxStatusIssues)
+	if len(issues) != total {
+		t.Fatalf("len(source_issues) = %d, want %d", len(issues), total)
 	}
-	if issues[0]["path"] != "/p/0" || issues[len(issues)-1]["path"] != fmt.Sprintf("/p/%d", collection.MaxStatusIssues-1) {
-		t.Errorf("sample is not the first issues")
+	for i, issue := range issues {
+		if issue["path"] != fmt.Sprintf("/p/%d", i) || issue["error"] != big {
+			t.Fatalf("source_issues[%d] = %v, want /p/%d with the full error", i, issue["path"], i)
+		}
 	}
 	if data["source_issue_count"] != total {
 		t.Errorf("source_issue_count = %v, want %d", data["source_issue_count"], total)
 	}
-	if data["source_issues_truncated"] != true {
-		t.Errorf("source_issues_truncated = %v, want true", data["source_issues_truncated"])
+	if _, ok := data["source_issues_truncated"]; ok {
+		t.Error("source_issues_truncated present, want absent")
 	}
 }
 
-func TestStatusIssueAccountAndNoTruncatedKey(t *testing.T) {
+func TestStatusIssueAccount(t *testing.T) {
 	sink := &recordSink{}
 	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
 	st.Issue(collection.Issue{Kind: "shared_home", Path: "/Users/a", Account: "bob"})
@@ -631,60 +614,12 @@ func TestStatusIssueAccountAndNoTruncatedKey(t *testing.T) {
 	if !reflect.DeepEqual(data["source_issues"], want) {
 		t.Errorf("source_issues = %#v", data["source_issues"])
 	}
-	if _, ok := data["source_issues_truncated"]; ok {
-		t.Errorf("source_issues_truncated present when not cut")
-	}
 	if data["source_issue_count"] != 2 {
 		t.Errorf("source_issue_count = %v", data["source_issue_count"])
 	}
 }
 
-func TestStatusSizeGuardDropsIssueTail(t *testing.T) {
-	sink := &recordSink{}
-	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
-	big := strings.Repeat("x", 8<<10)
-	for i := range collection.MaxStatusIssues {
-		st.Issue(collection.Issue{Kind: "walk", Path: fmt.Sprintf("/p/%d", i), Error: big})
-	}
-	st.Set("note", "kept")
-	if err := st.Finish(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	rec := sink.status(t)
-	line, err := rec.JSONLine()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(line)+1 > 920<<10 {
-		t.Errorf("status line = %d bytes, want at most %d", len(line)+1, 920<<10)
-	}
-	issues := rec.Data["source_issues"].([]map[string]any)
-	if len(issues) == 0 || len(issues) >= collection.MaxStatusIssues {
-		t.Fatalf("len(source_issues) = %d, want a cut sample", len(issues))
-	}
-	if issues[0]["path"] != "/p/0" {
-		t.Errorf("first issue = %v, want the head kept", issues[0]["path"])
-	}
-	if rec.Data["source_issue_count"] != collection.MaxStatusIssues || rec.Data["source_issues_truncated"] != true {
-		t.Errorf("count = %v, truncated = %v", rec.Data["source_issue_count"], rec.Data["source_issues_truncated"])
-	}
-	if rec.Data["note"] != "kept" {
-		t.Errorf("note = %v, want the other fields kept", rec.Data["note"])
-	}
-	// The cut sample is the largest one that fits.
-	more := rec
-	more.Data = cloneData(rec.Data)
-	more.Data["source_issues"] = append(issues, map[string]any{"kind": "walk", "path": fmt.Sprintf("/p/%d", len(issues)), "error": big})
-	moreLine, err := more.JSONLine()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(moreLine)+1 <= 920<<10 {
-		t.Errorf("one more issue fits (%d bytes); the guard dropped too much", len(moreLine)+1)
-	}
-}
-
-func TestStatusSizeGuardKeepsRecordWithoutIssues(t *testing.T) {
+func TestStatusKeepsWholeSourceErrorText(t *testing.T) {
 	sink := &recordSink{}
 	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
 	st.SourceError("big", strings.Repeat("y", 1<<20))
@@ -694,40 +629,6 @@ func TestStatusSizeGuardKeepsRecordWithoutIssues(t *testing.T) {
 	if got := sink.status(t).Data["source_errors"].(map[string]string)["big"]; len(got) != 1<<20 {
 		t.Errorf("source error text length = %d, want the full text kept", len(got))
 	}
-}
-
-// TestStatusSizeGuardKeepsIssuesWhenRecordIsChunked checks that the size
-// guard keeps the full issue sample when the other fields alone are above
-// the limit. The output writer then splits the record into chunks, so to cut
-// the sample keeps the record no smaller than the limit and only loses data.
-func TestStatusSizeGuardKeepsIssuesWhenRecordIsChunked(t *testing.T) {
-	sink := &recordSink{}
-	st := collection.NewStatus(statusTestEnvelope(), sink.fn)
-	st.Set("tool_stderr", strings.Repeat("y", 1<<20))
-	st.Issue(collection.Issue{Kind: "stderr", Path: "/usr/bin/tool", Error: "pointer"})
-	st.Issue(collection.Issue{Kind: "enrichment", Path: "/usr/bin/other", Error: "run: failed"})
-	if err := st.Finish(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	data := sink.status(t).Data
-	issues, _ := data["source_issues"].([]map[string]any)
-	if len(issues) != 2 {
-		t.Errorf("len(source_issues) = %d, want 2: the record is chunked, so the guard must not cut the sample", len(issues))
-	}
-	if _, ok := data["source_issues_truncated"]; ok {
-		t.Errorf("source_issues_truncated present, want absent")
-	}
-	if got, _ := data["tool_stderr"].(string); len(got) != 1<<20 {
-		t.Errorf("tool_stderr length = %d, want %d", len(got), 1<<20)
-	}
-}
-
-func cloneData(data map[string]any) map[string]any {
-	out := make(map[string]any, len(data))
-	for k, v := range data {
-		out[k] = v
-	}
-	return out
 }
 
 func TestStatusEmitCountsRecords(t *testing.T) {
@@ -770,14 +671,13 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		QueueCapacity:                  64,
 		BackpressureEvents:             7,
 		BackpressureDuration:           1500 * time.Millisecond,
-		IssueCount:                     2,
+		IssueCount:                     1,
 		Excluded:                       map[string]int{collection.DataVaultCounter: 2},
 		Issues: []collection.FilesystemIssue{
 			{Kind: collection.FilesystemIssueWalk, Path: "/w", Error: "operation not permitted"},
 		},
-		IssuesTruncated: true,
-		PrepareError:    "no subscription",
-		WalkError:       "stopped",
+		PrepareError: "no subscription",
+		WalkError:    "stopped",
 	})
 	if err := st.Finish(context.Background(), nil); err != nil {
 		t.Fatal(err)
@@ -801,14 +701,13 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		"queue_capacity":                    64,
 		"backpressure_events":               7,
 		"backpressure_duration_ms":          int64(1500),
-		"source_issue_count":                3,
+		"source_issue_count":                2,
 		"evidence_partial_emitted":          0,
 		"source_issues": []map[string]any{
 			{"kind": "read", "path": "/mine", "error": "permission denied"},
 			{"kind": "walk", "path": "/w", "error": "operation not permitted"},
 		},
-		"source_issues_truncated": true,
-		"source_errors":           map[string]string{"filesystem": "prepare: no subscription; walk: stopped"},
+		"source_errors": map[string]string{"filesystem": "prepare: no subscription; walk: stopped"},
 	}
 	if !reflect.DeepEqual(data, want) {
 		t.Errorf("data =\n%#v\nwant\n%#v", data, want)
@@ -844,7 +743,7 @@ func TestStatusAddUnifiedLogSummary(t *testing.T) {
 		SourceReportedCount: 5, SourceCountSet: true, SourceCountRaw: "x (string)",
 		RoutedLines: 6, RoutedEntries: 7, RoutedMalformed: 8, RoutedTrailers: 9, UnroutableMalformed: 10,
 		QueueCapacity: 11, BackpressureEvents: 12, BackpressureDuration: 13 * time.Millisecond,
-		Stderr: "warn", StderrTruncated: true,
+		Stderr:       "warn",
 		PrepareError: "p", StartError: "s", ReadError: "r", WaitError: "w",
 	})
 	if err := st.Finish(context.Background(), nil); err != nil {
@@ -873,7 +772,6 @@ func TestStatusAddUnifiedLogSummary(t *testing.T) {
 		"backpressure_events":      12,
 		"backpressure_duration_ms": int64(13),
 		"stderr":                   "warn",
-		"stderr_truncated":         true,
 		"source_issue_count":       1,
 		"evidence_partial_emitted": 0,
 		"source_issues": []map[string]any{
@@ -897,7 +795,7 @@ func TestStatusAddUnifiedLogSummaryMinimal(t *testing.T) {
 	if data["query_scope"] != "all" {
 		t.Errorf("query_scope = %v, want all", data["query_scope"])
 	}
-	for _, key := range []string{"query_end", "source_reported_count", "stderr", "stderr_truncated", "source_errors", "source_issues"} {
+	for _, key := range []string{"query_end", "source_reported_count", "stderr", "source_errors", "source_issues"} {
 		if _, ok := data[key]; ok {
 			t.Errorf("%s present, want it left out", key)
 		}
@@ -933,12 +831,11 @@ func TestPartialReasonsGroupsByCause(t *testing.T) {
 			{"kind": "stderr", "path": "", "error": "operation not permitted"},
 			{"kind": "stat", "path": "/s", "error": "no such file"},
 		},
-		"source_issue_count": 5,
+		"source_issue_count": 3,
 		"read_errors":        2,
 		"items_skipped":      float64(1),
 		"homes_excluded":     4,
 		"zero_errors":        0,
-		"stderr_truncated":   true,
 	}
 	got := collection.PartialReasons(data)
 	want := collection.Reasons{
@@ -946,10 +843,8 @@ func TestPartialReasonsGroupsByCause(t *testing.T) {
 		{Cause: collection.CauseRoot, Source: "walk", Path: "/root", Text: "open /root: permission denied"},
 		{Cause: collection.CauseOther, Source: "profiles", Text: "exit status 1"},
 		{Cause: collection.CauseOther, Source: "stat", Path: "/s", Text: "no such file"},
-		{Cause: collection.CauseOther, Source: "source_issues", Text: "2 not listed"},
 		{Cause: collection.CauseOther, Source: "items_skipped", Text: "1"},
 		{Cause: collection.CauseOther, Source: "read_errors", Text: "2"},
-		{Cause: collection.CauseOther, Source: "stderr_truncated", Text: "stderr truncated"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("PartialReasons =\n%#v\nwant\n%#v", got, want)
@@ -986,17 +881,8 @@ func TestPartialReasonsCoverEveryDerivedPartial(t *testing.T) {
 		"errors counter": func(s *collection.Status) { s.Add("read_errors", 1) },
 		"source error":   func(s *collection.Status) { s.SourceError("x", "y") },
 		"lossy issue":    func(s *collection.Status) { s.Issue(collection.Issue{Kind: "walk"}) },
-		"lossy issue beyond the sample": func(s *collection.Status) {
-			for range collection.MaxStatusIssues {
-				s.Issue(collection.Issue{Kind: "stderr"})
-			}
-			s.Issue(collection.Issue{Kind: "walk"})
-		},
-		"filesystem count": func(s *collection.Status) {
-			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 1})
-		},
-		"stderr truncated": func(s *collection.Status) {
-			s.AddUnifiedLogSummary(collection.UnifiedLogQuery{}, collection.UnifiedLogSummary{StderrTruncated: true})
+		"filesystem issue": func(s *collection.Status) {
+			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 1, Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/x", Error: "e"}}})
 		},
 	}
 	for name, apply := range cases {
@@ -1600,12 +1486,5 @@ func TestPartialReasonsSourceErrorPathKey(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("PartialReasons =\n%#v\nwant\n%#v", got, want)
-	}
-}
-
-func TestMaxStatusIssuesBound(t *testing.T) {
-	// The BOUNDS table in the module conventions gives 1,024 issues listed.
-	if collection.MaxStatusIssues != 1024 {
-		t.Errorf("MaxStatusIssues = %d, want 1024", collection.MaxStatusIssues)
 	}
 }

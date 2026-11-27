@@ -34,7 +34,7 @@ func TestParallelFilesystemSourceStopsUnderBackpressure(t *testing.T) {
 			}
 			source, _, err := newFilesystemSource(t.Context(), filesystemTestRequest("ide"),
 				func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
-				parallelFilesystemWalkDir, 1, filesystemIssueLimit)
+				parallelFilesystemWalkDir, 1)
 			if err != nil {
 				t.Fatal(err)
 			}

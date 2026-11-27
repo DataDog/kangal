@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,8 +43,6 @@ const (
 	// EvidencePartialCounter counts the records whose evidence_partial is
 	// true. Emit writes it. Add must not write it.
 	EvidencePartialCounter = "evidence_partial_emitted"
-	// MaxStatusIssues is the largest number of entries in source_issues.
-	MaxStatusIssues = 1024 // BOUNDS
 	// TerminationCompleted means the module ran to its end.
 	TerminationCompleted = "completed"
 	// TerminationCancelled means the context stopped the module.
@@ -65,11 +62,6 @@ const (
 	// CauseOther is every other cause.
 	CauseOther = "other"
 )
-
-// maxStatusRecordBytes is the output event limit, the newline included. It
-// is the same value as the output writer's limit. Above it, the writer
-// splits a record into chunks.
-const maxStatusRecordBytes = 920 << 10 // BOUNDS
 
 // emptySourceErrorText replaces an empty error text. An empty value tells
 // the analyst nothing.
@@ -181,11 +173,9 @@ type Status struct {
 	lastStage    string
 
 	issues      []Issue
-	issueCount  int
 	lossyIssues bool
 
 	filesystemLossy bool
-	unifiedLogLossy bool
 }
 
 // NewStatus returns a Status for one module run. fn is the module's record
@@ -470,27 +460,23 @@ func (s *Status) sourceErrorLocked(source, text string) {
 	s.lastStage = source
 }
 
-// Issue adds one entry to source_issues. The sample keeps the first
-// MaxStatusIssues entries. source_issue_count counts every entry.
+// Issue adds one entry to source_issues and counts it in
+// source_issue_count.
 func (s *Status) Issue(i Issue) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.issueCount++
-	s.sampleIssueLocked(i)
+	s.issueLocked(i)
 }
 
-func (s *Status) sampleIssueLocked(i Issue) {
+func (s *Status) issueLocked(i Issue) {
 	if !IssueKeepsEvidence(i.Kind) {
 		s.lossyIssues = true
 	}
-	if len(s.issues) < MaxStatusIssues {
-		s.issues = append(s.issues, i)
-	}
+	s.issues = append(s.issues, i)
 }
 
 // AddFilesystemSummary writes the shared walker summary under the OUT-4 key
-// set. The walker issues join source_issues, and the walker issue count
-// joins source_issue_count. sum.Excluded adds to its _excluded counters;
+// set. Each walker issue joins source_issues. sum.Excluded adds to its _excluded counters;
 // data_vaults_excluded and protected_by_macos_excluded are always present.
 // A prepare or walk error goes to source_errors["filesystem"].
 func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
@@ -523,11 +509,10 @@ func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 		s.counters[counter] += n
 	}
 	for _, issue := range sum.Issues {
-		s.sampleIssueLocked(Issue{Kind: string(issue.Kind), Path: issue.Path, Error: issue.Error})
+		s.issueLocked(Issue{Kind: string(issue.Kind), Path: issue.Path, Error: issue.Error})
 	}
-	s.issueCount += max(sum.IssueCount, len(sum.Issues))
 	// An issue that keeps evidence (IssueKeepsEvidence) does not set
-	// partial, also when the sample does not hold it.
+	// partial.
 	if sum.IssueCount > sum.KeptEvidenceIssueCount {
 		s.filesystemLossy = true
 	}
@@ -580,13 +565,8 @@ func (s *Status) AddUnifiedLogSummary(q UnifiedLogQuery, sum UnifiedLogSummary) 
 	if sum.Stderr != "" {
 		s.helper["stderr"] = sum.Stderr
 	}
-	if sum.StderrTruncated {
-		s.helper["stderr_truncated"] = true
-		s.unifiedLogLossy = true
-	}
 	if sum.SourceCountRaw != "" {
-		s.issueCount++
-		s.sampleIssueLocked(Issue{Kind: "reported_count_unparsed", Error: "log reported a count that is not an integer: " + sum.SourceCountRaw})
+		s.issueLocked(Issue{Kind: "reported_count_unparsed", Error: "log reported a count that is not an integer: " + sum.SourceCountRaw})
 	}
 	for _, phase := range []struct{ name, text string }{
 		{"prepare", sum.PrepareError},
@@ -709,13 +689,24 @@ func (s *Status) recordLocked(termination string) types.Record {
 	data["termination"] = termination
 	data["partial"] = s.partialLocked(termination)
 	data["records_emitted"] = s.emitted
-	data["source_issue_count"] = s.issueCount
+	data["source_issue_count"] = len(s.issues)
 	data[EvidencePartialCounter] = s.evidencePartial // always present, like every counter
 	if len(s.sourceErrors) > 0 {
 		data["source_errors"] = maps.Clone(s.sourceErrors)
 	}
+	if len(s.issues) > 0 {
+		entries := make([]map[string]any, len(s.issues))
+		for i, issue := range s.issues {
+			entry := map[string]any{"kind": issue.Kind, "path": issue.Path, "error": issue.Error}
+			if issue.Account != "" {
+				entry["account"] = issue.Account
+			}
+			entries[i] = entry
+		}
+		data["source_issues"] = entries
+	}
 
-	rec := types.Record{
+	return types.Record{
 		Module:        s.env.Module,
 		Category:      s.env.Category,
 		CollectionID:  s.env.CollectionID,
@@ -728,13 +719,11 @@ func (s *Status) recordLocked(termination string) types.Record {
 		ToolVersion:   types.Version,
 		Data:          data,
 	}
-	s.fitIssues(rec, s.issues)
-	return rec
 }
 
 func (s *Status) partialLocked(termination string) bool {
 	if termination != TerminationCompleted || len(s.sourceErrors) > 0 || s.lossyIssues ||
-		s.filesystemLossy || s.unifiedLogLossy || s.evidencePartial > 0 {
+		s.filesystemLossy || s.evidencePartial > 0 {
 		return true
 	}
 	for key, n := range s.counters {
@@ -743,44 +732,6 @@ func (s *Status) partialLocked(termination string) bool {
 		}
 	}
 	return false
-}
-
-// fitIssues writes the largest head of the issue sample that keeps the
-// record under the output event limit (A4). It drops issues from the sample
-// tail only. When the other fields alone are above the limit, the output
-// writer splits the record into chunks in all cases, so fitIssues keeps the
-// full sample: to cut it then only loses issues.
-func (s *Status) fitIssues(rec types.Record, sample []Issue) {
-	entries := make([]map[string]any, len(sample))
-	for i, issue := range sample {
-		entry := map[string]any{"kind": issue.Kind, "path": issue.Path, "error": issue.Error}
-		if issue.Account != "" {
-			entry["account"] = issue.Account
-		}
-		entries[i] = entry
-	}
-	put := func(n int) {
-		delete(rec.Data, "source_issues")
-		delete(rec.Data, "source_issues_truncated")
-		if n > 0 {
-			rec.Data["source_issues"] = entries[:n:n]
-		}
-		if s.issueCount > n {
-			rec.Data["source_issues_truncated"] = true
-		}
-	}
-	fits := func(n int) bool {
-		put(n)
-		line, err := rec.JSONLine()
-		return err == nil && len(line)+1 <= maxStatusRecordBytes
-	}
-	if len(entries) == 0 || fits(len(entries)) || !fits(0) {
-		put(len(entries))
-		return
-	}
-	// The largest n in [0, len) that fits. fits(len) is false.
-	n := sort.Search(len(entries), func(n int) bool { return !fits(n) }) - 1
-	put(max(n, 0))
 }
 
 // IssueKeepsEvidence reports whether an issue of this kind loses no
@@ -829,9 +780,9 @@ type Reasons []Reason
 
 // PartialReasons returns the causes of a partial status record from its
 // standard fields: termination, source_errors, the source_issues that lose
-// evidence, the issues not in the sample, the _errors and _skipped counters
-// above 0, evidence_partial_emitted above 0, and stderr_truncated. It accepts the data of a record before and
-// after a JSON round trip.
+// evidence, the _errors and _skipped counters above 0 and
+// evidence_partial_emitted above 0. It accepts the data of a record before
+// and after a JSON round trip.
 func PartialReasons(data map[string]any) Reasons {
 	var reasons Reasons
 	if termination, ok := data["termination"].(string); ok && termination != TerminationCompleted {
@@ -855,9 +806,6 @@ func PartialReasons(data map[string]any) Reasons {
 		}
 		reasons = append(reasons, Reason{Cause: causeOf(issue.Error), Source: issue.Kind, Path: issue.Path, Text: issue.Error})
 	}
-	if count, ok := integerValue(data["source_issue_count"]); ok && count > int64(len(issues)) {
-		reasons = append(reasons, Reason{Cause: CauseOther, Source: "source_issues", Text: fmt.Sprintf("%d not listed", count-int64(len(issues)))})
-	}
 
 	for _, key := range slices.Sorted(maps.Keys(data)) {
 		if !strings.HasSuffix(key, "_errors") && !strings.HasSuffix(key, "_skipped") && key != EvidencePartialCounter {
@@ -866,10 +814,6 @@ func PartialReasons(data map[string]any) Reasons {
 		if n, ok := integerValue(data[key]); ok && n > 0 {
 			reasons = append(reasons, Reason{Cause: CauseOther, Source: key, Text: integerText(data[key], n)})
 		}
-	}
-
-	if data["stderr_truncated"] == true {
-		reasons = append(reasons, Reason{Cause: CauseOther, Source: "stderr_truncated", Text: "stderr truncated"})
 	}
 
 	slices.SortStableFunc(reasons, func(a, b Reason) int { return causeRank(a.Cause) - causeRank(b.Cause) })

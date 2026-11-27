@@ -199,9 +199,8 @@ Write a failed source with `st.Fail` (OUT-7) and a path excluded by design
 with `st.Excluded`. End every exit path in `return st.Finish(ctx, err)`. Do
 not write a stats type, an emit helper or a finalise helper. The helper
 writes the standard fields and the status time, derives `partial`, and owns
-the issue list. A module does not limit or trim the issue list. The helper
-still keeps at most `collection.MaxStatusIssues` entries and then sets
-`source_issues_truncated`: an existing cap (BOUNDS).
+the issue list. Neither the helper nor a module limits or trims the issue
+list.
 `statustest`, the registry contract test
 (`internal/registry/status_contract_darwin_test.go`), CHK-7 and CHK-8 catch a
 missing, extra or hand-built status record, a banned key and a counter with

@@ -85,7 +85,6 @@ func TestFilesystemProtectedDirectoryIsNotACoverageLoss(t *testing.T) {
 					return fn(dir, entry, tc.walkErr)
 				},
 				4,
-				filesystemIssueLimit,
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -196,7 +195,6 @@ func TestFilesystemProtectedExclusionKeepsObservedFlagsForEveryConsumer(t *testi
 			return fn(dir, entry, &filesystemDirectoryOpenError{err: unix.EPERM})
 		},
 		4,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +253,6 @@ func protectedWalkSource(t *testing.T) (*filesystemSource, collection.Filesystem
 			return parallelFilesystemWalkDirWithOptions(ctx, root, fn, options)
 		},
 		4,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatal(err)

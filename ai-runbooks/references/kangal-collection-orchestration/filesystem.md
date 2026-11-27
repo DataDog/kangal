@@ -321,14 +321,12 @@ enumerate that scope container. Count reachable symlinks that were not followed
 in `symlinks_excluded`; they are not issues.
 Surface
 root-discovery, directory-open, bulk-read, entry-metadata and `readlink`
-issues through the consumer summary. Keep exact issue and
-pruning totals, but retain no more than 1,024 detailed issues per consumer and set
-the truncation flag when needed.
+issues through the consumer summary. Keep every issue and exact pruning
+totals.
 A consumer that declares the timeline interest also receives every
 issue that loses evidence as one ordered `FilesystemCoverageError`. An issue
 that keeps evidence (`collection.IssueKeepsEvidence`) is not a coverage error. Attach the immutable candidate
-when the affected entry was observed. Do not limit this durable failure stream
-to the summary's 1,024 retained details. Preparation and fatal walk failures stay
+when the affected entry was observed. Preparation and fatal walk failures stay
 in the terminal summary; the existing timeline module converts each non-empty
 terminal field to one `coverage_error` before its status (a known deviation in
 `kangal-module-conventions.md`; a new consumer follows OUT-7). A symlink that
@@ -448,7 +446,7 @@ the project directory name with no `installed_by_lookup_error`. The module must 
 for the walk to finish. It performs no private recursive walk and keeps no
 complete candidate catalog. It emits one terminal
 status record with source-global, routed, parsed, partial, pruned, symlink,
-integrity, queue-pressure, blocked-scope, and bounded source-issue information.
+integrity, queue-pressure and blocked-scope information, and every source issue.
 The coverage-boundary counts are `scope_containers_emitted` and
 `unexpanded_package_links_emitted`.
 
@@ -477,8 +475,8 @@ no complete candidate catalog or spool. Count entry records, coverage records,
 observation errors, symlinks, `getattrlistbulk+fstatat` observations, missing
 object types, and event-time fallbacks. The terminal status also keeps the
 mount and firmlink no-descent counters, `data_vaults_excluded` and
-`protected_by_macos_excluded` (with one `excluded_entry` for each path), exact source issue total, bounded issue
-sample and queue pressure, through `st.AddFilesystemSummary` (OUT-4). Emit exactly
+`protected_by_macos_excluded` (with one `excluded_entry` for each path), every source issue
+and queue pressure, through `st.AddFilesystemSummary` (OUT-4). Emit exactly
 one terminal status when the callback remains usable. The module belongs to the automatic `filesystem` and `all` groups;
 documentation and live-test guidance must warn that it can emit millions of
 records and multiple gigabytes.

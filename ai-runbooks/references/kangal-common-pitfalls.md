@@ -202,8 +202,8 @@ in this runtime review reference.
   direct scan fallback, subscribes inside `Stream`, waits for a complete
   catalog, retains file bytes in the provider, applies one interest's pruning
   to every route, follows directory symlinks, omits part of the shared walker observation from a
-  candidate record, delegates artifact parsing to the walker, retains an
-  unbounded issue-path list, reports source-global counts as module-routed
+  candidate record, delegates artifact parsing to the walker, drops or caps
+  walker issues, reports source-global counts as module-routed
   counts, matches every `package.json` instead of npm package-layout entries,
   relies on npm candidate order, skips a structurally installed package because
   its parent did not declare it, rebuilds a full npm package graph, or lets a
@@ -218,9 +218,8 @@ in this runtime review reference.
   describing a live walk as an atomic historical timeline. It also includes a
   consumer that emits the provider-owned `FilesystemSourceError` as a
   `collection_error` or returns it again after it emitted terminal status
-  (OUT-7). Dropped symlink, permission or coverage-failure records (including
-  failures past the 1,024-detail status sample) are OUT-7, rated in
-  `kangal-reviewer` pass 1; a walker issue missing from `source_issues` is
+  (OUT-7). Dropped symlink, permission or coverage-failure records are OUT-7,
+  rated in `kangal-reviewer` pass 1; a walker issue missing from `source_issues` is
   OUT-4.
 - **Why:** the disk is walked more than once, memory can grow with disk size,
   slow consumers can deadlock a late subscription, a narrow route can hide
@@ -263,7 +262,7 @@ in this runtime review reference.
   the complete decoded object in
   `data.manifest`. npm's existing top-level mirror is a preserved deviation
   (`kangal-module-conventions.md`); do not reuse it in another module. Emit exact
-  source/routed totals with a bounded diagnostic prefix. Keep root discovery
+  source/routed totals with every issue listed. Keep root discovery
   and the queued Darwin bulk walk in the source `Run`; `Plan` and `Prepare`
   perform no disk I/O. For the timeline route, derive mount and firmlink scope
   once, keep excluded boundaries as candidates, suppress only validated

@@ -68,7 +68,7 @@ func (c *unifiedLogRunnerCapture) run(ctx context.Context, args []string, env []
 			c.waited.Store(true)
 			return c.waitErr
 		},
-		stderr: func() (string, bool) { return c.stderr, false },
+		stderr: func() string { return c.stderr },
 	}, nil
 }
 
@@ -706,7 +706,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 					<-ctx.Done()
 					return context.Cause(ctx)
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
@@ -746,7 +746,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 					<-allowWait
 					return errWait
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
@@ -896,7 +896,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 					<-ctx.Done()
 					return errors.New("signal: killed")
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 	}
@@ -964,7 +964,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 			return &unifiedLogProcess{
 				stdout: io.NopCloser(strings.NewReader("")),
 				wait:   func() error { return errWait },
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
@@ -994,7 +994,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 					<-ctx.Done()
 					return errWait
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		collectionCtx, cancelCollection := context.WithCancel(t.Context())
@@ -1090,7 +1090,7 @@ func TestFocusedLogLifetime(t *testing.T) {
 		return &unifiedLogProcess{
 			stdout: stdout,
 			wait:   func() error { return nil },
-			stderr: func() (string, bool) { return "", false },
+			stderr: func() string { return "" },
 		}, nil
 	}
 	request := unifiedLogRequest{
@@ -1204,7 +1204,7 @@ func blockingUnifiedLogRunner(started chan<- struct{}) unifiedLogRunner {
 				<-ctx.Done()
 				return context.Cause(ctx)
 			},
-			stderr: func() (string, bool) { return "", false },
+			stderr: func() string { return "" },
 		}, nil
 	}
 }

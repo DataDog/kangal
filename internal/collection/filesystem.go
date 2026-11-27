@@ -478,7 +478,7 @@ func (c FilesystemCandidate) fileObjectOptions() FileObjectOptions {
 	return options
 }
 
-// FilesystemIssueKind identifies one bounded coverage or observation issue
+// FilesystemIssueKind identifies one coverage or observation issue
 // reported by the shared walker.
 type FilesystemIssueKind string
 
@@ -510,8 +510,7 @@ const (
 	FilesystemIssueFirmlinkNotPresent FilesystemIssueKind = "firmlink_not_present"
 )
 
-// FilesystemIssue describes one retained source issue. A summary keeps only a
-// bounded set of issue details and reports the exact total separately. A
+// FilesystemIssue describes one source issue. A summary lists every issue. A
 // symlink that the walker does not follow is not an issue. SymlinksExcluded
 // counts it.
 type FilesystemIssue struct {
@@ -577,11 +576,10 @@ type FilesystemSummary struct {
 	// Exclusion callback. AddFilesystemSummary adds them to the counters. An
 	// exclusion that the module took counts through Status.Exclude, so each
 	// path counts one time.
-	Excluded        map[string]int
-	Issues          []FilesystemIssue
-	IssuesTruncated bool
-	PrepareError    string
-	WalkError       string
+	Excluded     map[string]int
+	Issues       []FilesystemIssue
+	PrepareError string
+	WalkError    string
 }
 
 // Clone returns an independent copy of the summary's retained slices and

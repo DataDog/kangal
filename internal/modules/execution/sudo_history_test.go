@@ -2119,22 +2119,21 @@ func TestSudoHistoryPlan(t *testing.T) {
 
 // The status record carries the OUT-4 Unified Log keys flat: the query keys,
 // and the summary keys with source_reported_count only when the source
-// reported a count; truncated provider stderr makes the run partial.
+// reported a count; provider stderr alone does not make the run partial.
 func TestSudoHistorySourceCount(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		query       collection.UnifiedLogQuery
-		summary     collection.UnifiedLogSummary
-		wantScope   string
-		wantCount   any
-		wantPartial bool
+		name      string
+		query     collection.UnifiedLogQuery
+		summary   collection.UnifiedLogSummary
+		wantScope string
+		wantCount any
 	}{
 		{name: "unrepresentable count", query: collection.UnifiedLogQuery{Scope: collection.UnifiedLogInterestSudoCommands, Scopes: []collection.UnifiedLogInterest{collection.UnifiedLogInterestSudoCommands}},
 			summary: collection.UnifiedLogSummary{SourceCountRaw: "bad-count"}, wantScope: "sudo_commands"},
 		{name: "reported count, combined query", query: collection.UnifiedLogQuery{Scopes: []collection.UnifiedLogInterest{collection.UnifiedLogInterestConnectedDevices, collection.UnifiedLogInterestSudoCommands}},
 			summary: collection.UnifiedLogSummary{SourceCountSet: true, SourceReportedCount: 7}, wantScope: "connected_devices,sudo_commands", wantCount: int64(7)},
-		{name: "truncated stderr", query: collection.UnifiedLogQuery{Scope: collection.UnifiedLogInterestSudoCommands, Scopes: []collection.UnifiedLogInterest{collection.UnifiedLogInterestSudoCommands}},
-			summary: collection.UnifiedLogSummary{Stderr: "log: warning", StderrTruncated: true}, wantScope: "sudo_commands", wantPartial: true},
+		{name: "stderr only", query: collection.UnifiedLogQuery{Scope: collection.UnifiedLogInterestSudoCommands, Scopes: []collection.UnifiedLogInterest{collection.UnifiedLogInterestSudoCommands}},
+			summary: collection.UnifiedLogSummary{Stderr: "log: warning"}, wantScope: "sudo_commands"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Distinct values: a status key fed from another counter fails.
@@ -2166,8 +2165,8 @@ func TestSudoHistorySourceCount(t *testing.T) {
 			if _, ok := data["source_count_raw"]; ok {
 				t.Errorf("source_count_raw = %v, want it dropped", data["source_count_raw"])
 			}
-			if data["partial"] != tc.wantPartial || (data["stderr_truncated"] == true) != tc.wantPartial {
-				t.Errorf("partial/stderr_truncated = %v/%v, want %v", data["partial"], data["stderr_truncated"], tc.wantPartial)
+			if data["partial"] != false {
+				t.Errorf("partial = %v, want false", data["partial"])
 			}
 		})
 	}

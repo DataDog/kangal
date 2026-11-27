@@ -1955,8 +1955,7 @@ func TestConnectedDevicesAllLogScopeKeepsGlobalCountsExplicit(t *testing.T) {
 func TestConnectedDevicesDeviceLogStderrIsDurableStatus(t *testing.T) {
 	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
 	handle := unifiedLogFixture(t, collection.UnifiedLogInterestConnectedDevices, "", collection.UnifiedLogSummary{
-		Stderr:          "Could not open local log store",
-		StderrTruncated: true,
+		Stderr: "Could not open local log store",
 	}, nil)
 
 	recs, err := collectConnectedDevices(t, t.Context(), m, handle)
@@ -1966,9 +1965,6 @@ func TestConnectedDevicesDeviceLogStderrIsDurableStatus(t *testing.T) {
 	status := cdStatus(t, recs)
 	if got := status.Data["stderr"]; got != handle.summary.Stderr {
 		t.Errorf("device_log_stderr = %v, want %q", got, handle.summary.Stderr)
-	}
-	if got := status.Data["stderr_truncated"]; got != true {
-		t.Errorf("device_log_stderr_truncated = %v, want true", got)
 	}
 	if got, ok := status.Data["note"].(string); !ok || !strings.Contains(got, "No Unified Log entries were collected") {
 		t.Errorf("device_log_warning = %v, want no-entry access warning", status.Data["note"])
@@ -2523,21 +2519,20 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 			t.Errorf("partial_records_emitted = %v on a clean run, want 0", got)
 		}
 	})
-	// When the log show stderr is more than its limit, the status does not show
-	// all of the stderr. That alone makes the run partial (OUT-4).
-	t.Run("truncated stderr marks partial", func(t *testing.T) {
+	// The log show stderr is a diagnostic, not evidence. It alone does not
+	// make the run partial (OUT-4).
+	t.Run("stderr does not mark partial", func(t *testing.T) {
 		handle := unifiedLogFixture(t, collection.UnifiedLogInterestConnectedDevices, "", collection.UnifiedLogSummary{
-			Stderr:          "log show diagnostic",
-			StderrTruncated: true,
+			Stderr: "log show diagnostic",
 		}, nil)
 		recs, err := collectConnectedDevices(t, t.Context(), cleanProfiler(), handle)
 		if err != nil {
 			t.Fatalf("collect: %v", err)
 		}
 		status := cdStatus(t, recs)
-		if status.Data["stderr_truncated"] != true || status.Data["termination"] != "completed" || status.Data["partial"] != true {
-			t.Errorf("stderr_truncated/termination/partial = %v/%v/%v, want true/completed/true",
-				status.Data["stderr_truncated"], status.Data["termination"], status.Data["partial"])
+		if status.Data["stderr"] != "log show diagnostic" || status.Data["termination"] != "completed" || status.Data["partial"] != false {
+			t.Errorf("stderr/termination/partial = %v/%v/%v, want diagnostic/completed/false",
+				status.Data["stderr"], status.Data["termination"], status.Data["partial"])
 		}
 	})
 	// A plist branch with an unexpected shape keeps its complete raw value

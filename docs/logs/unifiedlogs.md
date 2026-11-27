@@ -4,7 +4,7 @@
 **Evidence type**: Unified Logging System (`.tracev3` via `/usr/bin/log`)<br>
 **Default paths**: `/var/db/diagnostics` (with format/string data in `/var/db/uuidtext`)<br>
 **Source code**: `internal/modules/logs/unifiedlogs.go`<br>
-**Last updated**: 2026-11-22
+**Last updated**: 2026-11-27
 
 !!! warning "Large output"
     `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
@@ -64,7 +64,7 @@ The status record also has the shared Unified Log key set:
 - `queue_capacity`: the fixed item capacity of this module queue.
 - `backpressure_events`: the number of times the provider waited for capacity.
 - `backpressure_duration_ms`: the time that the provider waited for capacity, in milliseconds.
-- `stderr`, `stderr_truncated`: the captured command stderr, and true when stderr is larger than the capture limit. A permission error can show here.
+- `stderr`: the full command stderr, without leading and trailing white space. A permission error can show here.
 
 A failed stream phase goes to `source_errors["unified_log"]` as `<phase>: <error>` (`acquire`, `prepare`, `start`, `read`, `wait`, or `consume`). When the parsed entry count differs from `source_reported_count`, `source_issues` has an entry of kind `count_mismatch`; entries can be lost or counted twice. A trailer count that is not an integer becomes an entry of kind `reported_count_unparsed` with the raw value and type.
 
