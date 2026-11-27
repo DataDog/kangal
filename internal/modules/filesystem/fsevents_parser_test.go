@@ -849,17 +849,15 @@ func TestBadGZIP(t *testing.T) {
 	if len(issues) != 1 || issues[0].Stage != "gzip_header" || stats.Malformed != 1 {
 		t.Fatalf("issues/stats = %#v/%#v, want one gzip_header issue and Malformed=1", issues, stats)
 	}
-	// The compressed-stream reader keeps only a length and a hash. The
-	// collector reads the whole journal again for gzip diagnostics.
-	sum := sha256.Sum256([]byte("not gzip"))
-	if issues[0].RawTotalLength != int64(len("not gzip")) || issues[0].RawSHA256 != hex.EncodeToString(sum[:]) || issues[0].Raw != nil {
-		t.Fatalf("gzip raw evidence = %#v, want length and SHA-256 of the consumed bytes and no buffered bytes", issues[0])
+	// The compressed-stream reader keeps only a length. The collector reads
+	// the whole journal again for gzip diagnostics.
+	if issues[0].RawTotalLength != int64(len("not gzip")) || issues[0].RawSHA256 != "" || issues[0].Raw != nil {
+		t.Fatalf("gzip raw evidence = %#v, want only the length of the consumed bytes", issues[0])
 	}
 }
 
 // TestCompressedStreamNotBuffered proves that the reader of the compressed
-// stream keeps no bytes on the success path, so a large journal is not held in
-// memory twice.
+// stream keeps no bytes and no hash on the success path.
 func TestCompressedStreamNotBuffered(t *testing.T) {
 	var payload []byte
 	for i := range 2000 {
@@ -872,9 +870,8 @@ func TestCompressedStreamNotBuffered(t *testing.T) {
 	}
 	var issue parseIssue
 	reader.issueEvidence(&issue)
-	sum := sha256.Sum256(compressed)
-	if issue.Raw != nil || issue.RawTotalLength != int64(len(compressed)) || issue.RawSHA256 != hex.EncodeToString(sum[:]) {
-		t.Fatalf("evidence raw/length = %d/%d, want no bytes and length %d with its SHA-256", len(issue.Raw), issue.RawTotalLength, len(compressed))
+	if issue.Raw != nil || issue.RawTotalLength != int64(len(compressed)) || issue.RawSHA256 != "" {
+		t.Fatalf("evidence raw/length/hash = %d/%d/%q, want no bytes, length %d and no hash", len(issue.Raw), issue.RawTotalLength, issue.RawSHA256, len(compressed))
 	}
 }
 

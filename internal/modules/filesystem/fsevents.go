@@ -861,7 +861,7 @@ func (c *collector) emitJournalPage(store *storeInfo, journal *journalInfo, page
 // consumed, which can be less than the journal. The parser keeps no
 // compressed bytes, so Kangal reads the whole journal again from the same open
 // source. If that read fails, the record keeps the bytes that the read got
-// (or, with none, the length and hash of the consumed bytes), has
+// (or, with none, only the length of the consumed bytes), has
 // evidence_partial, and counts in malformed_truncated_skipped, with an issue.
 func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, issue parseIssue, pass string, source io.ReaderAt) error {
 	var rereadErr error

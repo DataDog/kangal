@@ -578,7 +578,7 @@ For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offse
 
 Kangal reads the whole UUID file. A file that is not one canonical UUID is not accepted as a stream identity, but its length, hash, and bytes stay in the record.
 
-For `gzip_header` and `gzip_stream`, the evidence is the whole compressed journal. The parser can stop before it reads the whole journal, so Kangal reads the whole journal again from the same open file. Then `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. If that read fails, the record keeps the bytes that the read got before the failure. If the read got no bytes, `raw_length` and `raw_sha256` describe the bytes that the parser consumed, and the record has no `raw_b64`. The record has `evidence_partial: true`. The status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
+For `gzip_header` and `gzip_stream`, the evidence is the whole compressed journal. The parser can stop before it reads the whole journal, so Kangal reads the whole journal again from the same open file. Then `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. If that read fails, the record keeps the bytes that the read got before the failure. If the read got no bytes, `raw_length` is the number of bytes that the parser consumed, and the record has no `raw_sha256` and no `raw_b64`. The record has `evidence_partial: true`. The status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
 
 For `unparsed_tail`, the evidence starts immediately after a terminal undersized DLS page header. Kangal stops DLS interpretation because no safe next-page boundary is known, but it continues through the source gzip members. The diagnostic keeps all of the remaining decompressed bytes. It does not claim that a valid-looking later page was safely resynchronized or parsed.
 
@@ -586,7 +586,7 @@ For `unparsed_tail`, the evidence starts immediately after a terminal undersized
 
 **Source:** Raw UUID or malformed/unsupported bytes
 
-Hexadecimal SHA-256 of the bytes counted by [`data.raw_length`](#dataraw_length).
+Hexadecimal SHA-256 of the bytes counted by [`data.raw_length`](#dataraw_length). Kangal does not include this field when no bytes are available.
 
 ### `data.raw_b64`
 

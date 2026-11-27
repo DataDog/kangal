@@ -15,7 +15,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"unicode/utf8"
 )
@@ -126,32 +125,27 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// evidenceReader hashes and counts the compressed input as it is consumed.
-// It keeps no bytes: a gzip diagnostic reads the whole journal again from the
-// source, so the success path does not buffer each journal.
+// evidenceReader counts the compressed input as it is consumed. It keeps no
+// bytes and computes no hash: a gzip diagnostic reads the whole journal again
+// from the source, so the success path does only the count.
 type evidenceReader struct {
-	r      io.Reader
-	digest hash.Hash
-	total  int64
+	r     io.Reader
+	total int64
 }
 
 func newEvidenceReader(r io.Reader) *evidenceReader {
-	return &evidenceReader{r: r, digest: sha256.New()}
+	return &evidenceReader{r: r}
 }
 
 func (r *evidenceReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
-	if n > 0 {
-		_, _ = r.digest.Write(p[:n])
-		r.total += int64(n)
-	}
+	r.total += int64(n)
 	return n, err
 }
 
-// issueEvidence attaches the length and hash of the consumed bytes to issue.
+// issueEvidence attaches the length of the consumed bytes to issue.
 func (r *evidenceReader) issueEvidence(issue *parseIssue) {
 	issue.RawTotalLength = r.total
-	issue.RawSHA256 = hex.EncodeToString(r.digest.Sum(nil))
 }
 
 // memberCallbackError distinguishes output rejection from malformed gzip
