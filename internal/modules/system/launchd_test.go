@@ -1780,3 +1780,43 @@ func TestEmitLaunchdRecordReplacedPlistHasNoObjectSHA1(t *testing.T) {
 		t.Fatalf("plist_raw_sha1 = %v, want the SHA-1 of the bytes read", data["plist_raw_sha1"])
 	}
 }
+
+// TestLaunchItemsKeepDirectoryOrderWithWorkers checks that the items of one
+// directory are checked at the same time and that the records keep the
+// directory order when the checks finish out of order.
+func TestLaunchItemsKeepDirectoryOrderWithWorkers(t *testing.T) {
+	agents := t.TempDir()
+	bin := t.TempDir()
+	for i := range 8 {
+		program := filepath.Join(bin, fmt.Sprintf("item%d", i))
+		if err := os.WriteFile(program, []byte("fixture"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>com.example.item%d</string><key>Program</key><string>%s</string></dict></plist>`, i, program)
+		if err := os.WriteFile(filepath.Join(agents, fmt.Sprintf("com.example.item%d.plist", i)), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLaunchdFixture(t, []string{agents}, nil, nil, nil)
+	oldCommand := launchctlCommand
+	launchctlCommand = func(ctx context.Context, _ ...string) *exec.Cmd { return exec.CommandContext(ctx, "/usr/bin/true") }
+	t.Cleanup(func() { launchctlCommand = oldCommand })
+	handles := newSystemTestEnrichmentHandles()
+	var work outOfOrderWork
+	handles.CodeSign.Before = work.delay
+
+	recs, err := collectSystemTestModule(t.Context(), launchdModule{}, handles)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	var paths []string
+	for _, rec := range recs[:len(recs)-1] {
+		paths = append(paths, rec.SourcePath)
+	}
+	want := make([]string, 8)
+	for i := range want {
+		want[i] = fmt.Sprintf("com.example.item%d.plist", i)
+	}
+	work.assertOrder(t, paths, want)
+}

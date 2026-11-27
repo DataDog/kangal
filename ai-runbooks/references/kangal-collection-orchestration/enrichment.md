@@ -27,11 +27,30 @@ chain was found. Command success alone does not make an ad hoc signature
 `TeamIdentifier=not set` to absent values.
 
 The notarization service runs `/usr/sbin/spctl --assess` with the declared type,
-`--verbose=4`, `--ignore-cache`, and `--no-cache`. Treat a target as notarized
+`--verbose=4`, `--ignore-cache`, and `--no-cache` (a kext uses other arguments,
+below). Treat a target as notarized
 only when the command succeeds and a complete `source=` line has the exact
 accepted value `Notarized Developer ID` or `Mac App Store`. Do not find a
 source token inside an unrelated diagnostic or target path. Preserve negative
 verdicts and bounded tool diagnostics in the compact result.
+
+`spctl` has no kext type. A kext assessment runs `spctl --assess --type install
+-vv --ignore-cache --no-cache` and keeps the bounded output in `Output`. The
+service maps the result:
+
+- exit 0 with an accepted `source=` value: `notarized`;
+- exit 3 with `source=Developer ID`: `not_notarized`;
+- exit 3 with `source=no usable signature`: `unsigned`;
+- exit 3 with only `origin=macOS Software Signing`: `apple_platform`.
+  `spctl` does not verify the origin name, so the caller must confirm the
+  Apple anchor with `VerifyAppleBundle`;
+- exit 0 without an accepted `source=` value: `indeterminate`;
+- a bare rejection (an ad hoc signature), other output, truncated output or a
+  timeout: `assessment_error`.
+
+`CodeSignResult.Unsigned` is true only when `codesign` gives the one-line
+diagnostic `<path>: code object is not signed at all`. A failed integrity
+check clears it.
 
 Both command services share one collection-scoped, context-aware semaphore of
 four slots. For file requests, only an elected unique-request leader acquires a
@@ -71,10 +90,12 @@ executable name, the service observes the executable again.
 When the full plist is primary forensic evidence, the module keeps that
 artifact-specific read and does not add a duplicate bundle-service read.
 
-`CodeSignHandle.VerifyAppleBundle` checks signature validity before testing the
-Apple anchor with fixed `codesign --verify -R=anchor apple` argv. A successful
-anchor check means `apple`. Only a valid signature followed by the exact
-requirement-mismatch diagnostic means `non_apple`. Unsigned and known invalid
+`CodeSignHandle.VerifyAppleBundle` runs `codesign --verify -R=anchor apple`
+once. `codesign` checks the signature before the requirement. Exit 0 means
+`apple`. Only exit 3 with the exact requirement-mismatch diagnostic means
+`non_apple`: `test-requirement: code failed to satisfy specified code
+requirement(s)` on macOS 26, `<path>: does not satisfy specified
+requirement(s)` on earlier versions. Unsigned and known invalid
 signatures remain separate outcomes. Truncated, unexpected, cancelled, access,
 and integrity failures are `unknown`, never non-Apple findings. These bundle
 calls use the existing bounded command gate and pre/post path integrity checks;

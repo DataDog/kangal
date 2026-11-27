@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -33,6 +34,7 @@ import (
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/workpool"
 )
 
 const (
@@ -142,6 +144,7 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 			}
 			continue
 		}
+		var paths []string
 		for _, ent := range entries {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -155,16 +158,30 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 				continue
 			}
 			seen[key] = struct{}{}
-			err := emitLaunchdRecord(ctx, full, target, overrides, sha1Handle, codeSignHandle, notarizationHandle, resolveStatus, emit)
-			var statErr *launchdPlistStatError
-			if errors.As(err, &statErr) {
+			paths = append(paths, full)
+		}
+		// The codesign, spctl and launchctl runs of one directory run
+		// workpool.Workers at a time. The records keep the directory order.
+		err = workpool.Ordered(ctx, workpool.Workers, paths, func(ctx context.Context, full string) (launchdOutcome, error) {
+			var out launchdOutcome
+			err := emitLaunchdRecord(ctx, full, target, overrides, sha1Handle, codeSignHandle, notarizationHandle, resolveStatus, func(rec types.Record) error {
+				out.rec = rec
+				return nil
+			})
+			if errors.As(err, &out.statErr) {
+				return out, nil
+			}
+			return out, err
+		}, func(full string, out launchdOutcome) error {
+			if out.statErr != nil {
 				// The directory listed this plist, so a failed lstat is a
 				// failed source (R2, OUT-7).
-				err = st.SourceFailure(full, full, "lstat", statErr.Err)
+				return st.SourceFailure(full, full, "lstat", out.statErr.Err)
 			}
-			if err != nil {
-				return err
-			}
+			return emit(out.rec)
+		})
+		if err != nil {
+			return err
 		}
 	}
 
@@ -194,6 +211,13 @@ func launchdCountRecord(st *collection.Status, rec types.Record) {
 	case rec.Data["plist_error"] != nil:
 		st.Add("plist_unparsed_count", 1)
 	}
+}
+
+// launchdOutcome is the result of one plist: its record, or the failed
+// lstat.
+type launchdOutcome struct {
+	rec     types.Record
+	statErr *launchdPlistStatError
 }
 
 // launchdPlistStatError is the error of emitLaunchdRecord when lstat of a
@@ -629,8 +653,13 @@ var (
 type launchdStatusResolver func(context.Context, string, launchdKind, uint64, string) statusInfo
 
 func newLaunchctlStatusResolver() launchdStatusResolver {
+	// The launch item workers share the cache. The lock is held during the
+	// check, so that each domain is checked once.
+	var mu sync.Mutex
 	domainResults := make(map[string]error)
 	verifyDomain := func(ctx context.Context, domain string) error {
+		mu.Lock()
+		defer mu.Unlock()
 		if err, ok := domainResults[domain]; ok {
 			return err
 		}

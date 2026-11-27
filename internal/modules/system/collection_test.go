@@ -14,6 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,7 +103,10 @@ func TestArtifactEnrichmentModulePlans(t *testing.T) {
 	}
 }
 
+// The test handles lock their call lists, because the modules call them from
+// several workers.
 type systemTestSHA1Handle struct {
+	mu           sync.Mutex
 	ObserveCalls []string
 	DigestCalls  []collection.FileReference
 }
@@ -116,7 +123,9 @@ func (h *systemTestSHA1Handle) Observe(ctx context.Context, path string) (collec
 	if !info.Mode().IsRegular() {
 		return collection.FileReference{}, fmt.Errorf("test SHA-1 target is not a regular file: %s", path)
 	}
+	h.mu.Lock()
 	h.ObserveCalls = append(h.ObserveCalls, path)
+	h.mu.Unlock()
 	identity := collection.FileIdentity{Mode: 0o100644, LinkCount: 1, Size: info.Size()}
 	return collection.FileReference{Path: path, OriginalPath: path, Identity: identity}, nil
 }
@@ -125,7 +134,9 @@ func (h *systemTestSHA1Handle) Digest(ctx context.Context, reference collection.
 	if err := ctx.Err(); err != nil {
 		return collection.SHA1Result{}, err
 	}
+	h.mu.Lock()
 	h.DigestCalls = append(h.DigestCalls, reference.Clone())
+	h.mu.Unlock()
 	raw, err := os.ReadFile(reference.Path)
 	if err != nil {
 		return collection.SHA1Result{Reference: reference.Clone()}, err
@@ -135,6 +146,7 @@ func (h *systemTestSHA1Handle) Digest(ctx context.Context, reference collection.
 }
 
 type systemTestCodeSignHandle struct {
+	mu           sync.Mutex
 	AppleResult  collection.AppleSignatureResult
 	AppleErr     error
 	AppleCalls   []string
@@ -144,12 +156,23 @@ type systemTestCodeSignHandle struct {
 	BundleErr    error
 	FileCalls    []collection.FileReference
 	BundleCalls  []string
+	// Before, when set, runs at the start of each call with the target path.
+	Before func(path string)
+}
+
+func (h *systemTestCodeSignHandle) before(path string) {
+	if h.Before != nil {
+		h.Before(path)
+	}
 }
 
 func (h *systemTestCodeSignHandle) Inspect(ctx context.Context, reference collection.FileReference) (collection.CodeSignResult, error) {
 	if err := ctx.Err(); err != nil {
 		return collection.CodeSignResult{}, err
 	}
+	h.before(reference.Path)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.FileCalls = append(h.FileCalls, reference.Clone())
 	return h.FileResult.Clone(), h.FileErr
 }
@@ -158,11 +181,15 @@ func (h *systemTestCodeSignHandle) InspectBundle(ctx context.Context, path strin
 	if err := ctx.Err(); err != nil {
 		return collection.CodeSignResult{}, err
 	}
+	h.before(path)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.BundleCalls = append(h.BundleCalls, path)
 	return h.BundleResult.Clone(), h.BundleErr
 }
 
 type systemTestNotarizationHandle struct {
+	mu           sync.Mutex
 	FileResult   collection.NotarizationResult
 	FileErr      error
 	BundleResult collection.NotarizationResult
@@ -177,6 +204,8 @@ func (h *systemTestNotarizationHandle) Assess(ctx context.Context, reference col
 	if err := ctx.Err(); err != nil {
 		return collection.NotarizationResult{}, err
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.FileCalls = append(h.FileCalls, reference.Clone())
 	h.FileKinds = append(h.FileKinds, kind)
 	return h.FileResult.Clone(), h.FileErr
@@ -186,12 +215,15 @@ func (h *systemTestNotarizationHandle) AssessBundle(ctx context.Context, path st
 	if err := ctx.Err(); err != nil {
 		return collection.NotarizationResult{}, err
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.BundleCalls = append(h.BundleCalls, path)
 	h.BundleKinds = append(h.BundleKinds, kind)
 	return h.BundleResult.Clone(), h.BundleErr
 }
 
 type systemTestBundleHandle struct {
+	mu           sync.Mutex
 	MetadataFunc func(context.Context, string) (collection.BundleMetadata, error)
 	Calls        []string
 }
@@ -200,7 +232,9 @@ func (h *systemTestBundleHandle) Metadata(ctx context.Context, path string) (col
 	if err := ctx.Err(); err != nil {
 		return collection.BundleMetadata{}, err
 	}
+	h.mu.Lock()
 	h.Calls = append(h.Calls, path)
+	h.mu.Unlock()
 	if h.MetadataFunc != nil {
 		return h.MetadataFunc(ctx, path)
 	}
@@ -322,6 +356,9 @@ func (h *systemTestCodeSignHandle) VerifyAppleBundle(ctx context.Context, path s
 	if err := ctx.Err(); err != nil {
 		return collection.AppleSignatureResult{}, err
 	}
+	h.before(path)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.AppleCalls = append(h.AppleCalls, path)
 	return h.AppleResult, h.AppleErr
 }
@@ -330,6 +367,70 @@ func (h *systemTestCodeSignHandle) VerifyAppleFile(ctx context.Context, referenc
 	if err := ctx.Err(); err != nil {
 		return collection.AppleSignatureResult{}, err
 	}
+	h.before(reference.Path)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.AppleCalls = append(h.AppleCalls, reference.Path)
 	return h.AppleResult, h.AppleErr
+}
+
+// outOfOrderWork makes the checks of the first items finish last. Each item
+// path holds "itemN", N from 0 to 7: the check of item N sleeps (8-N)*3 ms.
+// It records the peak number of checks at the same time.
+type outOfOrderWork struct {
+	running, peak atomic.Int32
+}
+
+func (o *outOfOrderWork) delay(path string) {
+	i := strings.LastIndex(path, "item")
+	if i < 0 || i+4 >= len(path) {
+		return
+	}
+	n := int(path[i+4] - '0')
+	now := o.running.Add(1)
+	defer o.running.Add(-1)
+	for {
+		old := o.peak.Load()
+		if now <= old || o.peak.CompareAndSwap(old, now) {
+			break
+		}
+	}
+	time.Sleep(time.Duration(8-n) * 3 * time.Millisecond)
+}
+
+// assertOrder checks that the record paths have the base names of want in
+// the same order, and that the checks ran at the same time.
+func (o *outOfOrderWork) assertOrder(t *testing.T, paths, want []string) {
+	t.Helper()
+	got := make([]string, 0, len(paths))
+	for _, path := range paths {
+		got = append(got, filepath.Base(path))
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("record order = %q, want %q", got, want)
+	}
+	if p := o.peak.Load(); p < 2 {
+		t.Fatalf("peak checks at the same time = %d, want more than 1", p)
+	}
+}
+
+// readDirOrder returns the entry names of dir in the order of the directory
+// itself (not sorted), as a module that reads with (*os.File).ReadDir sees
+// them.
+func readDirOrder(t *testing.T, dir string) []string {
+	t.Helper()
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }

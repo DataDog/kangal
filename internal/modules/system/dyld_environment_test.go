@@ -1823,3 +1823,30 @@ func TestDyldEnvironmentStatusContract(t *testing.T) {
 	statustest.Completed(t, "dyld_environment", m, newDyldTestCollectionRun(t))
 	statustest.SinkFailure(t, m, newDyldTestCollectionRun(t), 1)
 }
+
+// TestDyldEnvironmentLaunchctlKeepsScopeOrderWithWorkers checks that the
+// launchctl scopes are checked at the same time and that the records keep
+// the scope order when the checks finish out of order.
+func TestDyldEnvironmentLaunchctlKeepsScopeOrderWithWorkers(t *testing.T) {
+	_, overrides := prepareDyldEnvironmentTest(t)
+	want := make([]string, 8)
+	for i := range want {
+		want[i] = fmt.Sprintf("item%d", i)
+		overrides.launchctlScopes = append(overrides.launchctlScopes, dyldLaunchctlScope{Name: fmt.Sprintf("gui/%d", 501+i), UID: uint64(501 + i), User: want[i]})
+	}
+	var work outOfOrderWork
+	overrides.launchctlGetenv = func(_ context.Context, scope dyldLaunchctlScope, _ string) (string, error) {
+		work.delay(scope.User)
+		return "/tmp/" + scope.User + ".dylib", nil
+	}
+
+	recs := collectDyldEnvironment(t, overrides)
+	var users []string
+	for _, rec := range dyldVariableRecords(recs) {
+		users = append(users, rec.Username)
+	}
+	work.assertOrder(t, users, want)
+	if got := intData(t, dyldStatusRecord(t, recs), "launchctl_scopes_checked_count"); got != 8 {
+		t.Errorf("launchctl_scopes_checked = %d, want 8", got)
+	}
+}

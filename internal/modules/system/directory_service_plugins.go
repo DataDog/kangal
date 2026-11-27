@@ -23,6 +23,7 @@ import (
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/workpool"
 )
 
 const directoryPluginsName = "directory_service_plugins"
@@ -155,6 +156,64 @@ func directoryReportHasOutput(data map[string]any) bool {
 	return false
 }
 
+// directoryPluginBundle is the bundle record of one plugin root entry.
+type directoryPluginBundle struct {
+	path  string
+	data  map[string]any
+	event time.Time
+	desc  string
+}
+
+// observeDirectoryPlugin builds the bundle record of one entry of dir. It
+// returns an error only for a cancellation.
+func observeDirectoryPlugin(ctx context.Context, root string, dir *os.File, entry os.DirEntry, sha collection.SHA1Handle, signing collection.CodeSignHandle, st *collection.Status) (directoryPluginBundle, error) {
+	path := filepath.Join(root, entry.Name())
+	var stat unix.Stat_t
+	observationErr := sysretry.Fstatat(ctx, int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
+	data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}}
+	observation := pluginEntryObservation(path, entry.Name())
+	data["source_entry"] = observation
+	if observationErr != nil {
+		observation["observation_error"] = observationErr.Error()
+		pluginEvidenceError(directoryPluginsName, data, observationErr)
+	} else {
+		identity := pluginIdentity(stat)
+		observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, "", nil)
+		switch identity.Mode & unix.S_IFMT {
+		case unix.S_IFLNK:
+			target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
+			observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
+			// Kangal does not follow a bundle symlink, by design: the
+			// record keeps the link, and the status counts it (R20).
+			st.Add("symlinks_excluded", 1)
+			if linkErr != nil {
+				observation["observation_error"] = linkErr.Error()
+				pluginEvidenceError(directoryPluginsName, data, linkErr)
+			}
+		case unix.S_IFDIR:
+			parsed, enrichmentFailed := inspectPluginBundle(ctx, directoryPluginsName, path, identity, sha, signing, nil)
+			if enrichmentFailed {
+				st.Add("enrichment_failed_count", 1)
+			}
+			for key, value := range parsed {
+				data[key] = value
+			}
+		default:
+			pluginEvidenceError(directoryPluginsName, data, fmt.Errorf("unexpected non-directory plugin entry: %s", pluginEntryType(identity.Mode)))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return directoryPluginBundle{}, err
+	}
+	event := time.Now().UTC()
+	desc := "collection time; source modification time unavailable"
+	if observationErr == nil {
+		event = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC()
+		desc = "bundle entry modification time; not installation or execution time"
+	}
+	return directoryPluginBundle{path: path, data: data, event: event, desc: desc}, nil
+}
+
 type directoryPluginEmitter func(directoryPluginRoot, string, string, map[string]any, time.Time, string) error
 
 func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha collection.SHA1Handle, signing collection.CodeSignHandle, st *collection.Status, emit directoryPluginEmitter, readDir func(*os.File, int) ([]os.DirEntry, error)) (retErr error) {
@@ -213,60 +272,21 @@ func collectDirectoryRoot(ctx context.Context, source directoryPluginRoot, sha c
 			return err
 		}
 		entries, readErr := readDir(dir, 64)
-		for _, entry := range entries {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			rootEntries++
-			st.Add("entries_count", 1)
-			path := filepath.Join(root, entry.Name())
-			var stat unix.Stat_t
-			observationErr := sysretry.Fstatat(ctx, int(dir.Fd()), entry.Name(), &stat, unix.AT_SYMLINK_NOFOLLOW)
-			data := map[string]any{"bundle_path": path, "evidence_partial": false, "errors": []string{}}
-			observation := pluginEntryObservation(path, entry.Name())
-			data["source_entry"] = observation
-			if observationErr != nil {
-				observation["observation_error"] = observationErr.Error()
-				pluginEvidenceError(directoryPluginsName, data, observationErr)
-			} else {
-				identity := pluginIdentity(stat)
-				observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, "", nil)
-				switch identity.Mode & unix.S_IFMT {
-				case unix.S_IFLNK:
-					target, linkErr := pluginReadlinkAt(int(dir.Fd()), entry.Name())
-					observation["file"] = pluginFileObject(path, collection.FileSourceFstatat, identity, target, linkErr)
-					// Kangal does not follow a bundle symlink, by design: the
-					// record keeps the link, and the status counts it (R20).
-					st.Add("symlinks_excluded", 1)
-					if linkErr != nil {
-						observation["observation_error"] = linkErr.Error()
-						pluginEvidenceError(directoryPluginsName, data, linkErr)
-					}
-				case unix.S_IFDIR:
-					parsed, enrichmentFailed := inspectPluginBundle(ctx, directoryPluginsName, path, identity, sha, signing, nil)
-					if enrichmentFailed {
-						st.Add("enrichment_failed_count", 1)
-					}
-					for key, value := range parsed {
-						data[key] = value
-					}
-				default:
-					pluginEvidenceError(directoryPluginsName, data, fmt.Errorf("unexpected non-directory plugin entry: %s", pluginEntryType(identity.Mode)))
-				}
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			event := time.Now().UTC()
-			desc := "collection time; source modification time unavailable"
-			if observationErr == nil {
-				event = time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec).UTC()
-				desc = "bundle entry modification time; not installation or execution time"
-			}
-			if err := record(path, "bundle", data, event, desc); err != nil {
+		rootEntries += len(entries)
+		st.Add("entries_count", len(entries))
+		// The codesign runs of one directory batch run workpool.Workers at a
+		// time. The records keep the directory order.
+		err := workpool.Ordered(ctx, workpool.Workers, entries, func(ctx context.Context, entry os.DirEntry) (directoryPluginBundle, error) {
+			return observeDirectoryPlugin(ctx, root, dir, entry, sha, signing, st)
+		}, func(_ os.DirEntry, bundle directoryPluginBundle) error {
+			if err := record(bundle.path, "bundle", bundle.data, bundle.event, bundle.desc); err != nil {
 				return err
 			}
 			st.Add("bundles_emitted", 1)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {

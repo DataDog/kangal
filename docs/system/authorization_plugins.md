@@ -261,17 +261,17 @@ anchor), `signed-third-party` (any other authority chain, e.g. Developer ID),
 `signed-invalid` (Apple platform signing leaf with a signature that was
 changed after signing), `adhoc`, `unsigned`, or `signing-check-failed`. Strict enum for filtering; a
 signal, not a verdict.
-`signed-apple` comes from `codesign --verify` and then
-`codesign --verify -R=anchor apple`. Kangal runs this check only when the
+`signed-apple` comes from one `codesign --verify -R=anchor apple` run.
+Kangal runs this check only when the
 leaf authority is `Apple Software Signing`, `macOS Software Signing` or
 `Software Signing` (exact match). `codesign --display` does not validate the
 chain, so a self-signed certificate can have one of these names. A bundle
 with such a name and a valid signature that does not satisfy the Apple anchor
-is `signed-third-party`. When `codesign --verify` says that the code or the
+is `signed-third-party`. When `codesign` says that the code or the
 signature was changed after signing, or that a sealed resource is missing or
 not valid, the status is `signed-invalid`. This is a result of the check, not
 a failed check, so `signing_failed_count` does not count it. When
-`codesign --verify` says that the bundle has no signature, the status is
+`codesign` says that the bundle has no signature, the status is
 `unsigned`. Only when the Apple anchor check failed, for example on a timeout,
 on `codesign` output that was too long or on a bundle that changed during the
 check, is the status `signing-check-failed`. Then `signing_detail` has the
@@ -289,11 +289,11 @@ error joined with a directory-integrity failure stays
 
 **Source:** Collector
 
-On every real bundle record. `true` only when Kangal ran the Apple anchor check (`codesign --verify` and `codesign --verify -R=anchor apple`) and the bundle passed it. Then `signing_status` is `signed-apple`. `false` on all other bundle records, including `signed-invalid`, unsigned and failed-inspection results. A `false` value means that the bundle did not pass the Apple anchor check. When `apple_signature_status` is present, the check ran, and that key holds its result (for example `invalid` for a modified signature). When it is absent, the record has only the `codesign --display` metadata, which is not a cryptographic check. See [`data.signing_status`](#datasigning_status).
+On every real bundle record. `true` only when Kangal ran the Apple anchor check (`codesign --verify -R=anchor apple`) and the bundle passed it. Then `signing_status` is `signed-apple`. `false` on all other bundle records, including `signed-invalid`, unsigned and failed-inspection results. A `false` value means that the bundle did not pass the Apple anchor check. When `apple_signature_status` is present, the check ran, and that key holds its result (for example `invalid` for a modified signature). When it is absent, the record has only the `codesign --display` metadata, which is not a cryptographic check. See [`data.signing_status`](#datasigning_status).
 
 ### `data.apple_signature_status`, `data.apple_signature_diagnostic`
 
-**Source:** `codesign --verify` and `codesign --verify -R=anchor apple` through the shared code-signing service
+**Source:** `codesign --verify -R=anchor apple` through the shared code-signing service
 
 The result of the Apple anchor check. Kangal runs this check only for a bundle with an Apple platform leaf name. `apple_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or not valid), `unsigned` or `unknown` (the check failed). `apple_signature_diagnostic` is the `codesign` output. It is present only when `codesign` gave output. After a failed check, `signing_detail` has the error and the `codesign` output that Kangal read. Both keys are absent when Kangal did not run the check.
 

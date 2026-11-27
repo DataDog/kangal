@@ -14,10 +14,13 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 )
 
-// VerifyAppleBundle verifies the signature before testing the Apple anchor.
+const appleSignatureSource = "codesign --verify -R=anchor apple"
+
+// VerifyAppleBundle verifies the signature and the Apple anchor in one
+// codesign run.
 // Bundle calls use the shared command gate but cannot cache by directory alone.
 func (s *codeSignService) VerifyAppleBundle(ctx context.Context, path string) (collection.AppleSignatureResult, error) {
-	result := collection.AppleSignatureResult{Status: "unknown", Source: "codesign --verify; codesign --verify -R=anchor apple"}
+	result := collection.AppleSignatureResult{Status: "unknown", Source: appleSignatureSource}
 	if err := s.ensureOpen(); err != nil {
 		return result, err
 	}
@@ -55,7 +58,7 @@ func (s *codeSignService) VerifyAppleBundle(ctx context.Context, path string) (c
 // identity is checked before and after the commands, as for Inspect.
 func (s *codeSignService) VerifyAppleFile(ctx context.Context, reference collection.FileReference) (collection.AppleSignatureResult, error) {
 	reference = reference.Clone()
-	result := collection.AppleSignatureResult{Status: "unknown", Source: "codesign --verify; codesign --verify -R=anchor apple"}
+	result := collection.AppleSignatureResult{Status: "unknown", Source: appleSignatureSource}
 	if err := s.ensureOpen(); err != nil {
 		return result, err
 	}
@@ -88,6 +91,11 @@ func (s *codeSignService) VerifyAppleFile(ctx context.Context, reference collect
 	return result, commandErr
 }
 
+// verifyAppleCommands runs codesign --verify -R=anchor apple once. codesign
+// checks the signature before the requirement, so the exit status gives both
+// answers: 0 is a valid Apple signature, 3 with the requirement diagnostic is
+// a valid signature without the Apple anchor, and a signature diagnostic
+// (exit 1) is unsigned or invalid.
 func (s *codeSignService) verifyAppleCommands(ctx context.Context, path string, result collection.AppleSignatureResult) (collection.AppleSignatureResult, error) {
 	timeout := s.timeout
 	if timeout <= 0 {
@@ -95,7 +103,7 @@ func (s *codeSignService) verifyAppleCommands(ctx context.Context, path string, 
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	output, err := s.run(callCtx, codeSignExecutable, "--verify", path)
+	output, err := s.run(callCtx, codeSignExecutable, "--verify", "-R=anchor apple", path)
 	if callCtx.Err() != nil {
 		return result, commandAssessmentError("codesign", path, output, callCtx.Err())
 	}
@@ -103,38 +111,37 @@ func (s *codeSignService) verifyAppleCommands(ctx context.Context, path string, 
 		result.Diagnostic = output.text
 		return result, fmt.Errorf("Apple signature verification: %w", errors.Join(errSecurityToolOutputTruncated, err))
 	}
-	if err != nil {
-		result.Diagnostic = output.text
-		switch appleSignatureDiagnostic(path, output.text) {
-		case "code object is not signed at all":
-			result.Status, result.SignatureValid = "unsigned", boolPointer(false)
-			return result, nil
-		case "invalid signature (code or signature have been modified)", "a sealed resource is missing or invalid":
-			result.Status, result.SignatureValid = "invalid", boolPointer(false)
-			return result, nil
-		default:
-			return result, commandAssessmentError("codesign", path, output, err)
-		}
-	}
-	result.SignatureValid = boolPointer(true)
-	output, err = s.run(callCtx, codeSignExecutable, "--verify", "-R=anchor apple", path)
-	if callCtx.Err() != nil {
-		return result, commandAssessmentError("codesign", path, output, callCtx.Err())
-	}
-	if output.truncated {
-		result.Diagnostic = output.text
-		return result, fmt.Errorf("Apple anchor verification: %w", errors.Join(errSecurityToolOutputTruncated, err))
-	}
 	if err == nil {
-		result.Status, result.AppleAnchor = "apple", boolPointer(true)
+		result.Status, result.SignatureValid, result.AppleAnchor = "apple", boolPointer(true), boolPointer(true)
 		return result, nil
 	}
 	result.Diagnostic = output.text
-	if appleSignatureDiagnostic(path, output.text) == "does not satisfy specified requirement(s)" {
-		result.Status, result.AppleAnchor = "non_apple", boolPointer(false)
+	var exitErr processExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 && appleRequirementFailed(path, output.text) {
+		result.Status, result.SignatureValid, result.AppleAnchor = "non_apple", boolPointer(true), boolPointer(false)
 		return result, nil
 	}
-	return result, commandAssessmentError("codesign", path, output, err)
+	switch appleSignatureDiagnostic(path, output.text) {
+	case "code object is not signed at all":
+		result.Status, result.SignatureValid = "unsigned", boolPointer(false)
+		return result, nil
+	case "invalid signature (code or signature have been modified)", "a sealed resource is missing or invalid":
+		result.Status, result.SignatureValid = "invalid", boolPointer(false)
+		return result, nil
+	default:
+		return result, commandAssessmentError("codesign", path, output, err)
+	}
+}
+
+// appleRequirementFailed reports the requirement diagnostic of a valid
+// signature: "test-requirement: code failed to satisfy specified code
+// requirement(s)" on macOS 26, "<path>: does not satisfy specified
+// requirement(s)" on earlier versions.
+func appleRequirementFailed(path, output string) bool {
+	if strings.TrimSpace(output) == "test-requirement: code failed to satisfy specified code requirement(s)" {
+		return true
+	}
+	return appleSignatureDiagnostic(path, output) == "does not satisfy specified requirement(s)"
 }
 
 // Parse only the tool's target-prefixed diagnostic, never a substring in a

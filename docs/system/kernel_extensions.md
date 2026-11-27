@@ -206,9 +206,9 @@ Bundle signing display. A stat placeholder contains only `error: "stat failed, s
 
 ### `data.notarization`
 
-**Source:** Bundle `spctl --type kext` result
+**Source:** Bundle `spctl --assess --type install` result, or the bundle code-signing display
 
-Bundle `spctl --type kext` result. A stat placeholder contains only `error: "stat failed, notarization assessment skipped"`.
+The notarization result of the bundle. `spctl` has no kext type, so Kangal uses the install type. When the code-signing display shows no signature, Kangal does not run `spctl`. The status is `unsigned`, and `source` is the code-signing source. A stat placeholder contains only `error: "stat failed, notarization assessment skipped"`.
 
 ### `data.kmutil`
 
@@ -342,11 +342,32 @@ Signing diagnostic. Included only when non-empty.
 
 Legacy assessment Boolean. Always except stat placeholders. It stays `false` on assessment errors.
 
-### `data.notarization.source`
+### `data.notarization.assessment_status`
 
 **Source:** Bundle kext assessment
 
-Assessment source, when non-empty.
+The assessment result. The key is absent on stat placeholders and when the bundle path did not resolve. `data.notarization.notarized` is `true` only when the status is `notarized`.
+
+| Value | Meaning |
+|---|---|
+| `notarized` | `spctl` accepted the kext with `source=Notarized Developer ID`. |
+| `not_notarized` | `spctl` rejected a Developer ID signature (`source=Developer ID`, exit 3). |
+| `apple_platform` | Apple platform signature. `spctl` gave `origin=macOS Software Signing` with no `source=` line (exit 3), and `codesign --verify -R=anchor apple` confirmed the Apple anchor. When the anchor check does not confirm it, the status is `assessment_error`. |
+| `unsigned` | No signature: `spctl` gave `source=no usable signature`, or the code-signing display gave it. |
+| `indeterminate` | `spctl` accepted the kext without a notarized source. Read `output`. |
+| `assessment_error` | Other output, for example a rejection with no source (an ad hoc signature), or a failed run. `spctl` can give only the Apple origin name, and the anchor check can fail to confirm it. Then `error` has any earlier assessment error first, then the anchor check status and the `codesign` output, if any. Read `error`. |
+
+### `data.notarization.source`
+
+**Source:** Bundle kext assessment, or the bundle code-signing display
+
+The `spctl` `source=` value, or the code-signing source when Kangal did not run `spctl`. The key is present only when the value is not empty.
+
+### `data.notarization.output`
+
+**Source:** Bundle kext assessment
+
+The `spctl` output, up to 64 KiB. When the output is longer, the status is `assessment_error` and `error` says so. The key is present only when Kangal ran `spctl` and `spctl` gave output.
 
 ### `data.notarization.error`
 
@@ -653,7 +674,9 @@ The excerpts do not show all fields, such as `collection_id`.
     },
     "notarization": {
       "notarized": true,
-      "source": "Notarized Developer ID"
+      "assessment_status": "notarized",
+      "source": "Notarized Developer ID",
+      "output": "/Library/Extensions/com.vendor.SensorKext.kext: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: Vendor Inc (TEAMID12345)\n"
     },
     "kmutil": {
       "index": 42,

@@ -708,7 +708,7 @@ The bundle record is a full record from a live run on macOS 26.7.2 as a user wit
       "diagnostic": "",
       "error": "",
       "signature_valid": true,
-      "source": "codesign --verify; codesign --verify -R=anchor apple",
+      "source": "codesign --verify -R=anchor apple",
       "status": "apple"
     },
     "bundle_path": "/System/Library/QuickLook/PDF.qlgenerator",

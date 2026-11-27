@@ -206,18 +206,19 @@ func (s *notarizationService) runAssessment(ctx context.Context, path string, as
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	output, err := s.run(
-		callCtx,
-		notarizationExecutable,
-		"--assess",
-		"--type", assessment.String(),
-		"--verbose=4",
-		"--ignore-cache",
-		"--no-cache",
-		path,
-	)
+	args := []string{"--assess", "--type", assessment.String(), "--verbose=4", "--ignore-cache", "--no-cache", path}
+	kext := assessment == collection.NotarizationAssessmentKext
+	if kext {
+		// spctl has no kext type. The install type assesses a kext bundle
+		// or binary (tested on macOS 26).
+		args = []string{"--assess", "--type", "install", "-vv", "--ignore-cache", "--no-cache", path}
+	}
+	output, err := s.run(callCtx, notarizationExecutable, args...)
 	result := parseNotarizationOutput(output.text)
 	result.AssessmentTarget = path
+	if kext {
+		result.Output = output.text
+	}
 	if ctxErr := callCtx.Err(); ctxErr != nil {
 		timeoutErr := commandAssessmentError("spctl", path, output, ctxErr)
 		result.AssessmentStatus = "assessment_error"
@@ -233,6 +234,9 @@ func (s *notarizationService) runAssessment(ctx context.Context, path string, as
 		return result, joined
 	}
 	assessmentErr := commandAssessmentError("spctl", path, output, err)
+	if kext {
+		return kextAssessmentResult(result, output.text, err, assessmentErr)
+	}
 	lowerOutput := strings.ToLower(output.text)
 	switch {
 	case assessmentErr == nil && notarizationSource(result.Source):
@@ -255,6 +259,51 @@ func (s *notarizationService) runAssessment(ctx context.Context, path string, as
 		result.Error = assessmentErr.Error()
 	}
 	return result, assessmentErr
+}
+
+// kextAssessmentResult maps the spctl install-type verdict of a kext. A
+// rejection (exit 3) is a verdict only with a known source or origin line. A
+// bare rejection, for example of an ad hoc signature, stays an
+// assessment error. result.Output keeps the raw spctl output.
+//
+// apple_platform comes from the origin name only, which spctl does not
+// verify on a rejection. The caller must confirm the Apple anchor.
+func kextAssessmentResult(result collection.NotarizationResult, output string, runErr, assessmentErr error) (collection.NotarizationResult, error) {
+	var exitErr processExitError
+	rejected := errors.As(runErr, &exitErr) && exitErr.ExitCode() == 3
+	switch {
+	case assessmentErr == nil && notarizationSource(result.Source):
+		result.Notarized = true
+		result.AssessmentStatus = "notarized"
+		return result, nil
+	case assessmentErr == nil:
+		result.AssessmentStatus = "indeterminate"
+		result.Error = "spctl accepted the target without a notarized source"
+		return result, nil
+	case rejected && result.Source == "Developer ID":
+		result.AssessmentStatus = "not_notarized"
+		return result, nil
+	case rejected && result.Source == "no usable signature":
+		result.AssessmentStatus = "unsigned"
+		return result, nil
+	case rejected && result.Source == "" && notarizationOrigin(output) == "macOS Software Signing":
+		result.AssessmentStatus = "apple_platform"
+		return result, nil
+	default:
+		result.AssessmentStatus = "assessment_error"
+		result.Error = assessmentErr.Error()
+		return result, assessmentErr
+	}
+}
+
+// notarizationOrigin returns the value of the first origin= line.
+func notarizationOrigin(output string) string {
+	for raw := range strings.SplitSeq(output, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(raw), "origin="); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 func notarizationUnsupportedTarget(output string) bool {
@@ -366,7 +415,7 @@ func notarizationResultIsCacheable(result collection.NotarizationResult, err err
 	if !errorIsStableSecurityAssessment(err) {
 		return false
 	}
-	size := len(result.AssessmentStatus) + len(result.AssessmentTarget) + len(result.Source) + len(result.Error)
+	size := len(result.AssessmentStatus) + len(result.AssessmentTarget) + len(result.Source) + len(result.Error) + len(result.Output)
 	if err != nil {
 		size += len(err.Error())
 	}

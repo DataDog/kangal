@@ -12,11 +12,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,10 +28,15 @@ import (
 	"howett.net/plist"
 )
 
-type pluginTestSHA struct{ observed []string }
+type pluginTestSHA struct {
+	mu       sync.Mutex
+	observed []string
+}
 
 func (h *pluginTestSHA) Observe(ctx context.Context, path string) (collection.FileReference, error) {
+	h.mu.Lock()
 	h.observed = append(h.observed, path)
+	h.mu.Unlock()
 	f, e := openPluginPath(ctx, path, false)
 	if e != nil {
 		var link *collection.FileSymlinkError
@@ -721,4 +728,24 @@ func TestStatusContractDirectoryServicePlugins(t *testing.T) {
 func TestStatusContractDirectoryServicePluginsSinkFailure(t *testing.T) {
 	m := emptyDirectoryPluginsModule()
 	statustest.SinkFailure(t, m, pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{}), 1)
+}
+
+// TestDirectoryPluginsKeepDirectoryOrderWithWorkers checks that the plugins
+// of one directory are checked at the same time and that the records keep
+// the directory order when the checks finish out of order.
+func TestDirectoryPluginsKeepDirectoryOrderWithWorkers(t *testing.T) {
+	root := pluginTestRoot(t)
+	for i := range 8 {
+		pluginTestBundle(t, root, fmt.Sprintf("item%d.dsplug", i), pluginTestValues(), plist.XMLFormat)
+	}
+	var work outOfOrderWork
+	records, _, err := pluginTestRecords(t, pluginFixtureModule(root), outOfOrderSign(&work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, rec := range pluginTestData(records) {
+		paths = append(paths, rec.SourcePath)
+	}
+	work.assertOrder(t, paths, readDirOrder(t, root))
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/DataDog/kangal/internal/registry"
 	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
+	"github.com/DataDog/kangal/internal/workpool"
 )
 
 const preferencePanesName = "preference_panes"
@@ -226,6 +227,7 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 			return err
 		}
 		entries, readErr := scan.readDir(dir, 64)
+		var names []string
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -236,15 +238,23 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 			}
 			matched++
 			scan.st.Add("matched_entries_count", 1)
-			path := filepath.Join(root.Path, entry.Name())
-			data, event, description := observePreferencePaneEntry(ctx, scan, path, entry.Name(), int(dir.Fd()))
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := scan.record(root, path, "bundle", data, event, description); err != nil {
+			names = append(names, entry.Name())
+		}
+		// The spctl runs of one directory batch run workpool.Workers at a
+		// time. The records keep the directory order.
+		err := workpool.Ordered(ctx, workpool.Workers, names, func(ctx context.Context, name string) (preferencePaneBundle, error) {
+			var bundle preferencePaneBundle
+			bundle.data, bundle.event, bundle.description = observePreferencePaneEntry(ctx, scan, filepath.Join(root.Path, name), name, int(dir.Fd()))
+			return bundle, ctx.Err()
+		}, func(name string, bundle preferencePaneBundle) error {
+			if err := scan.record(root, filepath.Join(root.Path, name), "bundle", bundle.data, bundle.event, bundle.description); err != nil {
 				return err
 			}
 			scan.st.Add("bundles_emitted", 1)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		if readErr != nil {
 			if !errors.Is(readErr, io.EOF) {
@@ -263,6 +273,13 @@ func collectPreferencePaneRoot(ctx context.Context, root preferencePaneRoot, sca
 		return statusRecord("empty", nil)
 	}
 	return nil
+}
+
+// preferencePaneBundle is the bundle record payload of one matched entry.
+type preferencePaneBundle struct {
+	data        map[string]any
+	event       time.Time
+	description string
 }
 
 // observePreferencePaneEntry captures one matched entry without following its

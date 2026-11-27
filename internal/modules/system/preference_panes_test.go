@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,6 +69,7 @@ func TestPreferencePaneLargeEvidenceUsesBoundedChunks(t *testing.T) {
 }
 
 type prefTestSHA struct {
+	mu        sync.Mutex
 	observed  []string
 	digestErr error
 	// beforeDigest, when set, runs at the start of Digest.
@@ -75,7 +77,9 @@ type prefTestSHA struct {
 }
 
 func (h *prefTestSHA) Observe(ctx context.Context, path string) (collection.FileReference, error) {
+	h.mu.Lock()
 	h.observed = append(h.observed, path)
+	h.mu.Unlock()
 	f, e := openPluginPath(ctx, path, false)
 	if e != nil {
 		// Mirror the production service: a refused final link keeps its
@@ -112,6 +116,7 @@ func (h *prefTestSHA) Digest(ctx context.Context, reference collection.FileRefer
 }
 
 type prefTestSign struct {
+	mu      sync.Mutex
 	calls   []string
 	inspect func(string) (collection.CodeSignResult, error)
 }
@@ -120,7 +125,9 @@ func (h *prefTestSign) Inspect(_ context.Context, _ collection.FileReference) (c
 	return collection.CodeSignResult{}, errors.New("unexpected file signing call")
 }
 func (h *prefTestSign) InspectBundle(_ context.Context, path string) (collection.CodeSignResult, error) {
+	h.mu.Lock()
 	h.calls = append(h.calls, path)
+	h.mu.Unlock()
 	if h.inspect != nil {
 		return h.inspect(path)
 	}
@@ -209,6 +216,7 @@ func prefTestStatus(t *testing.T, records []types.Record) map[string]any {
 }
 
 type prefTestPolicy struct {
+	mu     sync.Mutex
 	calls  []string
 	assess func(string) (collection.NotarizationResult, error)
 }
@@ -217,7 +225,9 @@ func (*prefTestPolicy) Assess(context.Context, collection.FileReference, collect
 	return collection.NotarizationResult{}, errors.New("unexpected file assessment")
 }
 func (h *prefTestPolicy) AssessBundle(_ context.Context, path string, kind collection.NotarizationAssessment) (collection.NotarizationResult, error) {
+	h.mu.Lock()
 	h.calls = append(h.calls, path)
+	h.mu.Unlock()
 	if kind != collection.NotarizationAssessmentExecute {
 		return collection.NotarizationResult{}, errors.New("wrong policy kind")
 	}
@@ -818,4 +828,33 @@ func TestPreferencePanesFailedEnrichmentIsNotPartial(t *testing.T) {
 	if status["enrichment_failed_count"] != 1 || status["partial"] != false {
 		t.Errorf("status = %#v, want enrichment_failed_count 1 and partial false", status)
 	}
+}
+
+// outOfOrderSign returns a bundle signing fake whose checks finish out of
+// order (outOfOrderWork).
+func outOfOrderSign(work *outOfOrderWork) *prefTestSign {
+	return &prefTestSign{inspect: func(path string) (collection.CodeSignResult, error) {
+		work.delay(path)
+		return collection.CodeSignResult{Signed: true, Authorities: []string{"Fixture authority"}, TeamID: "FIXTURETEAM", Source: "fixture"}, nil
+	}}
+}
+
+// TestPreferencePanesKeepDirectoryOrderWithWorkers checks that the panes of
+// one directory are checked at the same time and that the records keep the
+// directory order when the checks finish out of order.
+func TestPreferencePanesKeepDirectoryOrderWithWorkers(t *testing.T) {
+	root := prefTestRoot(t)
+	for i := range 8 {
+		prefTestBundle(t, root, fmt.Sprintf("item%d.prefPane", i), prefTestValues(), plist.XMLFormat)
+	}
+	var work outOfOrderWork
+	records, _, err := prefTestRecords(t, prefRoots(preferencePaneRoot{Path: root, Scope: "user", Username: "fixture-user"}), outOfOrderSign(&work))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, rec := range prefTestData(records) {
+		paths = append(paths, rec.SourcePath)
+	}
+	work.assertOrder(t, paths, readDirOrder(t, root))
 }
