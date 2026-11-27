@@ -321,7 +321,7 @@ Zero-based page index inside the decompressed journal stream.
 
 **Source:** DLS magic
 
-Integer `1`, `2`, or `3` for signatures `1SLD`, `2SLD`, or `3SLD`. `0` means Kangal could not identify a supported layout from the signature. It does not identify a specific future version. Such a page gets an `unsupported_page` diagnostic rather than decoded events.
+Integer `1`, `2`, or `3` for signatures `1SLD`, `2SLD`, or `3SLD`. `0` means Kangal could not identify a supported layout from the signature. It does not identify a specific future version. Such a page gets an `unsupported_page` diagnostic rather than decoded events. If the declared page size is less than 12 bytes, Kangal does the size check first and writes a `malformed_record` diagnostic with stage `page_size` instead.
 
 ### `data.magic`
 

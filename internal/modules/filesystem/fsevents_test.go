@@ -1934,6 +1934,51 @@ func TestParseIssueRawKeptOrCut(t *testing.T) {
 	}
 }
 
+// TestParseIssueEmptyReread checks that a gzip_header or gzip_stream issue
+// whose reread gets no bytes keeps only the length of the consumed bytes:
+// no raw_sha256, no raw_b64, and evidence_partial.
+func TestParseIssueEmptyReread(t *testing.T) {
+	for _, stage := range []string{"gzip_header", "gzip_stream"} {
+		t.Run(stage, func(t *testing.T) {
+			var records []types.Record
+			c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+				records = append(records, record)
+				return nil
+			})
+			store := &storeInfo{Path: "/Volumes/X/.fseventsd", VolumeRoot: "/Volumes/X"}
+			journal := &journalInfo{Path: "/Volumes/X/.fseventsd/0000000000000001", Name: "0000000000000001"}
+			journalRaw := []byte("not a gzip journal")
+			journal.Meta.Size = int64(len(journalRaw))
+			const consumed = 7
+			source := tailFailReader{source: bytes.NewReader(journalRaw), limit: 0}
+			issue := parseIssue{RecordKind: "malformed_record", Stage: stage, Message: "bad gzip", RawTotalLength: consumed}
+			if err := c.recordParseIssue(store, journal, issue, "event_collection", source); err != nil {
+				t.Fatalf("recordParseIssue() error = %v", err)
+			}
+			if err := c.finish(t.Context(), []string{store.Path}, nil); err != nil {
+				t.Fatalf("finish() error = %v", err)
+			}
+			if err := statustest.Validate(records); err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+			data := records[0].Data
+			if _, ok := data["raw_sha256"]; ok {
+				t.Errorf("raw_sha256 = %v, want no field", data["raw_sha256"])
+			}
+			if _, ok := data["raw_b64"]; ok {
+				t.Errorf("raw_b64 = %v, want no field", data["raw_b64"])
+			}
+			if data["raw_length"] != int64(consumed) || data["evidence_partial"] != true {
+				t.Errorf("record = %#v, want raw_length %d and evidence_partial", data, consumed)
+			}
+			status := records[len(records)-1]
+			if status.Data["malformed_truncated_skipped"] != 1 || status.Data["partial"] != true {
+				t.Errorf("status = %#v, want malformed_truncated_skipped 1 and partial", status.Data)
+			}
+		})
+	}
+}
+
 // emptyFSEventsModule finds no store, so the run emits only its status.
 func emptyFSEventsModule() fseventsModule {
 	return fseventsModule{storesResolver: func(context.Context) ([]string, error) { return nil, nil }}
