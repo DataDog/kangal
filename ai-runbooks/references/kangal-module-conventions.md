@@ -306,7 +306,7 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   `<x>_unparsed_count`, or in `malformed_emitted` for a malformed-item
   record. Only a raw value that is cut or not kept sets `evidence_partial`
   and counts in an `_errors` or `_skipped` counter (for example
-  `malformed_truncated_skipped` for a line kept only as a prefix).
+  fsevents' `malformed_truncated_skipped` for a malformed record kept only in part).
 - **A failed enrichment is not partial.** An enrichment is an extra lookup
   that only adds context to a record that Kangal already collected, for
   example npm's `installed_by` lookup, DNS names, code-signing details or
