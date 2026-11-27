@@ -384,15 +384,11 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 	if err != nil {
 		prefsPath := filepath.Join(info.profilePath, "Preferences")
 		var unparsed *browser.UnparsedError
-		var truncated *browser.TruncatedError
 		switch {
 		case browser.LinkAtLstat(err) != nil:
 			err = browser.ExcludeLinkError(st, prefsPath, info.username, prefsInfo, collection.FileSourceLstat, browser.LinkAtLstat(err), chromeProfileFields(info))
 		case errors.As(err, &unparsed):
 			err = emitUnparsedPreferences(st, info, prefsPath, unparsed)
-		case errors.As(err, &truncated):
-			log.Debug().Str("path", prefsPath).Msg("chrome_extensions: Preferences is larger than the read limit; keeping the bytes read")
-			err = emitTruncatedPreferences(st, info, prefsPath, truncated)
 		default:
 			err = readFailure(prefsPath, err)
 		}
@@ -625,7 +621,6 @@ func emitExtensionVersion(st *collection.Status, rb recordBuilder, info profileI
 	}
 	data := map[string]any{"extension_id": extID, "version_dir": versionName, "has_on_disk_files": true}
 	var unparsed *browser.UnparsedError
-	var truncated *browser.TruncatedError
 	switch notRegular := browser.LinkAtLstat(err); {
 	case notRegular != nil:
 		// The manifest is a symbolic link: Kangal does not follow it, by
@@ -639,12 +634,6 @@ func emitExtensionVersion(st *collection.Status, rb recordBuilder, info profileI
 		}
 		data["manifest_excluded_reason"] = browser.SymlinkExcludedReason
 		return emitExtensionItem(st, rb, info, settings, versionDir, manifestPath, time.Time{}, data)
-	case errors.As(err, &truncated):
-		// The record keeps the bytes read (R16). The rest of the file is
-		// not read, so the record is evidence_partial (R11).
-		log.Debug().Str("path", manifestPath).Msg("chrome_extensions: manifest is larger than the read limit; keeping the bytes read")
-		browser.AddTruncatedBytes(data, "manifest", truncated)
-		return emitExtensionItem(st, rb, info, settings, versionDir, manifestPath, mtime, data)
 	case errors.As(err, &unparsed):
 		// The record keeps the bytes of the manifest (R16), so it is not
 		// partial (R4).
@@ -742,18 +731,14 @@ func emitExtensionItemError(st *collection.Status, rb recordBuilder, info profil
 // Production leaves it nil.
 var testAfterDirLstat func(path string)
 
-// maxManifestFileBytes is the largest manifest.json that Kangal reads.
-const maxManifestFileBytes = 8 << 20 // BOUNDS: bytes read from one manifest.json
-
 // readExtManifest reads and parses the manifest.json of the open version
 // directory versionDir, returning its contents and file info. It opens the
 // file relative to versionDir without following a symbolic link, checks
-// that it is a regular file, and reads at most maxManifestFileBytes (R18).
-// A larger file is a *browser.TruncatedError that keeps the bytes read. A
-// decode failure is a *browser.UnparsedError that keeps the bytes (R16). The
+// that it is a regular file, and reads the whole file (R18). A decode
+// failure is a *browser.UnparsedError that keeps the bytes (R16). The
 // file info comes from the open descriptor.
 func readExtManifest(versionDir *os.File) (map[string]any, os.FileInfo, error) {
-	raw, fi, err := safefile.ReadRegularAt(versionDir, "manifest.json", nil, maxManifestFileBytes)
+	raw, fi, err := safefile.ReadAllAt(versionDir, "manifest.json", nil)
 	if err != nil {
 		return nil, fi, err
 	}
@@ -766,14 +751,13 @@ func readExtManifest(versionDir *os.File) (map[string]any, os.FileInfo, error) {
 
 // readPreferences reads and parses the profile's Preferences JSON file.
 // It opens the file without following a symbolic link, checks that it is a
-// regular file, and reads at most maxPrefsFileSize (R18). It returns nil and
-// the error when the file cannot be read or parsed. A larger file is a
-// *browser.TruncatedError, and a decode failure is a *browser.UnparsedError.
-// Both keep the bytes read (R16). The file info is the information of the
+// regular file, and reads the whole file (R18). It returns nil and the error
+// when the file cannot be read or parsed. A decode failure is a
+// *browser.UnparsedError that keeps the bytes read (R16). The file info is the information of the
 // read, or of the Lstat when the file is not a regular file, or nil.
 func readPreferences(profilePath string) (map[string]any, os.FileInfo, error) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
-	data, fi, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
+	data, fi, err := browser.ReadRegularNoFollow(prefsPath)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome_extensions: cannot read Preferences")
 		return nil, fi, err
@@ -811,16 +795,6 @@ func emitUnparsedPreferences(st *collection.Status, info profileInfo, prefsPath 
 	st.Add("preferences_unparsed_count", 1)
 	data := map[string]any{"record_kind": "preferences_file", "path": prefsPath}
 	browser.AddUnparsedBytes(data, "preferences", unparsed.Raw, unparsed.Err)
-	return emitPreferencesFile(st, info, prefsPath, data)
-}
-
-// emitTruncatedPreferences emits one preferences_file record that keeps the
-// first maxPrefsFileSize bytes of a Preferences file that is larger than
-// the read limit (R16, R11). The record has evidence_partial true, so the
-// status is partial. It returns only a sink error.
-func emitTruncatedPreferences(st *collection.Status, info profileInfo, prefsPath string, truncated *browser.TruncatedError) error {
-	data := map[string]any{"record_kind": "preferences_file", "path": prefsPath}
-	browser.AddTruncatedBytes(data, "preferences", truncated)
 	return emitPreferencesFile(st, info, prefsPath, data)
 }
 

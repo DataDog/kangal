@@ -245,12 +245,12 @@ func forEachProfileReport(ctx context.Context, iter browser.UserIterator, report
 
 // readProfileMetadata reads the Preferences JSON file to extract profile display name and account info.
 // It opens the file without following a symbolic link, checks that it is a
-// regular file, and reads at most maxPrefsFileSize (R18). The values only
+// regular file, and reads the whole file (R18). The values only
 // add context to records, so a file that Kangal cannot read or parse gives
 // empty values. The modules that collect Preferences record that failure.
 func readProfileMetadata(profilePath string) (string, string, string) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
-	data, _, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
+	data, _, err := browser.ReadRegularNoFollow(prefsPath)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome: failed to read Preferences")
 		return "", "", ""

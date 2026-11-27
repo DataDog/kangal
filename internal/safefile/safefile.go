@@ -5,11 +5,12 @@
 
 // Package safefile reads files that a user can write, also when Kangal runs
 // as root (R18, R19). It does not follow a final symbolic link, it does not
-// open a FIFO, a device or a socket, and it reads at most a set number of
-// bytes.
+// open a FIFO, a device or a socket. The read functions read the whole
+// file, or at most a set number of bytes when the caller gives a limit.
 package safefile
 
 import (
+	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 )
 
@@ -108,31 +110,38 @@ func (e *TruncatedError) Error() string {
 	return fmt.Sprintf("%s: the file is larger than the read limit of %d bytes; Kangal kept the first %d bytes", e.Path, e.Limit, len(e.Raw))
 }
 
-// ReadRegularNoFollow reads the regular file at path through
-// OpenRegularNoFollow (R18). It reads at most limit bytes (BOUNDS). When the
-// file is larger, it returns the first limit bytes and a *TruncatedError
-// that keeps them.
-func ReadRegularNoFollow(path string, limit int64) ([]byte, os.FileInfo, error) {
-	return readOpened(path, limit)(OpenRegularNoFollow(path))
+// ReadRegularNoFollow reads all of the regular file at path through
+// OpenRegularNoFollow (R18).
+func ReadRegularNoFollow(path string) ([]byte, os.FileInfo, error) {
+	return readOpened(path, math.MaxInt64)(OpenRegularNoFollow(path))
 }
 
 // ReadRegularSame reads the regular file at path through OpenRegularSame:
 // the file must be the file of baseline, the caller's Lstat, before Kangal
 // reads a byte. The bytes read before a read error come only from that
-// file. It reads at most limit bytes, as ReadRegularNoFollow does.
+// file. It reads at most limit bytes. When the file is larger, it returns
+// the first limit bytes and a *TruncatedError that keeps them.
 func ReadRegularSame(path string, baseline fs.FileInfo, limit int64) ([]byte, os.FileInfo, error) {
 	return readOpened(path, limit)(OpenRegularSame(path, baseline))
 }
 
 // readOpened returns a function that reads at most limit bytes of an open
-// file and closes it. When the open failed, it returns the open error.
+// file and closes it. When the open failed, it returns the open error. A
+// limit of math.MaxInt64 reads the whole file.
 func readOpened(path string, limit int64) func(*os.File, os.FileInfo, error) ([]byte, os.FileInfo, error) {
 	return func(f *os.File, fi os.FileInfo, err error) ([]byte, os.FileInfo, error) {
 		if err != nil {
 			return nil, fi, err
 		}
 		defer f.Close()
-		raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+		// Read one byte more than limit to see a larger file. min keeps
+		// limit+1 from overflowing, so math.MaxInt64 reads the whole file.
+		// The buffer starts at the file size plus bytes.MinRead, so that
+		// ReadFrom does not grow it for a file that does not change.
+		n := min(limit, math.MaxInt64-1) + 1
+		buf := bytes.NewBuffer(make([]byte, 0, min(max(fi.Size(), 0)+bytes.MinRead, n)))
+		_, err = buf.ReadFrom(io.LimitReader(f, n))
+		raw := buf.Bytes()
 		if err != nil {
 			return raw, fi, err
 		}

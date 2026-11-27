@@ -25,17 +25,12 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-// maxExtensionJSONBytes is the read limit (BOUNDS) for one package.json or
-// extensions.json file. Tests change it.
-var maxExtensionJSONBytes int64 = 8 << 20
-
 // readExtensionJSON reads a package.json or extensions.json file. A user can
 // write these files, so the module reads them through safefile (R18, R19):
 // it does not follow a symbolic link, it does not open a file that is not a
-// regular file, and it reads at most maxExtensionJSONBytes bytes. For a file
-// above the limit, it returns the first bytes and a *safefile.TruncatedError.
+// regular file. It reads the whole file.
 func readExtensionJSON(path string) ([]byte, os.FileInfo, error) {
-	return safefile.ReadRegularNoFollow(path, maxExtensionJSONBytes)
+	return safefile.ReadRegularNoFollow(path)
 }
 
 // loadExtensionsIndex reads an extensions.json file (VS Code/Cursor format) and returns a map

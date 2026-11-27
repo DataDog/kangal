@@ -4,7 +4,7 @@
 **Evidence type**: Binary file (fixed-size records)<br>
 **Default paths**: `/private/var/run/utmpx` (`/var/run/utmpx`)<br>
 **Source code**: `internal/modules/activity/utmpx.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -32,7 +32,7 @@ Kangal could not open, examine or read the file, or the path is a symbolic link 
 
 ### `collection_status`
 
-The last record of the collection. The [status record](../output/status-record.md) section gives the standard fields. This module adds `artifacts_excluded`, `entries_unparsed_count`, `entries_skipped`, `signature_valid` and `file_truncated`.
+The last record of the collection. The [status record](../output/status-record.md) section gives the standard fields. This module adds `artifacts_excluded`, `entries_unparsed_count`, `entries_skipped` and `signature_valid`.
 
 ## Data formatting
 
@@ -249,12 +249,6 @@ The file length at collection time. Usually it is the number of bytes that Kanga
 
 The [file metadata object](../output/record-schema.md#file-metadata-object) of the utmpx file. `source` is `fstat`. `sha1` is the SHA-1 of all the bytes that Kangal read. Kangal does not write `sha1` when Kangal could not read all of the file. On a usual system, `mode` is `33188` (octal `0100644`), `uid` is `0` (`root`) and `gid` is `1` (`daemon`). A different `mode`, owner or `inode` in a subsequent collection can show that a person or program changed the file, or put a different file at the path. Each `utmpx_entry` record has a copy of the same object.
 
-### `data.file_truncated`
-
-**Source:** Derived
-
-`true` when the file has more than 8 MiB. Kangal decodes only the bytes before the 8 MiB limit. `file.sha1` and `file_original_length` include all of the file. Kangal writes this field on each `utmpx_entry` record and on `collection_status`.
-
 ### `data.source`
 
 **Source:** Derived
@@ -289,7 +283,7 @@ On `collection_status`: the number of slots with a `parse_error`. `entry_base64`
 
 **Source:** Derived
 
-On `collection_status`: the number of file slots that Kangal did not write. This includes slots after slot 4,095, slots after the 8 MiB limit, and slots that Kangal could not read. A value above 0 sets `partial`.
+On `collection_status`: the number of file slots that Kangal could not read because of a read error. A value above 0 sets `partial`.
 
 ### `data.signature_valid`
 

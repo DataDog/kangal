@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,8 +252,15 @@ func OpenRegularAt(dir *os.File, name string, baseline fs.FileInfo) (*os.File, o
 	return e.openRegular(baseline)
 }
 
-// ReadRegularAt is ReadRegularNoFollow for the entry name of the open
-// directory dir. When baseline is not nil, it is ReadRegularSame.
+// ReadAllAt reads all of the regular file name of the open directory dir,
+// as ReadRegularNoFollow does. When baseline is not nil, the file must be
+// the file of baseline, as for OpenRegularSame.
+func ReadAllAt(dir *os.File, name string, baseline fs.FileInfo) ([]byte, os.FileInfo, error) {
+	return ReadRegularAt(dir, name, baseline, math.MaxInt64)
+}
+
+// ReadRegularAt is ReadRegularSame for the entry name of the open directory
+// dir. When baseline is nil, it does not compare the file with a baseline.
 func ReadRegularAt(dir *os.File, name string, baseline fs.FileInfo, limit int64) ([]byte, os.FileInfo, error) {
 	e, err := entryAt(dir, name)
 	if err != nil {

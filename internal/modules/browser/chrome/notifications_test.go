@@ -741,7 +741,7 @@ func TestNotificationsEmptyPreferencesDiagnosticPreservesRawBytes(t *testing.T) 
 func TestFormatRawPreferencesMarksCapturedPrefix(t *testing.T) {
 	prefix := []byte("captured-preferences-prefix")
 	prefs := notificationPrefsData{
-		status: "size_limit_exceeded",
+		status: "read_failed",
 		size:   int64(len(prefix) + 1024),
 		raw:    prefix,
 	}
@@ -788,91 +788,26 @@ func TestFormatRawPreferencesMarksCapturedPrefix(t *testing.T) {
 	}
 }
 
-func TestNotificationsOversizedPreferencesDiagnosticPreservesCapturedPrefix(t *testing.T) {
+// TestNotificationsLargePreferencesReadWhole checks that a Preferences file
+// larger than 32 MiB (the old read limit) is read and parsed whole.
+func TestNotificationsLargePreferencesReadWhole(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "Users", "john.doe")
 	profilePath := filepath.Join(home, "Library", "Application Support", "Google", "Chrome", "Default")
 	if err := os.MkdirAll(profilePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	prefix := []byte(`{"profile":{"name":"Default"}}`)
-	func() {
-		f, err := os.OpenFile(filepath.Join(profilePath, "Preferences"), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if err := f.Close(); err != nil {
-				t.Fatal(err)
-			}
-		}()
-		if _, err := f.Write(prefix); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Truncate(maxPrefsFileSize + 1); err != nil {
-			t.Fatal(err)
-		}
-	}()
+	origin := "https://large.example.com:443,*"
+	raw := `{"pad":"` + strings.Repeat("a", 32<<20+1) + `","profile":{"content_settings":{"exceptions":{"notifications":{"` + origin + `":{"setting":1}},"notification_interactions":{}}}}}`
+	if err := os.WriteFile(filepath.Join(profilePath, "Preferences"), []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	recs := collectNotifications(t, home)
-	if len(recs) != 2 {
-		t.Fatalf("collectNotifications oversized Preferences records = %d, want 2: %+v", len(recs), recs)
-	}
-	// The size limit makes the file a failed source; the diagnostic record
-	// keeps the captured prefix.
-	requireSourceFailure(t, recs, filepath.Join(profilePath, "Preferences"), "preferences: size_limit_exceeded: ")
-
-	rec := recs[1]
-	if got, want := rec.Data["status"], "size_limit_exceeded"; got != want {
-		t.Fatalf("status = %v, want %v", got, want)
-	}
-	if got, want := rec.Data["raw_preferences_capture_status"], "captured"; got != want {
-		t.Fatalf("raw_preferences_capture_status = %v, want %v", got, want)
-	}
-	// The record keeps the bytes up to the read limit, as chrome_extensions
-	// does (never drop data).
-	if got, want := rec.Data["raw_preferences_capture_bytes"], maxPrefsFileSize; got != want {
-		t.Fatalf("raw_preferences_capture_bytes = %v, want %d", got, want)
-	}
-
-	rawPrefs := dataMap(t, rec.Data, "raw_preferences")
-	if got, want := rawPrefs["length"], int64(maxPrefsFileSize+1); got != want {
-		t.Fatalf("raw_preferences.length = %v, want %d", got, want)
-	}
-	if got, want := rawPrefs["captured_length"], maxPrefsFileSize; got != want {
-		t.Fatalf("raw_preferences.captured_length = %v, want %d", got, want)
-	}
-	encoded, ok := rawPrefs["base64"].(string)
-	if !ok || encoded == "" {
-		t.Fatalf("raw_preferences.base64 = %T(%v), want non-empty string", rawPrefs["base64"], rawPrefs["base64"])
-	}
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(decoded[:len(prefix)], prefix) {
-		t.Fatal("raw_preferences base64 did not preserve Preferences prefix")
-	}
-}
-
-func TestReadDiagnosticPrefixReportsCaptureFailure(t *testing.T) {
-	f, err := os.CreateTemp(t.TempDir(), "prefs-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	raw, status, captureErr := readDiagnosticPrefix(f, f.Name(), "Default")
-	if len(raw) != 0 {
-		t.Fatalf("captured bytes = %d, want 0", len(raw))
-	}
-	if status != "read_failed" {
-		t.Fatalf("status = %q, want read_failed", status)
-	}
-	if captureErr == "" {
-		t.Fatal("captureErr is empty, want read error")
+	findRecordByOrigin(t, recs, origin)
+	for _, rec := range recs {
+		if rec.Data["record_kind"] == collection.ErrorRecordKind || rec.Data["record_kind"] == "parser_diagnostic" {
+			t.Errorf("record %v: %v, want no failure for a large Preferences file", rec.Data["record_kind"], rec.Data["status"])
+		}
 	}
 }
 
@@ -2634,7 +2569,7 @@ func TestChromeNotificationsPreferencesFailureKeepsValues(t *testing.T) {
 	stats := collectionStats{st: st}
 	mtime := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
 	info := profileInfo{username: "john.doe", profilePath: "/Users/john.doe/Default", profileName: "Default", browserName: "Chrome"}
-	prefs := notificationPrefsData{path: "/Users/john.doe/Default/Preferences", status: "size_limit_exceeded", errorMessage: "too big", size: 99 << 20, mtime: mtime, integrityIssues: []string{"link_count_changed"},
+	prefs := notificationPrefsData{path: "/Users/john.doe/Default/Preferences", status: "read_failed", errorMessage: "read failed", size: 99 << 20, mtime: mtime, integrityIssues: []string{"link_count_changed"},
 		info: fakeFileInfo{name: "Preferences", size: 99 << 20, mtime: mtime}, infoSource: collection.FileSourceFstat}
 	count, err := streamProfileNotifications(t.Context(), info, prefs, &stats, st.Emit)
 	if err != nil || count != 1 || len(records) != 1 {
@@ -2645,10 +2580,10 @@ func TestChromeNotificationsPreferencesFailureKeepsValues(t *testing.T) {
 		t.Fatalf("record = %v", records[0])
 	}
 	file := browsertest.RequireFileObject(t, data["file"], prefs.path, collection.FileSourceFstat, "regular")
-	if file["logical_size"] != int64(99<<20) || data["max_size_bytes"] != int64(maxPrefsFileSize) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || data["status"] != "size_limit_exceeded" {
+	if file["logical_size"] != int64(99<<20) || file["modified_time"] != mtime.Format(time.RFC3339Nano) || data["status"] != "read_failed" {
 		t.Errorf("Preferences values lost: %v", data)
 	}
-	browsertest.RequireNoKeys(t, data, "size_bytes", "mod_time")
+	browsertest.RequireNoKeys(t, data, "size_bytes", "mod_time", "max_size_bytes")
 	if issues, _ := data["integrity_issues"].([]string); len(issues) != 1 || issues[0] != "link_count_changed" {
 		t.Errorf("integrity_issues = %v", data["integrity_issues"])
 	}

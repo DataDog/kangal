@@ -424,58 +424,31 @@ func TestUtmpxRefusesSymlinkAndNonRegular(t *testing.T) {
 	})
 }
 
-func TestUtmpxLimits(t *testing.T) {
-	t.Run("entry limit", func(t *testing.T) {
-		content := utmpxSignatureBytes()
-		for range maxUtmpxEntryCount {
-			content = append(content, utmpxBytes(utmpxFixtureEntry{utType: 0})...)
-		}
-		content = append(content, 1, 2, 3)
-		recs, err := collectUtmpx(t.Context(), t, writeUtmpxFixture(t, content), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		status, rest := splitUtmpx(t, recs)
-		if len(rest) != maxUtmpxEntryCount || status.Data["entries_skipped"] != 2 || status.Data["partial"] != true {
-			t.Errorf("entries %d, status %v", len(rest), status.Data)
-		}
-	})
-	t.Run("at entry limit", func(t *testing.T) {
-		content := utmpxSignatureBytes()
-		for range maxUtmpxEntryCount - 1 {
-			content = append(content, utmpxBytes(utmpxFixtureEntry{utType: 0})...)
-		}
-		recs, err := collectUtmpx(t.Context(), t, writeUtmpxFixture(t, content), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		status, rest := splitUtmpx(t, recs)
-		if len(rest) != maxUtmpxEntryCount || status.Data["entries_skipped"] != 0 || status.Data["partial"] != false {
-			t.Errorf("entries %d, status %v", len(rest), status.Data)
-		}
-	})
-	t.Run("file over parse limit", func(t *testing.T) {
-		content := make([]byte, maxUtmpxFileBytes+(1<<20))
-		copy(content, utmpxSignatureBytes())
-		recs, err := collectUtmpx(t.Context(), t, writeUtmpxFixture(t, content), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		status, rest := splitUtmpx(t, recs)
-		sum := sha1.Sum(content)
-		if rest[0].Data["file_truncated"] != true || rest[0].Data["file_original_length"] != int64(len(content)) || utmpxFileObject(t, rest[0].Data, rest[0].Data["source_path"].(string))["sha1"] != hex.EncodeToString(sum[:]) {
-			t.Errorf("entry = %v", rest[0].Data)
-		}
-		// Every slot of the whole file that was not emitted is counted,
-		// including slots past the retained 8 MiB prefix.
-		fileSlots := (len(content) + utmpxEntryBytes - 1) / utmpxEntryBytes
-		if len(rest) != maxUtmpxEntryCount || status.Data["entries_skipped"] != fileSlots-maxUtmpxEntryCount {
-			t.Errorf("entries %d, entries_skipped = %v, want %d", len(rest), status.Data["entries_skipped"], fileSlots-maxUtmpxEntryCount)
-		}
-		if status.Data["file_truncated"] != true || status.Data["partial"] != true {
-			t.Errorf("status = %v", status.Data)
-		}
-	})
+// TestUtmpxLargeFileKeptWhole checks that a file with more than 4,096
+// slots and more than 8 MiB (the old limits) gives one record per slot.
+func TestUtmpxLargeFileKeptWhole(t *testing.T) {
+	content := utmpxSignatureBytes()
+	for len(content) <= 8<<20 {
+		content = append(content, utmpxBytes(utmpxFixtureEntry{utType: 0})...)
+	}
+	recs, err := collectUtmpx(t.Context(), t, writeUtmpxFixture(t, content), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, rest := splitUtmpx(t, recs)
+	slots := len(content) / utmpxEntryBytes
+	if len(rest) != slots {
+		t.Fatalf("entries = %d, want %d", len(rest), slots)
+	}
+	sum := sha1.Sum(content)
+	last := rest[len(rest)-1].Data
+	if _, ok := last["file_truncated"]; ok || last["entry_index"] != slots-1 || last["file_original_length"] != int64(len(content)) ||
+		utmpxFileObject(t, last, last["source_path"].(string))["sha1"] != hex.EncodeToString(sum[:]) {
+		t.Errorf("last entry = %v", last)
+	}
+	if _, ok := status.Data["file_truncated"]; ok || status.Data["entries_skipped"] != 0 || status.Data["partial"] != false {
+		t.Errorf("status = %v", status.Data)
+	}
 }
 
 func TestUtmpxCallbackRejection(t *testing.T) {

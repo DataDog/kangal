@@ -8,6 +8,7 @@ package safefile
 import (
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,7 +28,7 @@ func TestReadRegularNoFollowDoesNotFollowSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	raw, fi, err := ReadRegularNoFollow(link, 1<<20)
+	raw, fi, err := ReadRegularNoFollow(link)
 	if err == nil || len(raw) != 0 || !strings.Contains(err.Error(), "symbolic link") || !strings.Contains(err.Error(), target) {
 		t.Fatalf("ReadRegularNoFollow(link) = %q, %v, want no bytes and an error that names the link target", raw, err)
 	}
@@ -47,7 +48,7 @@ func TestReadRegularNoFollowDoesNotBlockOnFIFO(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := ReadRegularNoFollow(path, 1<<20)
+		_, _, err := ReadRegularNoFollow(path)
 		done <- err
 	}()
 	select {
@@ -61,15 +62,19 @@ func TestReadRegularNoFollowDoesNotBlockOnFIFO(t *testing.T) {
 	}
 }
 
-func TestReadRegularNoFollowKeepsPrefixOfLargeFile(t *testing.T) {
+func TestReadRegularSameKeepsPrefixOfLargeFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "big")
 	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	raw, _, err := ReadRegularNoFollow(path, 4)
+	baseline, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := ReadRegularSame(path, baseline, 4)
 	var truncated *TruncatedError
 	if !errors.As(err, &truncated) || string(raw) != "0123" || string(truncated.Raw) != "0123" || truncated.Size != 10 || truncated.Limit != 4 {
-		t.Fatalf("ReadRegularNoFollow = %q, %#v, want the first 4 bytes and a TruncatedError", raw, err)
+		t.Fatalf("ReadRegularSame = %q, %#v, want the first 4 bytes and a TruncatedError", raw, err)
 	}
 	data := map[string]any{}
 	AddTruncatedBytes(data, "plist", truncated)
@@ -77,9 +82,41 @@ func TestReadRegularNoFollowKeepsPrefixOfLargeFile(t *testing.T) {
 		data["plist_truncated"] != true || data["evidence_partial"] != true || data["skip_reason"] == nil {
 		t.Errorf("AddTruncatedBytes data = %v", data)
 	}
-	raw, _, err = ReadRegularNoFollow(path, 10)
+	raw, _, err = ReadRegularSame(path, baseline, 10)
 	if err != nil || string(raw) != "0123456789" {
-		t.Errorf("ReadRegularNoFollow at the limit = %q, %v, want all bytes", raw, err)
+		t.Errorf("ReadRegularSame at the limit = %q, %v, want all bytes", raw, err)
+	}
+}
+
+// TestReadRegularReadsWholeFileAtMaxInt64 checks that a limit of
+// math.MaxInt64 reads the whole file. Before the fix, limit+1 overflowed to
+// a negative number and the read returned no bytes and no error.
+func TestReadRegularReadsWholeFileAtMaxInt64(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	baseline, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := map[string]func() ([]byte, os.FileInfo, error){
+		"ReadRegularNoFollow":    func() ([]byte, os.FileInfo, error) { return ReadRegularNoFollow(path) },
+		"ReadAllAt":              func() ([]byte, os.FileInfo, error) { return ReadAllAt(d, "file", baseline) },
+		"ReadRegularAt MaxInt":   func() ([]byte, os.FileInfo, error) { return ReadRegularAt(d, "file", nil, math.MaxInt64) },
+		"ReadRegularSame MaxInt": func() ([]byte, os.FileInfo, error) { return ReadRegularSame(path, baseline, math.MaxInt64) },
+	}
+	for name, read := range reads {
+		raw, _, err := read()
+		if err != nil || string(raw) != "0123456789" {
+			t.Errorf("%s = %q, %v, want all bytes", name, raw, err)
+		}
 	}
 }
 

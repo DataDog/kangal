@@ -78,7 +78,6 @@ func streamEditorExtensions(ctx context.Context, run *collection.Run, editor ext
 	r.st.Add("manifest_errors", 0)
 	r.st.Add("manifest_unparsed_count", 0)
 	r.st.Add("manifest_not_regular_skipped", 0)
-	r.st.Add("manifest_truncated_skipped", 0)
 	r.st.Add(collection.DataVaultCounter, 0)
 	r.st.Add(collection.ProtectedByMacOSCounter, 0)
 	return r.st.Finish(ctx, r.collect(ctx))
@@ -186,8 +185,7 @@ func (r *extensionRun) collectRoot(ctx context.Context, home, root string) error
 // indexFailed records an extensions.json that the module cannot read or
 // parse as a failed source (R1, R10). The collection_error record keeps the
 // bytes that the module read (R16): content_base64, content_sha1 and
-// content_original_length. For a file above the read limit, it also has
-// content_file_size and content_truncated. It has file, the file object of
+// content_original_length. It has file, the file object of
 // extensions.json: the fstat of the opened file, or the Lstat of a symbolic
 // link or another entry that is not a regular file (with the link target).
 // The module does not read such an entry. An open that macOS denies, with
@@ -202,16 +200,10 @@ func (r *extensionRun) indexFailed(ctx context.Context, home, indexPath string, 
 		// failure, because the module can lose bytes.
 		return r.protectedFailure(ctx, home, indexPath, stage, err, fields)
 	}
-	var truncated *safefile.TruncatedError
-	switch {
-	case isJSONError(err):
+	if isJSONError(err) {
 		// The error text already starts with "parse: ".
 		stage, cause = "parse", errors.Unwrap(err)
 		safefile.AddUnparsedBytes(fields, "content", raw, nil)
-	case errors.As(err, &truncated):
-		safefile.AddUnparsedBytes(fields, "content", truncated.Raw, nil)
-		fields["content_file_size"] = truncated.Size
-		fields["content_truncated"] = true
 	}
 	log.Debug().Err(cause).Str("source", indexPath).Str("stage", stage).Msg(r.editor.module + ": source failed")
 	return r.st.Fail(collection.Failure{Source: indexPath, Path: indexPath, Stage: stage, Err: cause, Fields: fields})
@@ -226,9 +218,6 @@ func (r *extensionRun) indexFailed(ctx context.Context, home, indexPath string, 
 //   - A file that does not parse: the record keeps the raw bytes
 //     (manifest_raw, or manifest_raw_base64 for bytes that are not UTF-8),
 //     and manifest_unparsed_count adds 1 (R4).
-//   - A file above the read limit: the record keeps the first bytes
-//     (R11, R16) and has evidence_partial. manifest_truncated_skipped adds 1,
-//     with an issue of kind manifest_truncated.
 //   - A symbolic link or another entry that is not a regular file: the module
 //     does not read it (R18). manifest_file is the Lstat of the entry, with
 //     the link target for a link. The record has evidence_partial.
@@ -255,7 +244,6 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 		"manifest_file":  extensionFileObject(manifest, manifestInfo, manifestErr),
 	}
 
-	var truncated *safefile.TruncatedError
 	var notRegular *safefile.NotRegularError
 	switch {
 	case isJSONError(manifestErr):
@@ -267,13 +255,6 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 		}
 		r.st.Add("manifest_unparsed_count", 1)
 		log.Debug().Err(manifestErr).Str("path", manifest).Msg(r.editor.module + ": package.json does not parse; raw bytes kept")
-	case errors.As(manifestErr, &truncated):
-		text := "read: " + manifestErr.Error()
-		data["manifest_error"] = text
-		safefile.AddTruncatedBytes(data, "manifest", truncated)
-		r.st.Add("manifest_truncated_skipped", 1)
-		r.st.Issue(collection.Issue{Kind: "manifest_truncated", Path: manifest, Error: text})
-		log.Debug().Err(manifestErr).Str("path", manifest).Msg(r.editor.module + ": package.json is larger than the read limit; first bytes kept")
 	case errors.As(manifestErr, &notRegular):
 		text := "read: " + manifestErr.Error()
 		data["manifest_error"] = text

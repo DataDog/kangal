@@ -107,10 +107,9 @@ When changing this contract, test at least:
   graph, preserves colliding source keys without letting them replace collector
   evidence, and emits partial evidence plus one terminal status record with
   `scope_containers_emitted` and `unexpanded_package_links_emitted`;
-- npm parent attribution retains at most 1,024 cache entries and 4 KiB per
-  decoded name; an oversized source name remains complete in `data.manifest`,
-  while child records use the path fallback and report the lookup diagnostic,
-  which is not partial (a failed enrichment); a project parent without a
+- npm parent attribution retains at most 1,024 cache entries and keeps each
+  decoded name whole; a failed lookup gives child records the path fallback
+  and the lookup diagnostic, which is not partial (a failed enrichment); a project parent without a
   non-empty string `name` or without `package.json` gives the path fallback
   with no diagnostic;
   cache hits reuse success or diagnostic results without a new parent read, and
@@ -139,10 +138,8 @@ When changing this contract, test at least:
 - per-interest pruning descends whenever any selected interest needs a subtree,
   so Git, npm, and the timeline route cannot be hidden by a narrower
   policy; and
-- the IDE parser (a known capped reader, BOUNDS) uses no-follow open and
-  identity checks, retains at most 8 MiB,
-  hashes the complete stream with SHA-1, skips incomplete JSON parsing, and
-  emits status or partial evidence for every usable failure path;
+- the IDE parser uses no-follow open and identity checks, keeps and parses
+  the whole file, hashes the complete stream with SHA-1, and emits status or partial evidence for every usable failure path;
 - `Run.SHA1` permits declared access and rejects unknown, undeclared, or missing
   service access without fallback;
 - `Observe` rejects non-absolute or non-canonical input, returns independent

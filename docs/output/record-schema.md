@@ -36,7 +36,7 @@ A key of the form `<role>_file` holds a file metadata object; a few older boolea
 Some keys stay beside the object:
 
 - Link text of a path component that is not the file of the record, for example `data.symlink_target` on a `collection_error` or `excluded_entry` record of a refused component. The file object of the record keeps its own `symlink_target`.
-- Read-limit sizes such as `content_file_size`, `manifest_file_size` or `plist_file_size`. They are diagnostics of the read: the number of bytes that the module saw against its read limit. They can differ from `logical_size`, which is the `st_size` of the stat.
+- Read-limit sizes such as `plist_file_size`, from a reader that still has a read limit. They are diagnostics of the read: the number of bytes that the module saw against its read limit. They can differ from `logical_size`, which is the `st_size` of the stat.
 - Content hashes such as `content_sha1`. When the module hashed the whole file, the object also has the value as `sha1`.
 
 Every key in the table is always present, except the keys that the table marks as conditional. When a value is not available, the value is `null`. A returned zero is a valid zero.

@@ -36,20 +36,10 @@ func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
 	return safefile.OpenRegularNoFollow(path)
 }
 
-// TruncatedError reports a file that is larger than the read limit. It is
-// safefile.TruncatedError (R19).
-type TruncatedError = safefile.TruncatedError
-
-// ReadRegularNoFollow reads at most limit bytes of the regular file at path.
-// It is a wrapper for safefile.ReadRegularNoFollow (R19).
-func ReadRegularNoFollow(path string, limit int64) ([]byte, os.FileInfo, error) {
-	return safefile.ReadRegularNoFollow(path, limit)
-}
-
-// AddTruncatedBytes keeps the bytes of a file that is larger than the read
-// limit on data. It is a wrapper for safefile.AddTruncatedBytes (R19).
-func AddTruncatedBytes(data map[string]any, field string, te *TruncatedError) {
-	safefile.AddTruncatedBytes(data, field, te)
+// ReadRegularNoFollow reads all of the regular file at path. It is a
+// wrapper for safefile.ReadRegularNoFollow (R19).
+func ReadRegularNoFollow(path string) ([]byte, os.FileInfo, error) {
+	return safefile.ReadRegularNoFollow(path)
 }
 
 // QuoteIdentifier quotes name as a SQLite identifier. It puts name in

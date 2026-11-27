@@ -7,6 +7,7 @@ package safari
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,28 +76,26 @@ func TestSafariFIFOPlistDoesNotBlock(t *testing.T) {
 	}
 }
 
-// TestSafariLargePlistKeepsPrefix checks that a plist larger than the read
-// limit is read only up to the limit, and that its metadata record keeps
-// the bytes read with plist_truncated and evidence_partial (R11, R16).
-func TestSafariLargePlistKeepsPrefix(t *testing.T) {
+// TestSafariLargePlistReadWhole checks that a plist larger than 8 MiB (the
+// old read limit) is read and decoded whole.
+func TestSafariLargePlistReadWhole(t *testing.T) {
 	home := t.TempDir()
-	size := maxPlistFileBytes + 5
-	path := writeSafariFile(t, home, "Safari/Downloads.plist", strings.Repeat("a", size))
+	big := strings.Repeat("a", 8<<20+5)
+	path := writeSafariFile(t, home, "Safari/Downloads.plist", `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>DownloadHistory</key><array><dict><key>DownloadEntryURL</key><string>`+big+`</string></dict></array></dict></plist>`)
 	withSafariHomes(t, home)
 
 	recs, status := collectValid(t, downloadsModule{})
 	if len(recs) != 1 || recs[0].SourcePath != path {
-		t.Fatalf("got %d data records, want one metadata record for %s", len(recs), path)
+		t.Fatalf("got %d data records, want one record for %s", len(recs), path)
 	}
 	rec := recs[0].Data
-	if rec["plist_truncated"] != true || rec["plist_original_length"] != maxPlistFileBytes ||
-		rec["plist_file_size"] != int64(size) || rec["evidence_partial"] != true || rec["skip_reason"] == nil {
-		t.Errorf("metadata record keys plist_truncated=%v plist_original_length=%v plist_file_size=%v evidence_partial=%v skip_reason=%v, want the kept prefix",
-			rec["plist_truncated"], rec["plist_original_length"], rec["plist_file_size"], rec["evidence_partial"], rec["skip_reason"])
+	if rec["DownloadEntryURL"] != big || rec["plist_truncated"] != nil || rec["evidence_partial"] != nil {
+		t.Errorf("record keeps %d bytes of DownloadEntryURL, plist_truncated=%v evidence_partial=%v; want the whole value",
+			len(fmt.Sprint(rec["DownloadEntryURL"])), rec["plist_truncated"], rec["evidence_partial"])
 	}
-	if status["partial"] != true || status["source_errors"] != nil || status["metadata_emitted"] != 1 {
-		t.Errorf("status partial=%v source_errors=%v metadata_emitted=%v, want partial, no source_errors and one metadata record",
-			status["partial"], status["source_errors"], status["metadata_emitted"])
+	if status["partial"] != false || status["source_errors"] != nil {
+		t.Errorf("status partial=%v source_errors=%v, want not partial", status["partial"], status["source_errors"])
 	}
 }
 

@@ -38,9 +38,6 @@ const (
 	utmpxSourcePath = "/private/var/run/utmpx"
 	utmpxSignature  = "utmpx-1.00"
 	utmpxEntryBytes = 628 // on-disk struct utmpx (32-bit timeval), not a limit
-
-	maxUtmpxFileBytes  = 8 << 20 // BOUNDS: bytes read to parse one artifact file
-	maxUtmpxEntryCount = 4096    // BOUNDS: items per artifact
 )
 
 // On-disk field offsets of one utmpx entry (little-endian), from <utmpx.h>
@@ -218,13 +215,6 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 		"file_original_length": total,
 		"file":                 collection.FileObject(path, collection.FileSourceFstat, utmpxFileMetadata(&st), options),
 	}
-	if total > maxUtmpxFileBytes {
-		fileData["file_truncated"] = true
-		// entries_skipped counts the slots past the limit, so the status
-		// is partial.
-		stats.st.Set("file_truncated", true)
-	}
-
 	if err := m.emitEntries(ctx, envelope, stats, path, content, total, fileData); err != nil {
 		return err
 	}
@@ -235,9 +225,8 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	return nil
 }
 
-// readUtmpxFile retains at most the parse limit and hashes the whole file,
-// checking ctx between reads (ACQ-8). It returns the retained bytes, the file
-// length read, and the SHA-1 of every byte read.
+// readUtmpxFile reads and hashes the whole file, checking ctx between reads
+// (ACQ-8). It returns the bytes read, their length, and their SHA-1.
 func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, int64, []byte, error) {
 	hasher := sha1.New()
 	var content []byte
@@ -250,9 +239,7 @@ func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, int64, []byte, 
 		n, err := file.Read(buf)
 		if n > 0 {
 			hasher.Write(buf[:n])
-			if keep := maxUtmpxFileBytes - len(content); keep > 0 {
-				content = append(content, buf[:min(n, keep)]...)
-			}
+			content = append(content, buf[:n]...)
 			total += int64(n)
 		}
 		if errors.Is(err, io.EOF) {
@@ -264,9 +251,9 @@ func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, int64, []byte, 
 	}
 }
 
-// emitEntries emits each retained slot. total is the whole file length, so
-// entries_skipped counts every slot not emitted, including slots past the
-// retained prefix (BOUNDS).
+// emitEntries emits each slot that Kangal read. total is the file length,
+// so after a read error entries_skipped counts the slots that Kangal did not
+// read.
 func (m utmpxModule) emitEntries(ctx context.Context, envelope utmpxEnvelope, stats *utmpxStats, path string, content []byte, total int64, fileData map[string]any) error {
 	whole := len(content) / utmpxEntryBytes
 	fileSlots := int((total + utmpxEntryBytes - 1) / utmpxEntryBytes)
@@ -279,9 +266,6 @@ func (m utmpxModule) emitEntries(ctx context.Context, envelope utmpxEnvelope, st
 	for index := 0; index*utmpxEntryBytes < len(content); index++ {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
-		}
-		if index >= maxUtmpxEntryCount {
-			break
 		}
 		offset := index * utmpxEntryBytes
 		end := min(offset+utmpxEntryBytes, len(content))

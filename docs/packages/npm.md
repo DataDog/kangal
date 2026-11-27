@@ -86,8 +86,7 @@ A record sets `evidence_partial` to `true` only when it lost evidence that Kanga
 - the walker observation has an error or is incomplete;
 - Kangal cannot open or close the package or project directory, or a `node_modules` anchor is a file or another entry that is not a directory or a symlink;
 - Kangal cannot read or close `package.json`, or the manifest is a symlink or not a regular file;
-- the package or the manifest changed during collection (`integrity_error`);
-- the manifest is truncated (`manifest_truncated`); or
+- the package or the manifest changed during collection (`integrity_error`); or
 - the entry is a partial boundary in the table above.
 
 These conditions do not make a record partial, because the record keeps all the evidence:
@@ -152,7 +151,6 @@ This module adds:
 - `manifests_missing_identity_count`: parsed manifests without a non-empty string `name` or `version`. The manifest is kept, so this count does not make the status partial.
 - `manifests_absent_count`: package or project directories without `package.json`. This count does not make the status partial.
 - `integrity_errors`: candidates with an integrity diagnostic.
-- `truncated_manifests_skipped`: manifests larger than the 8 MiB retained-content limit.
 - `installed_by_lookup_failed_count`: child records with a parent-attribution error, cache hits included. This is not a count of unique parents or reads. The attribution is enrichment, so this counter does not set `partial`.
 - `pnpm_store_packages_emitted`: records of package slots in a pnpm store that are not links, placeholder records included.
 - `pnpm_store_package_links_emitted`: package-slot links whose target is a package directory in a pnpm store that the walker collects. These links are not partial.
@@ -170,7 +168,7 @@ epoch.
 
 The module keeps source JSON types. It does not enforce the npm schema on
 mirrored manifest values. Raw manifest bytes use UTF-8 text when valid, or
-base64 otherwise. The parser does not decode a truncated JSON prefix as a full manifest.
+base64 otherwise.
 
 ## Field reference
 
@@ -316,8 +314,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Derived — full `package.json` byte stream
 
-Lowercase SHA-1 over the complete manifest stream. It remains a whole-file
-value when retained content reaches the parser's memory limit. SHA-1 is
+Lowercase SHA-1 over the complete manifest stream. SHA-1 is
 correlation evidence, not proof of authenticity. The key is omitted if the
 read did not reach end-of-file.
 
@@ -365,25 +362,13 @@ Number of bytes read. After end-of-file, this is the full stream length.
 
 **Source:** `package.json` byte stream
 
-Kept source bytes for a parse failure, partial read, or truncation. The encoding field identifies their text representation.
+Kept source bytes for a parse failure or a partial read. The encoding field identifies their text representation.
 
 ### `data.manifest_raw_encoding`
 
 **Source:** `package.json` byte stream
 
 `utf-8` for valid UTF-8 source bytes, or `base64` for other bytes. Occurs with `manifest_raw`.
-
-### `data.manifest_truncated`
-
-**Source:** `package.json` byte stream
-
-`true` when the full stream is larger than 8 MiB.
-
-### `data.manifest_retained_bytes`
-
-**Source:** `package.json` byte stream
-
-Original bytes kept for a truncated manifest. This number excludes base64 expansion.
 
 ### `data.evidence_partial`
 

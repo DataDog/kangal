@@ -4,7 +4,7 @@
 **Evidence type**: Plist + SQLite<br>
 **Default paths**: `~/Library/Safari/PushNotifications.plist`, `~/Library/Safari/PerSitePreferences.db`<br>
 **Source code**: `internal/modules/browser/safari/notifications.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -33,7 +33,7 @@ One matching database row selected by the schema heuristic.
 
 ### File metadata record
 
-File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. A file that is larger than the read limit also gives this record. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
+File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
 
 ### `excluded_entry`
 
@@ -104,8 +104,6 @@ A column list or row query failure stops only that table. It adds to `table_erro
 Empty output with `partial: false` does not prove that no permissions exist.
 
 Kangal does not follow a symbolic link at `PushNotifications.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. It is not an absent file, and it does not set `partial`. Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded: it gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
-
-Kangal reads at most 8 MiB of `PushNotifications.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
 Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
@@ -233,7 +231,7 @@ The [file metadata object](../../output/record-schema.md#file-metadata-object) o
 
 **Source:** `PushNotifications.plist` file bytes
 
-All the file bytes that Kangal read, base64-encoded. Kangal adds it to the metadata record after a decode failure, for a root of another type, or for a file above the read limit.
+All the file bytes that Kangal read, base64-encoded. Kangal adds it to the metadata record after a decode failure or for a root of another type.
 
 ### `data.plist_sha1`
 
@@ -246,30 +244,6 @@ SHA-1 of the file bytes, as lower-case hex. It is on the same records as `plist_
 **Source:** Derived from the file bytes
 
 The number of file bytes that Kangal read. It is on the same records as `plist_base64`.
-
-### `data.plist_file_size`
-
-**Source:** `PushNotifications.plist` file metadata
-
-The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
-
-### `data.plist_truncated`
-
-**Source:** Derived
-
-Always `true`. The file is larger than the read limit of 8 MiB, and Kangal did not read the rest of the file. It is on the metadata record of a file that is larger than the read limit only. `plist_base64` then has the bytes that Kangal read.
-
-### `data.skip_reason`
-
-**Source:** Derived
-
-The reason that Kangal did not read the rest of the file. It is on the same records as `plist_truncated`.
-
-### `data.evidence_partial`
-
-**Source:** Derived
-
-Always `true`. It is on the same records as `plist_truncated`. The status record counts these records in `evidence_partial_emitted`.
 
 ### `data.parse_error`
 

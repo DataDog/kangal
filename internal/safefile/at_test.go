@@ -177,9 +177,9 @@ func TestAtFunctionsUseTheOpenDirectory(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(path, "file"), "replaced")
 
-	raw, _, err := ReadRegularAt(d, "file", nil, 1<<20)
+	raw, _, err := ReadAllAt(d, "file", nil)
 	if err != nil || string(raw) != "original" {
-		t.Fatalf("ReadRegularAt() = %q, %v, want the bytes of the open directory", raw, err)
+		t.Fatalf("ReadAllAt() = %q, %v, want the bytes of the open directory", raw, err)
 	}
 	link, err := LstatAt(d, "link")
 	if err != nil {
@@ -189,10 +189,10 @@ func TestAtFunctionsUseTheOpenDirectory(t *testing.T) {
 	if target != "target" || readlinkErr != nil || changed != nil {
 		t.Fatalf("ReadlinkSameAt() = %q, %v, %v, want target", target, readlinkErr, changed)
 	}
-	_, _, err = ReadRegularAt(d, "link", nil, 1<<20)
+	_, _, err = ReadAllAt(d, "link", nil)
 	var notRegular *NotRegularError
 	if !errors.As(err, &notRegular) || !notRegular.IsSymlink() || notRegular.Target != "target" {
-		t.Fatalf("ReadRegularAt(link) = %v, want a *NotRegularError for the link", err)
+		t.Fatalf("ReadAllAt(link) = %v, want a *NotRegularError for the link", err)
 	}
 	sub, err := LstatAt(d, "sub")
 	if err != nil {

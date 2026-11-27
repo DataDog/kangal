@@ -6,11 +6,11 @@
 package ide
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -607,40 +607,39 @@ func TestIDEAutomationStreamDoesNotOpenNonRegularCandidate(t *testing.T) {
 	assertIDEFilesystemObservation(t, records[0], candidate)
 }
 
-func TestIDEAutomationStreamBoundsRetainedContentAndHashesFullFile(t *testing.T) {
+// TestIDEAutomationStreamKeepsLargeContentWhole checks that a file larger
+// than 8 MiB (the old retained limit) is kept and parsed whole.
+func TestIDEAutomationStreamKeepsLargeContentWhole(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tasks.json")
-	content := bytes.Repeat([]byte("x"), ideArtifactRetainedBytes+257)
+	big := strings.Repeat("x", 8<<20+257)
+	content := []byte(`{"label":"` + big + `"}`)
 	if err := os.WriteFile(path, content, 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	candidate := testIDECandidate(t, path, "", "")
 	records := streamIDEAutomationTest(t, &fakeIDEFilesystemHandle{candidates: []collection.FilesystemCandidate{candidate}})
 	evidence := records[0].Data
-	if evidence["content_truncated"] != true {
-		t.Fatalf("content_truncated = %v, want true", evidence["content_truncated"])
+	for _, key := range []string{"content_truncated", "content_retained_length", "content_parse_skipped", "evidence_partial"} {
+		if _, ok := evidence[key]; ok {
+			t.Errorf("%s = %v, want no field", key, evidence[key])
+		}
 	}
-	if got := len(evidence["content_raw"].(string)); got != ideArtifactRetainedBytes {
-		t.Errorf("retained content bytes = %d, want %d", got, ideArtifactRetainedBytes)
+	if evidence["content_raw"] != string(content) || evidence["bytes_read"] != int64(len(content)) {
+		t.Errorf("content_raw is %T of %d bytes, want %d bytes", evidence["content_raw"], len(fmt.Sprint(evidence["content_raw"])), len(content))
 	}
-	if evidence["evidence_partial"] != true {
-		t.Errorf("evidence_partial = %v, want true", evidence["evidence_partial"])
-	}
-	if got := evidence["content_original_length"]; got != int64(len(content)) {
-		t.Errorf("content_original_length = %v, want %d", got, len(content))
+	if parsed, ok := evidence["content"].(map[string]any); !ok || parsed["label"] != big {
+		t.Error("content is not the parsed whole file")
 	}
 	wantSHA1 := sha1.Sum(content) // #nosec G505 -- test pins the required SHA-1 contract.
 	file := requireFileObject(t, evidence, "file", path, collection.FileSourceFstat)
 	if got, want := file["sha1"], hex.EncodeToString(wantSHA1[:]); got != want {
 		t.Errorf("file.sha1 = %v, want %s", got, want)
 	}
-	if _, ok := evidence["content"]; ok {
-		t.Error("truncated content must not be parsed as complete JSON")
+	if _, ok := records[1].Data["truncated_files_skipped"]; ok {
+		t.Error("status has truncated_files_skipped")
 	}
-	if got := records[1].Data["truncated_files_skipped"]; got != 1 {
-		t.Errorf("status.truncated_files_skipped = %v, want 1", got)
-	}
-	if got := records[1].Data["partial"]; got != true {
-		t.Errorf("status.partial = %v, want true for truncated content", got)
+	if got := records[1].Data["partial"]; got != false {
+		t.Errorf("status.partial = %v, want false", got)
 	}
 	assertIDEFilesystemObservation(t, records[0], candidate)
 }
@@ -656,7 +655,7 @@ func TestIDERegularFileDataDoesNotClaimOriginalLengthForPartialRead(t *testing.T
 		"",
 	)
 	data, _ := ideRegularFileData(candidate, candidate.Identity(), ideArtifactReadResult{
-		retained:  []byte("partial"),
+		content:   []byte("partial"),
 		bytesRead: int64(len("partial")),
 	}, false)
 	if _, ok := data["content_original_length"]; ok {
