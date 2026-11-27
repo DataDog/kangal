@@ -3689,7 +3689,7 @@ func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOp
 	return out
 }
 
-// hookFileToMap reads one hook: full body and its SHA-1 in one read, passwd cache lookups.
+// hookFileToMap reads one hook: its SHA-1 and, for a text hook, its full body in one streaming read, passwd cache lookups.
 // The returned bool is the execute bit observed on the open fd (fdExec); callers use it for the emitted
 // executable field and the hooks_executable_count tally so both agree with the opened file, not a pre-open stat.
 func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map[string]any, bool, time.Time, error) {
@@ -3740,36 +3740,88 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map
 	logicalTime := logicalHookTimeFromInfo(fi)
 
 	// The whole file is read once. The sha1 covers the whole file, so it is matchable against
-	// external hashes (threat intel, sha1sum). The body feeds the is_binary heuristic and, for a
-	// text hook, the full content_preview and shebang.
-	var body bytes.Buffer
-	body.Grow(int(fi.Size()))
-	if _, err := body.ReadFrom(f); err != nil {
+	// external hashes (threat intel, sha1sum). A text hook keeps its full body for content_preview
+	// and shebang. A binary hook keeps only the sha1.
+	content, err := readHookContent(f)
+	if err != nil {
 		return nil, fdExec, logicalTime, fmt.Errorf("git_hooks: read hook %q: %w", hookPath, err)
 	}
 
-	bodyBytes := body.Bytes()
-	digest := sha1.Sum(bodyBytes)
 	cf := hookComputedFields{
 		fi:             fi,
 		entryInfo:      lfi,
-		digest:         hex.EncodeToString(digest[:]),
-		isBinary:       bufferLooksBinary(bodyBytes),
+		digest:         content.sha1,
+		isBinary:       content.isBinary,
 		symlinkTarget:  symlinkTarget,
 		symlinkReadErr: symlinkReadErr,
 	}
-	// A binary hook keeps only the digest and metadata, so skip the string
-	// copy of its body.
 	if !cf.isBinary {
-		cf.preview, cf.shebang = previewShebangFromBuf(bodyBytes)
+		cf.preview, cf.shebang = previewShebangFromBuf(content.body)
 	}
 	return buildHookFileMap(canonicalOutputPath(hookPath), cf, opts, fdExec), fdExec, logicalTime, nil
 }
 
-func bufferLooksBinary(buf []byte) bool {
-	// Null-byte check is separate from utf8.Valid: 0x00 is technically valid UTF-8
-	// but indicates binary content (e.g. compiled hooks or ELF binaries).
-	return bytes.IndexByte(buf, 0) >= 0 || (len(buf) > 0 && !utf8.Valid(buf))
+// hookReadBufSize is the size of the read buffer that streams a hook file into the SHA-1.
+const hookReadBufSize = 64 << 10
+
+// hookContent is the result of one streaming read of a hook file.
+type hookContent struct {
+	sha1     string
+	body     []byte // full body of a text hook; nil for a binary hook
+	isBinary bool   // the file contains a NUL byte or invalid UTF-8
+}
+
+// readHookContent streams r once through a SHA-1 hasher. It keeps the body while the bytes
+// read so far look like text. When they look binary, it drops the body and only hashes the
+// rest, so a large binary hook uses only the fixed read buffer.
+func readHookContent(r io.Reader) (hookContent, error) {
+	h := sha1.New()
+	buf := make([]byte, hookReadBufSize)
+	var out hookContent
+	checked := 0 // body[:checked] is valid UTF-8 and ends on a rune boundary
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			_, _ = h.Write(chunk)
+			if !out.isBinary {
+				out.body = append(out.body, chunk...)
+				end := completeRunesEnd(out.body, checked)
+				// 0x00 is valid UTF-8 but marks binary content (e.g. a compiled hook).
+				if bytes.IndexByte(chunk, 0) >= 0 || !utf8.Valid(out.body[checked:end]) {
+					out.isBinary, out.body = true, nil
+				} else {
+					checked = end
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return hookContent{}, err
+		}
+	}
+	// A rune that is still incomplete at EOF is invalid UTF-8.
+	if !out.isBinary && !utf8.Valid(out.body[checked:]) {
+		out.isBinary, out.body = true, nil
+	}
+	out.sha1 = hex.EncodeToString(h.Sum(nil))
+	return out, nil
+}
+
+// completeRunesEnd returns the end of buf without a trailing incomplete UTF-8 rune, so a rune
+// split across two reads is not judged invalid. It does not look before from.
+func completeRunesEnd(buf []byte, from int) int {
+	for i := len(buf) - 1; i >= from && i >= len(buf)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(buf[i]) {
+			if !utf8.FullRune(buf[i:]) {
+				return i
+			}
+			break
+		}
+	}
+	return len(buf)
 }
 
 func previewShebangFromBuf(buf []byte) (preview, shebang string) {

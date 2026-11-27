@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -2760,19 +2761,84 @@ func TestParseGitConfigValue(t *testing.T) {
 	}
 }
 
-func TestBufferLooksBinary(t *testing.T) {
+func TestReadHookContentBinaryDetection(t *testing.T) {
 	t.Parallel()
-	if bufferLooksBinary([]byte("#!/bin/sh\necho hello\n")) {
-		t.Fatal("plain text should not be binary")
+	for _, tc := range []struct {
+		name string
+		in   []byte
+		want bool
+	}{
+		{"plain text", []byte("#!/bin/sh\necho hello\n"), false},
+		{"empty", []byte{}, false},
+		{"multi-byte runes", []byte("echo héllo 世界 🙂\n"), false},
+		{"null byte", []byte{0x00, 0x01, 0x02}, true},
+		{"invalid UTF-8", []byte{0xff, 0xfe}, true},
+		{"incomplete rune at EOF", []byte("echo \xe4\xb8"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// One byte per read splits every multi-byte rune across reads.
+			got, err := readHookContent(iotest.OneByteReader(bytes.NewReader(tc.in)))
+			if err != nil {
+				t.Fatalf("readHookContent: %v", err)
+			}
+			if got.isBinary != tc.want {
+				t.Fatalf("isBinary = %v, want %v", got.isBinary, tc.want)
+			}
+			if !tc.want && !bytes.Equal(got.body, tc.in) {
+				t.Fatalf("body = %q, want %q", got.body, tc.in)
+			}
+		})
 	}
-	if bufferLooksBinary([]byte{}) {
-		t.Fatal("empty buffer should not be binary")
+}
+
+func TestReadHookContentLargeBinaryKeepsOnlyDigest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		in   []byte
+	}{
+		{"null byte in first read", append([]byte{0x7f, 'E', 'L', 'F', 0x00}, bytes.Repeat([]byte("a"), 3*hookReadBufSize+17)...)},
+		{"invalid UTF-8 after first read", append(bytes.Repeat([]byte("a"), hookReadBufSize+5), append([]byte{0xff}, bytes.Repeat([]byte("b"), 2*hookReadBufSize)...)...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := readHookContent(bytes.NewReader(tc.in))
+			if err != nil {
+				t.Fatalf("readHookContent: %v", err)
+			}
+			want := sha1.Sum(tc.in)
+			if got.sha1 != hex.EncodeToString(want[:]) {
+				t.Fatalf("sha1 = %s, want %x", got.sha1, want)
+			}
+			if !got.isBinary {
+				t.Fatal("isBinary = false, want true")
+			}
+			if got.body != nil {
+				t.Fatalf("binary hook kept a %d-byte body, want nil", len(got.body))
+			}
+		})
 	}
-	if !bufferLooksBinary([]byte{0x00, 0x01, 0x02}) {
-		t.Fatal("buffer with null byte should be binary")
+}
+
+func TestReadHookContentLargeTextKeepsFullBody(t *testing.T) {
+	t.Parallel()
+	// "é" is two bytes: the first is the last byte of the first read, the second starts the next read.
+	in := append(bytes.Repeat([]byte("a"), hookReadBufSize-1), []byte("é")...)
+	in = append(in, bytes.Repeat([]byte("b"), 2*hookReadBufSize)...)
+	got, err := readHookContent(bytes.NewReader(in))
+	if err != nil {
+		t.Fatalf("readHookContent: %v", err)
 	}
-	if !bufferLooksBinary([]byte{0xff, 0xfe}) {
-		t.Fatal("invalid UTF-8 should be binary")
+	if got.isBinary {
+		t.Fatal("isBinary = true, want false for a rune split across reads")
+	}
+	if !bytes.Equal(got.body, in) {
+		t.Fatalf("body length = %d, want the full %d bytes", len(got.body), len(in))
+	}
+	want := sha1.Sum(in)
+	if got.sha1 != hex.EncodeToString(want[:]) {
+		t.Fatalf("sha1 = %s, want %x", got.sha1, want)
 	}
 }
 
