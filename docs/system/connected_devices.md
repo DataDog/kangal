@@ -548,7 +548,7 @@ History summary/display configuration rows. Known row keys are documented below.
 - **`display_history_display`** — one row per UUID seen in `UsedUUIDs` or display configs: `display_uuid`, `identity` when mapped, `historical_external_candidate` when identity-backed, `seen_in_used_uuids`, `config_count`, and `sets`.
 - **`display_history_identity`** — one row per `UUIDEntryMap` tuple: `entry_key`, `identity`, `display_uuid`, `historical_external_candidate` when identity-backed, `tuple_index`, and `identity_tuple`.
 - **`display_history_set`** — non-`Configs` fields from `DisplayAnyUserSets` or `DisplaySets`, such as `Underscan`, `Version`, and future keys.
-- **`display_history_config`** — one row per saved config, with full `config_fields`. The promoted fields are `config_version`, `display_count`, `display_uuids`, `contains_external_candidate` and `external_candidate_display_uuids`. Each display has a concise `identity`, `historical_external_candidate`, `current_info` and `unmirror_info`.
+- **`display_history_config`** — one row per saved config, with full `config_fields`. The promoted fields are `config_version`, `default_config_version`, `display_count`, `display_uuids`, `contains_external_candidate` and `external_candidate_display_uuids`. Each display can have `display_uuid`, `identity`, `historical_external_candidate`, `master_uuid`, `rotation`, `current_info` and `unmirror_info`.
 - Display-history rows use the source plist's mtime as `event_time`, so they indicate when the persisted display configuration file last changed. They do not provide precise connect/disconnect times.
 - Display-history `source_evidence` records may include **data.file** and **data.integrity_issues** when the plist exists but cannot be trusted or decoded.
 
@@ -848,7 +848,7 @@ Full decoded log entry or focused trailer. Source keys are kept verbatim.
   **data.raw_sha1** then describe the whole line. On a combined query, the line
   reaches this module and carries **data.device_log_source_combined**. A broad malformed line cannot be
   classified as device evidence, so the provider counts it in
-  **data.device_log_unroutable_malformed** instead of routing it to this module.
+  the status key `unroutable_malformed` instead of routing it to this module.
 - **`device_log_stream_trailer`** — keeps the focused `log show` summary
   object, including `reported_count`, when only the connected-device Unified Log
   interest selected the command. A shared broad trailer is not a device count.
@@ -929,7 +929,7 @@ Diagnostic source, error, or malformed context/type. Included only on the applic
 
 **Source:** Kangal derivation
 
-The failed path on a `collection_error` record: a display-history plist, a `ByHost` directory or `/Users`. Not included for a command or the Unified Log.
+The failed path on a `collection_error` record: a display-history plist, a `ByHost` directory, or the home or `/Users` for a `/Users` failure. Not included for a command or the Unified Log.
 
 ### `data.stage`
 
@@ -965,7 +965,7 @@ Complete malformed source value. Source keys are kept verbatim. A malformed log 
 
 **Source:** Device source observation or Kangal derivation
 
-Display-history read integrity signals, when detected.
+Display-history read integrity signals, when detected: `source_is_symlink`, `source_not_regular_file`, `opened_file_not_regular`, `opened_file_dev_mismatch`, `opened_file_ino_mismatch`, `opened_file_uid_mismatch`, `opened_file_gid_mismatch` or `opened_file_size_mismatch`.
 
 ### `data.raw_original_length`
 
@@ -1151,7 +1151,7 @@ Status only. Included when home discovery ran. Count of discovered homes outside
 
 **Source:** Derived
 
-Live records use collection time. Display-history semantic records use the source plist modification time. Device-log records use the log timestamp, or collection time when that timestamp cannot be parsed.
+Live records use collection time. Display-history semantic records use the source plist modification time. `device_log_event` records use the log timestamp, or collection time when that timestamp cannot be parsed. `device_log_stream_trailer` records use collection time.
 
 Display-history integrity and decode errors use collection time; the available source modification time stays in `data.file.modified_time`.
 
@@ -1161,7 +1161,7 @@ Display-history integrity and decode errors use collection time; the available s
 
 Label for the selected time: `collection_time (live system state)`, `windowserver display-history plist mtime`, or `unified log entry timestamp`.
 
-A device-log timestamp failure uses `collection_time (log timestamp unknown)`.
+A device-log timestamp failure uses `collection_time (log timestamp unknown)`. Diagnostic records use `log show stream trailer (collection time)`, `malformed entry at collection time` or `collection_time (source evidence)`.
 
 ### `data`
 
