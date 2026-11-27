@@ -72,8 +72,8 @@ the orchestrator closes the services and clears their caches.
 
 `BundleHandle.Metadata` accepts an absolute canonical Darwin bundle path. It
 safely reads `Contents/Info.plist` and uses only `CFBundleExecutable`. The types
-of other plist values do not change the result. A plist that the decoder cannot
-parse, or that is larger than 4 MiB, causes an error.
+of other plist values do not change the result. It reads the whole plist. A
+plist that the decoder cannot parse causes an error.
 The service validates `CFBundleExecutable` as one basename before joining it
 beneath `Contents/MacOS`, then safely observes that executable and returns its
 `FileReference`. The preflight bundle-directory identity is revalidated after
@@ -82,8 +82,8 @@ read and the executable observation surfaces as an integrity error instead of
 a mixed-generation result.
 
 The cache keeps only the validated executable name or a stable error for that
-`Info.plist` version. A stable error is a size-limit, decode, or
-`CFBundleExecutable` validation error. The cache holds at most 2048 entries, and
+`Info.plist` version. A stable error is a decode or `CFBundleExecutable`
+validation error. The cache holds at most 2048 entries, and
 each cached name or error text is at most 8 KiB. It does not keep source bytes,
 a decoded plist, or the executable reference. For each call that has a valid
 executable name, the service observes the executable again.

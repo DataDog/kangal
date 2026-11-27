@@ -53,10 +53,9 @@ const (
 	shellHistoryModuleName = "shell_history"
 	shellHistoryCategory   = "execution"
 
-	shellHistoryKindCommand         = "command"
-	shellHistoryKindCommandRawChunk = "command_raw_chunk"
-	shellHistoryKindFile            = "history_file"
-	shellHistoryKindStatus          = collection.StatusRecordKind
+	shellHistoryKindCommand = "command"
+	shellHistoryKindFile    = "history_file"
+	shellHistoryKindStatus  = collection.StatusRecordKind
 
 	shellHistoryShellBash    = "bash"
 	shellHistoryShellZsh     = "zsh"
@@ -72,11 +71,7 @@ const (
 	// discovery.
 	shellHistoryStageDiscovery = "home_discovery"
 
-	shellHistoryMaxCommandPreviewBytes    = 64 << 10
-	shellHistoryRawChunkBytes             = 384 << 10
-	shellHistoryMaxRecordEncodedBytes     = 920 << 10
-	shellHistoryMaxDroppedTimestampDetail = 512
-	shellHistoryDSCLTimeout               = 3 * time.Second
+	shellHistoryDSCLTimeout = 3 * time.Second
 )
 
 type shellHistoryHome struct {
@@ -176,15 +171,14 @@ func (shellHistoryModule) Category() string { return shellHistoryCategory }
 func (shellHistoryModule) Plan() collection.ModulePlan { return collection.ModulePlan{} }
 
 type shellHistoryStats struct {
-	discoverySource      string
-	homesScanned         int
-	filesEmitted         int
-	commandsEmitted      int
-	commandChunksEmitted int
-	unreadable           int
-	integrityIssues      int
-	symlinksNotRead      int
-	nonRegularNotRead    int
+	discoverySource   string
+	homesScanned      int
+	filesEmitted      int
+	commandsEmitted   int
+	unreadable        int
+	integrityIssues   int
+	symlinksNotRead   int
+	nonRegularNotRead int
 }
 
 type shellHistoryRunState struct {
@@ -230,7 +224,6 @@ func (module shellHistoryModule) Stream(ctx context.Context, _ *collection.Run, 
 		Int("history_files_emitted", state.stats.filesEmitted).
 		Int("commands_emitted", state.stats.commandsEmitted).
 		Int("unreadable", state.stats.unreadable).
-		Int("command_chunks_emitted", state.stats.commandChunksEmitted).
 		Int("integrity_issues", state.stats.integrityIssues).
 		Int("symlinks_not_read", state.stats.symlinksNotRead).
 		Int("non_regular_not_read", state.stats.nonRegularNotRead).
@@ -989,85 +982,21 @@ func newShellHistoryFileRecord(home shellHistoryHome, shell, sourceType, path st
 }
 
 func emitShellHistoryCommand(home shellHistoryHome, shell, sourceType, path, fileSHA1 string, sourceModTime time.Time, entry shellHistoryEntry, state *shellHistoryRunState, emit func(types.Record) error) error {
-	chunkMetadata := newShellHistoryRawChunkMetadata(entry)
-	record := newShellHistoryCommandRecord(home, shell, sourceType, path, fileSHA1, sourceModTime, entry, chunkMetadata, state)
-	if err := emitShellHistoryRecordWithinLimit(record, emit); err != nil {
+	record := newShellHistoryCommandRecord(home, shell, sourceType, path, fileSHA1, sourceModTime, entry, state)
+	if err := emit(record); err != nil {
 		return err
 	}
 	state.stats.commandsEmitted++
-	if chunkMetadata.count == 0 {
-		return nil
-	}
-
-	rawSHA1Value := chunkMetadata.sha1
-	chunkCount := chunkMetadata.count
-	eventTime, eventDescription := shellHistoryEntryEvent(shell, entry, sourceModTime)
-	for chunkIndex, offset := 0, 0; offset < len(entry.rawSource); chunkIndex, offset = chunkIndex+1, offset+shellHistoryRawChunkBytes {
-		end := min(offset+shellHistoryRawChunkBytes, len(entry.rawSource))
-		chunk := entry.rawSource[offset:end]
-		data := map[string]any{
-			"record_kind":      shellHistoryKindCommandRawChunk,
-			"shell":            shell,
-			"source_type":      sourceType,
-			"path":             path,
-			"source_file_sha1": fileSHA1,
-			"entry_index":      entry.entryIndex,
-			"line_number":      entry.lineNumber,
-			"raw_source_sha1":  rawSHA1Value,
-			"raw_source_bytes": len(entry.rawSource),
-			"raw_chunk_index":  chunkIndex,
-			"raw_chunk_count":  chunkCount,
-			"raw_chunk_bytes":  len(chunk),
-			"raw_chunk_base64": base64.StdEncoding.EncodeToString(chunk),
-		}
-		chunkRecord := newShellHistoryHomeRecord(home, path, eventTime, eventDescription, data, state)
-		if err := emitShellHistoryRecordWithinLimit(chunkRecord, emit); err != nil {
-			return err
-		}
-		state.stats.commandChunksEmitted++
-	}
 	return nil
 }
 
-func shellHistoryEntryNeedsChunks(entry shellHistoryEntry) bool {
-	return len(entry.command) > shellHistoryMaxCommandPreviewBytes ||
-		len(entry.rawEntry) > shellHistoryMaxCommandPreviewBytes ||
-		len(entry.rawSource) > shellHistoryMaxCommandPreviewBytes
-}
-
-type shellHistoryRawChunkMetadata struct {
-	sha1  string
-	count int
-}
-
-func newShellHistoryRawChunkMetadata(entry shellHistoryEntry) shellHistoryRawChunkMetadata {
-	if !shellHistoryEntryNeedsChunks(entry) {
-		return shellHistoryRawChunkMetadata{}
-	}
-	rawSHA1 := sha1.Sum(entry.rawSource)
-	return shellHistoryRawChunkMetadata{
-		sha1:  hex.EncodeToString(rawSHA1[:]),
-		count: (len(entry.rawSource) + shellHistoryRawChunkBytes - 1) / shellHistoryRawChunkBytes,
-	}
-}
-
-func shellHistoryTextPreview(value string) (string, bool) {
-	if len(value) <= shellHistoryMaxCommandPreviewBytes {
-		return value, false
-	}
-	prefix := value[:shellHistoryMaxCommandPreviewBytes]
-	return strings.ToValidUTF8(prefix, "\uFFFD"), true
-}
-
-func newShellHistoryCommandRecord(home shellHistoryHome, shell, sourceType, path, fileSHA1 string, sourceModTime time.Time, entry shellHistoryEntry, chunkMetadata shellHistoryRawChunkMetadata, state *shellHistoryRunState) types.Record {
-	command, commandTruncated := shellHistoryTextPreview(entry.command)
-	rawEntry, rawEntryTruncated := shellHistoryTextPreview(entry.rawEntry)
+func newShellHistoryCommandRecord(home shellHistoryHome, shell, sourceType, path, fileSHA1 string, sourceModTime time.Time, entry shellHistoryEntry, state *shellHistoryRunState) types.Record {
 	data := map[string]any{
 		"record_kind":       shellHistoryKindCommand,
 		"shell":             shell,
 		"source_type":       sourceType,
-		"command":           command,
-		"raw_entry":         rawEntry,
+		"command":           entry.command,
+		"raw_entry":         entry.rawEntry,
 		"entry_index":       entry.entryIndex,
 		"line_number":       entry.lineNumber,
 		"timestamp_present": entry.hasTimestamp,
@@ -1097,27 +1026,11 @@ func newShellHistoryCommandRecord(home shellHistoryHome, shell, sourceType, path
 		data["dropped_timestamp_count"] = entry.droppedTimestampCount
 		data["dropped_timestamps"] = dropped
 		data["dropped_timestamps_raw"] = entry.droppedTimestampsRaw
-		if entry.droppedTimestampsOmitted > 0 {
-			data["dropped_timestamps_omitted"] = entry.droppedTimestampsOmitted
-		}
 	}
 	if entry.nonUTF8 {
 		data["command_encoding"] = "non_utf8"
 	}
-	if chunkMetadata.count > 0 {
-		data["content_chunked"] = true
-		data["command_bytes"] = len(entry.command)
-		data["raw_entry_bytes"] = len(entry.rawEntry)
-		data["raw_source_bytes"] = len(entry.rawSource)
-		data["raw_source_sha1"] = chunkMetadata.sha1
-		data["raw_chunk_count"] = chunkMetadata.count
-		if commandTruncated {
-			data["command_truncated"] = true
-		}
-		if rawEntryTruncated {
-			data["raw_entry_truncated"] = true
-		}
-	} else if entry.nonUTF8 || !bytes.Equal(entry.rawSource, []byte(entry.rawEntry)) {
+	if entry.nonUTF8 || !bytes.Equal(entry.rawSource, []byte(entry.rawEntry)) {
 		data["raw_entry_base64"] = base64.StdEncoding.EncodeToString(entry.rawSource)
 	}
 
@@ -1142,17 +1055,6 @@ func shellHistoryEntryEvent(shell string, entry shellHistoryEntry, sourceModTime
 	return eventTime, eventDescription
 }
 
-func emitShellHistoryRecordWithinLimit(record types.Record, emit func(types.Record) error) error {
-	encoded, err := record.JSONLine()
-	if err != nil {
-		return fmt.Errorf("shell_history: encode %v record for size check: %w", record.Data["record_kind"], err)
-	}
-	if len(encoded) > shellHistoryMaxRecordEncodedBytes {
-		return fmt.Errorf("shell_history: encoded %v record is %d bytes, above %d-byte limit", record.Data["record_kind"], len(encoded), shellHistoryMaxRecordEncodedBytes)
-	}
-	return emit(record)
-}
-
 // addShellHistoryStatus writes the module fields and counters to the
 // status.
 func addShellHistoryStatus(state *shellHistoryRunState) {
@@ -1161,7 +1063,6 @@ func addShellHistoryStatus(state *shellHistoryRunState) {
 	st.Add("homes_scanned_count", stats.homesScanned)
 	st.Add("history_files_emitted", stats.filesEmitted)
 	st.Add("commands_emitted", stats.commandsEmitted)
-	st.Add("command_chunks_emitted", stats.commandChunksEmitted)
 	st.Add("read_errors", stats.unreadable)
 	st.Add("integrity_errors", stats.integrityIssues)
 	// Excluded counts the excluded paths. Add 0 keeps each key present.
@@ -1330,23 +1231,22 @@ func mergeShellHistoryHomes(candidates []shellHistoryHome) []shellHistoryHome {
 }
 
 type shellHistoryEntry struct {
-	command                  string
-	rawEntry                 string
-	rawSource                []byte
-	rawTimestamp             string
-	lineNumber               int
-	entryIndex               int
-	timestamp                time.Time
-	hasTimestamp             bool
-	elapsedSeconds           int64
-	hasElapsed               bool
-	multiline                bool
-	anomaly                  string
-	nonUTF8                  bool
-	droppedTimestamps        []time.Time
-	droppedTimestampsRaw     []string
-	droppedTimestampCount    int
-	droppedTimestampsOmitted int
+	command               string
+	rawEntry              string
+	rawSource             []byte
+	rawTimestamp          string
+	lineNumber            int
+	entryIndex            int
+	timestamp             time.Time
+	hasTimestamp          bool
+	elapsedSeconds        int64
+	hasElapsed            bool
+	multiline             bool
+	anomaly               string
+	nonUTF8               bool
+	droppedTimestamps     []time.Time
+	droppedTimestampsRaw  []string
+	droppedTimestampCount int
 }
 
 type shellHistoryParseResult struct {
@@ -1473,10 +1373,9 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 		var dropped []time.Time
 		var droppedRaw []string
 		droppedCount := 0
-		droppedOmitted := 0
 
 		// Consecutive timestamp lines have no command between them. Bash applies
-		// the last one to the next entry. Retain bounded detail plus exact counts.
+		// the last one to the next entry. Keep every dropped timestamp line.
 		for {
 			next, ok := cursor.peek()
 			if !ok {
@@ -1488,12 +1387,8 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 			}
 			_, _ = cursor.next()
 			droppedCount++
-			if len(dropped) < shellHistoryMaxDroppedTimestampDetail {
-				dropped = append(dropped, currentTimestamp)
-				droppedRaw = append(droppedRaw, currentRawTimestamp)
-			} else {
-				droppedOmitted++
-			}
+			dropped = append(dropped, currentTimestamp)
+			droppedRaw = append(droppedRaw, currentRawTimestamp)
 			if droppedCount%1024 == 0 {
 				if err := ctx.Err(); err != nil {
 					return result, err
@@ -1506,17 +1401,16 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 
 		if _, ok := cursor.peek(); !ok {
 			entry := shellHistoryEntry{
-				rawEntry:                 currentRawTimestamp,
-				rawSource:                currentTimestampLine.text,
-				rawTimestamp:             currentRawTimestamp,
-				lineNumber:               currentTimestampLine.num,
-				timestamp:                currentTimestamp,
-				hasTimestamp:             true,
-				anomaly:                  shellHistoryAnomalyTrailingTimestamp,
-				droppedTimestamps:        dropped,
-				droppedTimestampsRaw:     droppedRaw,
-				droppedTimestampCount:    droppedCount,
-				droppedTimestampsOmitted: droppedOmitted,
+				rawEntry:              currentRawTimestamp,
+				rawSource:             currentTimestampLine.text,
+				rawTimestamp:          currentRawTimestamp,
+				lineNumber:            currentTimestampLine.num,
+				timestamp:             currentTimestamp,
+				hasTimestamp:          true,
+				anomaly:               shellHistoryAnomalyTrailingTimestamp,
+				droppedTimestamps:     dropped,
+				droppedTimestampsRaw:  droppedRaw,
+				droppedTimestampCount: droppedCount,
 			}
 			if err := result.accept(entry, visit); err != nil {
 				return result, err
@@ -1546,19 +1440,18 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 		raw := data[commandStart.start:commandEnd.end]
 		text := string(raw)
 		entry := shellHistoryEntry{
-			command:                  text,
-			rawEntry:                 text,
-			rawSource:                raw,
-			rawTimestamp:             currentRawTimestamp,
-			lineNumber:               commandStart.num,
-			timestamp:                currentTimestamp,
-			hasTimestamp:             true,
-			multiline:                multiline,
-			nonUTF8:                  !utf8.Valid(raw),
-			droppedTimestamps:        dropped,
-			droppedTimestampsRaw:     droppedRaw,
-			droppedTimestampCount:    droppedCount,
-			droppedTimestampsOmitted: droppedOmitted,
+			command:               text,
+			rawEntry:              text,
+			rawSource:             raw,
+			rawTimestamp:          currentRawTimestamp,
+			lineNumber:            commandStart.num,
+			timestamp:             currentTimestamp,
+			hasTimestamp:          true,
+			multiline:             multiline,
+			nonUTF8:               !utf8.Valid(raw),
+			droppedTimestamps:     dropped,
+			droppedTimestampsRaw:  droppedRaw,
+			droppedTimestampCount: droppedCount,
 		}
 		if droppedCount > 0 {
 			entry.anomaly = shellHistoryAnomalyAmbiguousTimestamp

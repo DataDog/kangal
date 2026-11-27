@@ -24,11 +24,7 @@ import (
 	"github.com/DataDog/kangal/internal/types"
 )
 
-const (
-	firewallName = "firewall"
-	// maxFirewallReferenceDepth is the BOUNDS reference-following depth.
-	maxFirewallReferenceDepth = 8
-)
+const firewallName = "firewall"
 
 // firewallPathSet holds the artifact paths. Tests replace firewallPaths
 // (ACQ-8 seam).
@@ -78,7 +74,7 @@ var firewallCounters = []string{
 	"pf_config_files_emitted", "pf_queries_emitted", "alf_queries_emitted", "alf_app_rules_emitted", "alf_plists_emitted",
 	"artifacts_excluded", "pf_references_excluded", "pf_anchor_entries_excluded", "symlinks_excluded",
 	"pf_config_file_errors", "alf_plist_errors",
-	"pf_references_skipped", "pf_queries_skipped", "pf_tables_skipped", "pf_anchors_skipped",
+	"pf_queries_skipped",
 	"alf_queries_unparsed_count", "alf_app_rules_unparsed_count", "alf_plists_unparsed_count", "pf_queries_unparsed_count",
 }
 
@@ -266,7 +262,8 @@ func (r *firewallRun) listPFAnchors(files []*firewallFile) ([]*firewallFile, err
 
 // followPFReferences extracts the references of each regular file, reads the
 // referenced files, and adds them to files. files grows while the loop runs,
-// so the references of a referenced file are followed in turn.
+// so the references of a referenced file are followed in turn. seen holds
+// each path once, so a reference loop ends.
 func (r *firewallRun) followPFReferences(files []*firewallFile) ([]*firewallFile, error) {
 	for index := 0; index < len(files); index++ {
 		file := files[index]
@@ -294,11 +291,6 @@ func (r *firewallRun) followPFReferences(files []*firewallFile) ([]*firewallFile
 			if _, duplicate := r.seen[mapped]; duplicate {
 				entry["outcome"] = "duplicate"
 				r.st.Add("pf_references_excluded", 1)
-				continue
-			}
-			if file.depth+1 > maxFirewallReferenceDepth {
-				entry["outcome"] = "depth_limit"
-				r.st.Add("pf_references_skipped", 1)
 				continue
 			}
 			read := readFirewallPath(mapped)
@@ -603,14 +595,12 @@ func (r *firewallRun) emitAppRule(q firewallQuery, entry firewallAppEntry) error
 // on macOS does not recurse into the anchors with -a '*', so the run queries
 // each anchor of the -v -s Anchors output.
 func (r *firewallRun) collectPFQueries() error {
-	runs := 0
 	var tableNames, anchors []string
 	for index, query := range firewallPFQueries {
 		if err := r.ctx.Err(); err != nil {
 			return context.Cause(r.ctx)
 		}
 		q, err := r.query("pfctl", firewallPfctlPath, firewallPfctlTimeout, query.args)
-		runs++
 		if err != nil {
 			return err
 		}
@@ -631,21 +621,16 @@ func (r *firewallRun) collectPFQueries() error {
 			anchors = parsePFNames(string(q.result.stdout))
 		}
 	}
-	if err := r.queryPFTables("", tableNames, &runs); err != nil {
+	if err := r.queryPFTables("", tableNames); err != nil {
 		return err
 	}
-	for index, anchor := range anchors {
+	for _, anchor := range anchors {
 		if err := r.ctx.Err(); err != nil {
 			return context.Cause(r.ctx)
-		}
-		if runs+len(firewallPFAnchorQueries) > maxFirewallToolRuns {
-			r.st.Add("pf_anchors_skipped", len(anchors)-index)
-			return nil
 		}
 		var anchorTables []string
 		for _, query := range firewallPFAnchorQueries {
 			q, err := r.query("pfctl", firewallPfctlPath, firewallPfctlTimeout, append([]string{"-a", anchor}, query.args...))
-			runs++
 			if err != nil {
 				return err
 			}
@@ -659,7 +644,7 @@ func (r *firewallRun) collectPFQueries() error {
 				anchorTables = parsePFNames(string(q.result.stdout))
 			}
 		}
-		if err := r.queryPFTables(anchor, anchorTables, &runs); err != nil {
+		if err := r.queryPFTables(anchor, anchorTables); err != nil {
 			return err
 		}
 	}
@@ -667,22 +652,17 @@ func (r *firewallRun) collectPFQueries() error {
 }
 
 // queryPFTables runs -T show for each table of the main ruleset (anchor "")
-// or of one anchor. runs counts the pfctl runs of the module.
-func (r *firewallRun) queryPFTables(anchor string, tableNames []string, runs *int) error {
-	for index, name := range tableNames {
+// or of one anchor.
+func (r *firewallRun) queryPFTables(anchor string, tableNames []string) error {
+	for _, name := range tableNames {
 		if err := r.ctx.Err(); err != nil {
 			return context.Cause(r.ctx)
-		}
-		if *runs >= maxFirewallToolRuns {
-			r.st.Add("pf_tables_skipped", len(tableNames)-index)
-			return nil
 		}
 		args := []string{"-t", name, "-T", "show"}
 		if anchor != "" {
 			args = append([]string{"-a", anchor}, args...)
 		}
 		q, err := r.query("pfctl", firewallPfctlPath, firewallPfctlTimeout, args)
-		*runs++
 		if err != nil {
 			return err
 		}

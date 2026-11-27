@@ -872,29 +872,25 @@ func TestTranscriptsCompressedRolloutIsSkippedAndPartial(t *testing.T) {
 	}
 }
 
-func TestTranscriptsDepthLimit(t *testing.T) {
+func TestTranscriptsDeepDirectoriesAreRead(t *testing.T) {
 	home := newFixtureHome(t)
 	dir := filepath.Join(home, ".codex", "sessions")
-	// sessions/ is level 0. The module walks 16 levels below it.
-	for i := 0; i < 16; i++ {
+	// The old walk stopped 16 levels below sessions/.
+	for i := 0; i < 24; i++ {
 		dir = filepath.Join(dir, "d")
 	}
 	writeLines(t, filepath.Join(dir, "deep.jsonl"), sessionMeta)
-	tooDeep := filepath.Join(dir, "d")
-	writeLines(t, filepath.Join(tooDeep, "hidden.jsonl"), sessionMeta)
 
 	recs := collectAll(t)
 	if got := byKind(recs, "jsonl_file"); len(got) != 1 || filepath.Base(got[0].SourcePath) != "deep.jsonl" {
-		t.Fatalf("jsonl_file records = %v, want deep.jsonl only", got)
+		t.Fatalf("jsonl_file records = %v, want deep.jsonl", got)
 	}
 	status := statusData(t, recs)
-	wantCounter(t, status, "depth_skipped", 1)
-	if !isPartial(status) {
-		t.Error("a skipped directory is not partial")
+	if isPartial(status) {
+		t.Errorf("a deep directory sets partial: %v", status["source_issues"])
 	}
-	issues, _ := status["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "max_depth" || issues[0]["account"] != testAccount || issues[0]["path"] != tooDeep {
-		t.Errorf("source_issues = %v", status["source_issues"])
+	if _, ok := status["depth_skipped"]; ok {
+		t.Error("status has the removed depth_skipped counter")
 	}
 }
 
@@ -1007,7 +1003,7 @@ func TestTranscriptsMissingAndEmptyHomesAreCleanRuns(t *testing.T) {
 			"transcript_entries_emitted", "history_entries_emitted", "session_index_entries_emitted",
 			"threads_emitted", "state_databases_emitted",
 			"jsonl_files_emitted", "state_databases_count", "lines_read_count", "blank_lines_count",
-			"unparsed_count", "timestamp_missing_count", "read_errors", "depth_skipped",
+			"unparsed_count", "timestamp_missing_count", "read_errors",
 			"compressed_rollouts_skipped",
 		} {
 			wantCounter(t, status, counter, 0)

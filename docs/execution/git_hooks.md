@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates, Git metadata, and hook scripts<br>
 **Default paths**: `.git` candidates under `/`, selected home roots, and npm roots; then resolved Git config and hook paths<br>
 **Source code**: `internal/modules/execution/git_hooks.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -72,7 +72,6 @@ This module adds:
 - `dangling_git_links_excluded`: `excluded_entry` records written for `.git` symbolic links whose target does not exist. They are not in `resolve_errors`, and they do not set `partial`.
 - `parser_errors`: the sum of the parser counters below.
 - `hook_read_errors`, `hook_directory_errors`, `modules_walk_errors`: the sums of `hooks_read_error_count`, `hooks_dir_read_error_count` and `modules_walk_error_count` of the repository records.
-- `config_truncated_skipped`: repository records with `core_hooks_path_config_truncated: true`.
 - `config_errors`: repository records with `core_hooks_path_config_error: true`.
 - `config_file_errors`: repository records with `config_file_issues`.
 - `commondir_errors`: repositories whose `commondir` the collector cannot read or validate.
@@ -95,8 +94,8 @@ The `symlinks_excluded` counter does not make the status partial.
 - **Timestamps**: A hook record's `event_time` is that hook's own logical time. It is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. The repository record's `event_time` is the aggregate: the latest hook logical time, else the `$GIT_DIR` or work tree mtime. The times in `data.file`, `data.entry_file` and `data.observed_file` use the format of the [file metadata object](../output/record-schema.md#file-metadata-object): UTC RFC 3339 with nanoseconds, plus the exact `<name>_time_raw` value.
 - **File metadata**: every stat fact is in a [file metadata object](../output/record-schema.md#file-metadata-object): `data.file` (the read hook file, or the stat of a non-regular entry), `data.entry_file` (the lstat of a symlinked hook entry or non-regular entry) and `data.observed_file` (the current `.git` identity of an integrity failure). `mode` is the full integer `st_mode`; `access_mask` is the permission and special bits.
 - **Hashes**: `sha1` is lowercase **hex** over the **entire** hook file. The module reads the file in a **streaming**, **uncapped** pass. Thus the digest is canonical and matches an external `sha1sum` / threat-intel IOC feed. SHA-1 gives speed and broad IOC-feed matchability. The digest is at the top level of the hook record (**`data.sha1`**) and also in `data.file.sha1`. It is present when the module read the file. It is absent only on `read_error`.
-- **Preview**: The module captures the bodies of successfully read non-binary hooks. `content_preview` is the **full hook body up to a 256 KiB read window** (`maxHookPreviewBytes`). It is omitted when empty. `shebang` is omitted when absent. `preview_truncated` is set when the body exceeds the read window or the encoded-size guard trims it. It is omitted when false. `is_binary` comes from the first-read buffer. It is set when the buffer contains a NUL byte or invalid UTF-8. Then the module suppresses textual `content_preview` / `shebang` for that hook. Each hook record is its own Datadog entry with a ~1 MiB hard limit. Thus an **encoded-size guard** (`maxHookRecordEncodedBytes`, 920 KiB) trims or drops `content_preview` after JSON escaping, so that the record fits. Then `content_preview_size_capped` is set with `preview_truncated`. The `sha1` is always the full-file digest, also when the guard trims the preview.
-- **Errors**: The module inventories every regular file in a hook directory, regardless of the execute bit. This includes `*.sample` templates, marked `is_sample: true` and `active_by_git: false`. Non-executable rows carry `executable: false` and `active_by_git: false`. A hook file can fail to read after `stat`. Then its hook record includes `read_error` and omits `sha1`, `file` and the content-derived fields (`content_preview`, `shebang`, `is_binary`, `preview_truncated`). Also, **`data.hooks_read_error_count`** on the repository record increases. If the module cannot stat an entry, the hook record also carries **`executable_unknown: true`** and uncertainty reasons. A whole hooks **directory** can be unreadable, fail `stat`, or be present but not a directory. Then the module emits a placeholder `hook` record and increments **`data.hooks_dir_read_error_count`**. The placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. During submodule hook discovery, a path under `$GIT_DIR/modules/` can fail the walk or the validation. Then the module emits a placeholder `hook` record and increments **`data.modules_walk_error_count`**. This placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory`. `hooks_executable_count` does not count placeholder kinds. Shared-walker coverage and pressure appear in the **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`). It carries `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence, but this module does not always log them.
+- **Preview**: The module reads each hook file completely. For a text hook, `content_preview` is the **full hook body**, with no size limit. It is omitted when empty. `shebang` is omitted when absent. `is_binary` is set when the file contains a NUL byte or invalid UTF-8. Then the record has no `content_preview` or `shebang`. It keeps the `sha1`, the file metadata and the other hook fields. The `sha1` is always the full-file digest. The output writer splits a record above 920 KiB into `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
+- **Errors**: The module inventories every regular file in a hook directory, regardless of the execute bit. This includes `*.sample` templates, marked `is_sample: true` and `active_by_git: false`. Non-executable rows carry `executable: false` and `active_by_git: false`. A hook file can fail to read after `stat`. Then its hook record includes `read_error` and omits `sha1`, `file` and the content-derived fields (`content_preview`, `shebang`, `is_binary`). Also, **`data.hooks_read_error_count`** on the repository record increases. If the module cannot stat an entry, the hook record also carries **`executable_unknown: true`** and uncertainty reasons. A whole hooks **directory** can be unreadable, fail `stat`, or be present but not a directory. Then the module emits a placeholder `hook` record and increments **`data.hooks_dir_read_error_count`**. The placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. During submodule hook discovery, a path under `$GIT_DIR/modules/` can fail the walk or the validation. Then the module emits a placeholder `hook` record and increments **`data.modules_walk_error_count`**. This placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory`. `hooks_executable_count` does not count placeholder kinds. Shared-walker coverage and pressure appear in the **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`). It carries `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence, but this module does not always log them.
 
 **Relative hook paths**
 
@@ -264,25 +263,15 @@ A lower-scope value can remain with an error flag from a higher scope.
 
 Absolute path after the collector resolves a relative `core.hooksPath` against the **work tree**. Then the collector applies **`filepath.EvalSymlinks`** when possible. Thus the path matches the canonical directory that **`default_hooks`** deduplication uses. A `hooksPath` symlink that points at `$GIT_DIR/hooks` does not emit duplicate hook rows. The path can name a missing, unreadable, or non-directory target. The module shows those explicit configured candidates as `core_hooks_path` placeholder rows. Not present when unset, empty, or disabled with `/dev/null`.
 
-### `data.core_hooks_path_config_truncated`
-
-**Source:** Derived — boolean
-
-`true` when the module **could not read completely** a consulted `config` file while it looked for `core.hooksPath`. This applies to all scopes: system, global, or repository-local. These cases set the flag:
-
-- the file exceeded the **256 MiB** total-bytes DoS backstop;
-- a physical or continued logical config line exceeded **1 MiB** (`bufio.ErrTooLong` for physical lines);
-- the file **exists but could not be opened** (for example, `EACCES` on a mode-000 `config`); or
-- a **mid-scan read error** stopped the scan before EOF.
-
-Git config is **last-value-wins**, and higher-precedence scopes override lower ones. Thus a truncated scan makes the **effective** `core.hooksPath` unknown. A value can be past the cut, anywhere in an unreadable file, or in a truncated higher-precedence scope. Such a value is invisible. A later value can also override any `hooksPath` in the read portion. The module sets the flag conservatively when the truncated file is at or above the precedence of the winning scope. Thus the flag warns that the **absence** of `core_hooks_path_*` fields is **not** definitive. Any present value is also **not** definitive. When this flag is `true`, recognised and executable `default_hooks` and `core_hooks_path` hook rows also have **`active_by_git_uncertain`** (see that field). In particular, a present **`hooks_disabled_by_core_hooks_path`** is itself **non-definitive**. A hidden later value past the cut can override the disable, for example an early `core.hooksPath = /dev/null`. Omitted when the module read the config completely, the normal case for real, small config files.
-
 ### `data.core_hooks_path_config_error`
 
 **Source:** Derived — boolean
 
 The value is `true` when the winning or a higher config scope has a `hooksPath` error.
 An error is a malformed `hooksPath` value, or a config path whose target is a FIFO, directory or other non-regular file.
+A config file that the collector cannot open or read to the end is also an error. An example is `EACCES` on a `config` with mode 000.
+A value in that file is not visible, so the absence of `core_hooks_path_*` fields is not definitive.
+With no winning value, an error in any consulted file sets the flag.
 The collector follows a symlinked config path, as Git does.
 The collector does not read a non-regular target, so the value that Git reads stays unknown.
 For a usable repo-local winner, this flag does not include lower-scope errors.
@@ -356,12 +345,11 @@ When the value comes from `/etc/gitconfig`, the two entries are identical, becau
 Then the array order identifies them: the selected Xcode entry is the last Apple entry.
 The `default_git_install` field of the `collection_status` record names the default installation.
 The values of all installations are in `core_hooks_path_system_candidates`.
-When no repo-local or global value wins, a truncated or invalid system file of a different installation also sets the repository flags.
-These flags are `core_hooks_path_config_truncated` and `core_hooks_path_config_error`.
+When no repo-local or global value wins, an invalid or unreadable system file of a different installation also sets the repository flag `core_hooks_path_config_error`.
 This file does not change the winning value.
 The affected hook rows carry the uncertainty reason `system_config_differs_by_git_install` in two cases.
 In the first case, the present installations have different system values.
-In the second case, the system file of one installation is truncated or invalid.
+In the second case, the system file of one installation is invalid or unreadable.
 Environment variables, for example `GIT_CONFIG_SYSTEM` or `DEVELOPER_DIR`, do not change which files the collector reads.
 
 ### `data.core_hooks_path_system_candidates`
@@ -369,7 +357,7 @@ Environment variables, for example `GIT_CONFIG_SYSTEM` or `DEVELOPER_DIR`, do no
 **Source:** Filesystem — parsed system config values
 
 The field is an array with one object for each Git installation whose system config sets `core.hooksPath`.
-The array also has an object for each installation with a truncated or invalid system file, or with an entry in `config_file_issues`.
+The array also has an object for each installation with an invalid or unreadable system file, or with an entry in `config_file_issues`.
 This is also true when that installation sets no value.
 For example, a failed `readlink` or a dangling symlink alone adds an object.
 The order is `apple_xcode`, `apple_clt`, the selected Xcode if it is a different developer directory, `homebrew_arm64`, then `homebrew_x86_64`.
@@ -380,13 +368,12 @@ Each object has these keys:
 - `config_symlink_target`: the link text of `config_origin`, when `config_origin` is a symlink. The collector reads one level and does not validate it again.
 - `raw`: the decoded value, at full length. The key is not present when the installation sets no value.
 - `resolved`: the absolute directory, with relative values resolved against the work tree. The key is not present when the value is empty or `/dev/null`.
-- `config_truncated`: `true` when a system file of this installation was not read completely. The key is present only when it is `true`.
-- `config_error`: `true` when a system file of this installation has a `hooksPath` error, or when a check of an installation path failed. The key is present only when it is `true`.
+- `config_error`: `true` when a system file of this installation has a `hooksPath` error or cannot be read, or when a check of an installation path failed. The key is present only when it is `true`.
 - `config_file_issues`: the issues of the system files and installation paths of this installation, with the same shape as the repository `config_file_issues` field.
 
 The winning scope does not change whether the field is present.
 A repo-local or global value overrides every candidate for that repository.
-The field is not present when no installation sets `core.hooksPath`, is truncated or invalid, or has an issue.
+The field is not present when no installation sets `core.hooksPath`, is invalid, or has an issue.
 
 ### `data.config_file_issues`
 
@@ -397,7 +384,6 @@ The collector includes files from every scope and every Git installation.
 The winning scope does not change which files the field includes.
 An issue is a FIFO, a directory or another non-regular target, a failed open or read, a failed `readlink`, or a dangling symlink.
 A malformed `core.hooksPath` line is also an issue.
-A scan that stops at the byte limit or the line limit is also an issue.
 A failed check of a Git installation path, other than "not exist", is also an issue.
 The collector then counts that installation as present, with a config error.
 For every issue of a symlinked config file, the error text includes the symlink target.
@@ -596,12 +582,12 @@ The collector sets the flag for these rows:
 
 - Recognised executable rows.
 - Whole-directory placeholders. Their directory-active result has the same limit.
-- Recognised executable `default_hooks` and `core_hooks_path` rows when a scanned `config` was truncated (see **`core_hooks_path_config_truncated`**) or had a config error (see **`core_hooks_path_config_error`**). A config error is a malformed `core.hooksPath` value, a non-regular config target, or a failed check of a Git installation path.
-- Recognised executable rows when the present Git installations have different system values, or the system file of an installation is truncated or invalid (reason `system_config_differs_by_git_install`).
+- Recognised executable `default_hooks` and `core_hooks_path` rows when a scanned `config` had a config error (see **`core_hooks_path_config_error`**). A config error is a malformed `core.hooksPath` value, a non-regular or unreadable config file, or a failed check of a Git installation path.
+- Recognised executable rows when the present Git installations have different system values, or the system file of an installation is invalid or unreadable (reason `system_config_differs_by_git_install`).
 - Recognised hook names that match only when the collector ignores letter case.
 - Recognised stat-failure placeholders, when the collector cannot get the execute bit.
 
-The parent repository's `core.hooksPath` truncation or errors do not change **`submodule_hooks`** rows. Recognised executable submodule rows still carry `config_includes_env_not_evaluated`, because the parent row does not parse the submodule's own config.
+The parent repository's `core.hooksPath` errors do not change **`submodule_hooks`** rows. Recognised executable submodule rows still carry `config_includes_env_not_evaluated`, because the parent row does not parse the submodule's own config.
 The collector does not set the flag for files with names that are not hook names, or for files that are not executable.
 `active_by_git` stays a plain boolean, and this flag carries the uncertainty.
 
@@ -612,7 +598,6 @@ The collector does not set the flag for files with names that are not hook names
 The field is present with **`active_by_git_uncertain`**. These are the known values:
 
 - **`config_includes_env_not_evaluated`**: the collector merged the on-disk system, global and repo-local config. It did not read environment overrides, `include`/`includeIf`, or a per-worktree `config.worktree`.
-- **`core_hooks_path_config_truncated`**
 - **`core_hooks_path_config_error`**
 - **`system_config_differs_by_git_install`**
 - **`hook_name_case_mismatch`**
@@ -623,14 +608,14 @@ The reason `system_config_differs_by_git_install` means that the Git installatio
 The collector computes `active_by_git` for the default Apple Git.
 A different `git` binary can use a different hooks directory.
 The collector compares only present installations.
-An installation with a truncated or invalid system file also adds this reason, because its value is unknown.
+An installation with an invalid or unreadable system file also adds this reason, because its value is unknown.
 The reason applies only when no repo-local or global value wins.
 
 ### `data.sha1`
 
 **Source:** Derived — SHA-1 over the **entire** hook file
 
-Lowercase hex (40 chars) from an **uncapped**, streaming full-file hash, so it is canonical and matches an external `sha1sum` / threat-intel IOC feed. The same value is in `data.file.sha1`. Always present for a successfully read hook regardless of any `content_preview` trimming; omitted only when `read_error` is set.
+Lowercase hex (40 chars) from an **uncapped**, streaming full-file hash, so it is canonical and matches an external `sha1sum` / threat-intel IOC feed. The same value is in `data.file.sha1`. Always present for a successfully read hook; omitted only when `read_error` is set.
 
 ### `data.executable`
 
@@ -704,7 +689,7 @@ The birth time of the hook file when it is later than its modification time: a c
 
 **Source:** Derived — captured hook body
 
-The hook body captured up to a **256 KiB** read window (`maxHookPreviewBytes`); not a fixed-length snippet. Omitted when the hook is binary or the captured body is empty. The body can exceed the read window. The encoded-size guard can also trim it to keep the record under the per-entry limit. In both cases, **`preview_truncated`** is set. **`content_preview_size_capped`** is also set for the encoded-size case. Preview trimming does not change the full-file **`sha1`**.
+The full hook body, with no size limit. Omitted when the hook is binary or the body is empty.
 
 ### `data.shebang`
 
@@ -714,21 +699,9 @@ Present when the first line starts with `#!` (always evaluated; omitted when the
 
 ### `data.is_binary`
 
-**Source:** Derived — heuristics on first-chunk buffer
+**Source:** Derived — heuristics on the full file
 
-True when the first read chunk contains a NUL byte or invalid UTF-8; textual `content_preview` / `shebang` are not emitted for that hook.
-
-### `data.preview_truncated`
-
-**Source:** Derived — boolean
-
-True when the hook body extends beyond the 256 KiB read window. Also true when the encoded-size guard (`maxHookRecordEncodedBytes`) trimmed `content_preview` to fit the record under the per-entry limit. In that case, **`content_preview_size_capped`** is also set. Omitted when false.
-
-### `data.content_preview_size_capped`
-
-**Source:** Derived — boolean
-
-True when the per-hook record would have exceeded the Datadog ~1 MiB per-entry limit after JSON escaping. Then the encoded-size guard (`maxHookRecordEncodedBytes`, 920 KiB) shrank or dropped **`content_preview`** to make it fit. Set with **`preview_truncated`**. The module always keeps the full-file **`sha1`**, so evidence integrity stays when the body is capped. Omitted when false.
+True when the file contains a NUL byte or invalid UTF-8. The record then has no `content_preview` or `shebang`. It keeps the `sha1`, the file metadata and the other hook fields.
 
 ### `data.symlink_target`
 
@@ -1076,7 +1049,6 @@ shows the status fields of a clean run with small illustrative counts:
     "hook_read_errors": 0,
     "hook_directory_errors": 0,
     "modules_walk_errors": 0,
-    "config_truncated_skipped": 0,
     "config_errors": 0,
     "config_file_errors": 0,
     "commondir_errors": 0,

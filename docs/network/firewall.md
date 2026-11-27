@@ -4,7 +4,7 @@
 **Evidence type**: Text files + command output + plist<br>
 **Default paths**: `/private/etc/pf.conf`, `/private/etc/pf.anchors/`, the files that a ruleset names, `/Library/Preferences/com.apple.alf.plist`, `/Library/Managed Preferences/com.apple.security.firewall.plist`; the commands `/usr/libexec/ApplicationFirewall/socketfilterfw` and `/sbin/pfctl`<br>
 **Source code**: `internal/modules/network/firewall.go`, `firewall_files.go`, `firewall_commands.go`, `firewall_plist.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -18,7 +18,7 @@ A PF ruleset on disk is not the same as the runtime ruleset. The system loads `p
 
 ### What Kangal collects
 
-Kangal keeps the whole bytes of `pf.conf`, of each file in `pf.anchors`, and of each file that a ruleset names with `include`, `load anchor ... from` or `table ... file`. Kangal follows these references to a depth of 8. It never follows a symbolic link: it records the link and its target. Each file record has the stat times. The modification time is the only time evidence for a ruleset edit.
+Kangal keeps the whole bytes of `pf.conf`, of each file in `pf.anchors`, and of each file that a ruleset names with `include`, `load anchor ... from` or `table ... file`. Kangal follows these references at all depths and reads each file one time. It never follows a symbolic link: it records the link and its target. Each file record has the stat times. The modification time is the only time evidence for a ruleset edit.
 
 Kangal runs five `socketfilterfw` calls and keeps the whole output of each. It parses the output with tolerant patterns. It writes one `alf_app_rule` record for each entry of `--listapps`. Kangal also reads the legacy and the managed ALF plists when they exist. The text output of `socketfilterfw` is not an API, so the raw output always stays on the record.
 
@@ -74,7 +74,7 @@ This module adds these counters:
 - Written records: [`pf_config_files_emitted`](#datapf_config_files_emitted), [`pf_queries_emitted`](#datapf_queries_emitted), [`alf_queries_emitted`](#dataalf_queries_emitted), [`alf_app_rules_emitted`](#dataalf_app_rules_emitted), [`alf_plists_emitted`](#dataalf_plists_emitted).
 - Excluded by design: [`artifacts_excluded`](#dataartifacts_excluded), [`pf_references_excluded`](#datapf_references_excluded), [`pf_anchor_entries_excluded`](#datapf_anchor_entries_excluded), [`symlinks_excluded`](#datasymlinks_excluded).
 - Failed items: [`pf_config_file_errors`](#datapf_config_file_errors), [`alf_plist_errors`](#dataalf_plist_errors).
-- Left out by a limit or a condition: [`pf_references_skipped`](#datapf_references_skipped), [`pf_queries_skipped`](#datapf_queries_skipped), [`pf_tables_skipped`](#datapf_tables_skipped), [`pf_anchors_skipped`](#datapf_anchors_skipped).
+- Left out by a condition: [`pf_queries_skipped`](#datapf_queries_skipped).
 - Kept raw, not decoded: [`alf_queries_unparsed_count`](#dataalf_queries_unparsed_count), [`alf_app_rules_unparsed_count`](#dataalf_app_rules_unparsed_count), [`alf_plists_unparsed_count`](#dataalf_plists_unparsed_count), [`pf_queries_unparsed_count`](#datapf_queries_unparsed_count).
 
 The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps` header count differs from the number of entries that Kangal parsed. `stat` and `read`: an item that Kangal could not stat or read. Each of these kinds sets `partial`.
@@ -119,7 +119,7 @@ How Kangal found a `pf_config_file`: `default_path` (`pf.conf`), `pf_anchors_lis
 
 **Source:** Derived
 
-0 for `pf.conf` and for `pf.anchors` entries. Each reference adds 1. The limit is 8.
+0 for `pf.conf` and for `pf.anchors` entries. Each reference adds 1.
 
 ### `data.written_path`, `data.referenced_from_path`, `data.reference_line_number`
 
@@ -152,7 +152,7 @@ One entry for each `include "path"`, `load anchor <name> from "path"` and `table
 | `line` | The whole line text |
 | `reference` | The path as written |
 | `resolved_path` | The `/private` form of the path. Absent when the path is not absolute |
-| `outcome` | `collected`, `absent`, `symlink`, `symlink_ancestor`, `not_absolute`, `duplicate`, `depth_limit` or `read_error` |
+| `outcome` | `collected`, `absent`, `symlink`, `symlink_ancestor`, `not_absolute`, `duplicate` or `read_error` |
 | `symlink_ancestor_path` | The ancestor folder that is a symbolic link. Only with the outcome `symlink_ancestor` |
 | `symlink_ancestor_file` | The [file metadata object](../output/record-schema.md#file-metadata-object) of that ancestor link, from an `fstatat` that does not follow it, not of the referenced path. `symlink_target` in the object is the target of the link. Only with the outcome `symlink_ancestor`, and absent when Kangal cannot read the link |
 
@@ -332,29 +332,11 @@ The number of PF files that Kangal could not stat or read, except `pf.conf`. A f
 
 The number of ALF plists that Kangal could not stat or read. This counter sets `partial`. A decode failure of a plist is not counted here.
 
-### `data.pf_references_skipped`
-
-**Source:** Derived
-
-The references with the outcome `depth_limit`: the file is deeper than 8 steps from `pf.conf` or `pf.anchors`. Kangal did not read them, so this counter sets `partial`.
-
 ### `data.pf_queries_skipped`
 
 **Source:** Derived
 
 The `pfctl` queries that Kangal did not run because `pfctl -s info` failed. The value is 5 for a run without root. This counter sets `partial`.
-
-### `data.pf_tables_skipped`
-
-**Source:** Derived
-
-The tables of the main ruleset or of an anchor for which Kangal did not run `-T show`, because Kangal runs `pfctl` at most 4096 times in one run. This counter sets `partial`.
-
-### `data.pf_anchors_skipped`
-
-**Source:** Derived
-
-The anchors of the `-v -s Anchors` output that Kangal did not query, because Kangal runs `pfctl` at most 4096 times in one run. This counter sets `partial`.
 
 ### `data.alf_queries_unparsed_count`
 

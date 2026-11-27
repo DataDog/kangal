@@ -67,10 +67,6 @@ const (
 	sessionIndexType    = "session_index"
 	stateDatabaseType   = "state_database"
 
-	// maxTranscriptsWalkDepth is the number of directory levels below
-	// sessions/ and archived_sessions/ that the walk reads (BOUNDS).
-	maxTranscriptsWalkDepth = 16
-
 	// transcriptsReaderBytes is the initial read buffer of one file.
 	// bufio.Reader grows it to hold a whole line. bufio.Scanner is not used:
 	// its line limit is smaller than a rollout line can be.
@@ -162,7 +158,6 @@ func newTranscriptsStatus(env transcriptsEnvelope, fn func(types.Record) error) 
 		"unparsed_count",              // lines kept as raw bytes; not partial
 		"timestamp_missing_count",     // rollout lines with no timestamp or a null one; not partial
 		"read_errors",                 // files that were not read in full; partial
-		"depth_skipped",               // directories below the depth limit; partial
 		"compressed_rollouts_skipped", // zstd rollouts; partial
 	} {
 		st.Add(counter, 0)
@@ -408,10 +403,10 @@ func (s *transcriptsScan) collectRoot(codexDir *os.File, name, path string, src 
 		return s.fail(path, "open", err)
 	}
 	defer dir.Close()
-	return s.walkDir(dir, path, 0, src)
+	return s.walkDir(dir, path, src)
 }
 
-func (s *transcriptsScan) walkDir(dir *os.File, dirPath string, depth int, src lineSource) error {
+func (s *transcriptsScan) walkDir(dir *os.File, dirPath string, src lineSource) error {
 	entries, err := s.listDir(dir, dirPath)
 	if err != nil {
 		return err
@@ -431,7 +426,7 @@ func (s *transcriptsScan) walkDir(dir *os.File, dirPath string, depth int, src l
 		}
 		switch {
 		case fi.IsDir():
-			err = s.walkSubdir(dir, name, path, fi, depth, src)
+			err = s.walkSubdir(dir, name, path, fi, src)
 		case fi.Mode().IsRegular() && strings.HasSuffix(name, rolloutExtension):
 			err = s.readJSONL(dir, name, path, fi, src)
 		case fi.Mode().IsRegular() && strings.HasSuffix(name, zstdExtension):
@@ -449,18 +444,13 @@ func (s *transcriptsScan) walkDir(dir *os.File, dirPath string, depth int, src l
 	return nil
 }
 
-func (s *transcriptsScan) walkSubdir(dir *os.File, name, path string, fi fs.FileInfo, depth int, src lineSource) error {
-	if depth >= maxTranscriptsWalkDepth {
-		s.st.Add("depth_skipped", 1)
-		s.st.Issue(collection.Issue{Kind: "max_depth", Path: path, Error: "the directory is more than 16 levels below the session directory; Kangal did not read it", Account: s.username})
-		return nil
-	}
+func (s *transcriptsScan) walkSubdir(dir *os.File, name, path string, fi fs.FileInfo, src lineSource) error {
 	sub, err := safefile.OpenDirAt(dir, name, fi)
 	if err != nil {
 		return s.fail(path, "open", err)
 	}
 	defer sub.Close()
-	return s.walkDir(sub, path, depth+1, src)
+	return s.walkDir(sub, path, src)
 }
 
 // collectFileEntry reads one JSONL file at the top of ~/.codex.

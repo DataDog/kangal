@@ -362,9 +362,6 @@ func TestWirelessWiFiDecodeErrorPreservesRaw(t *testing.T) {
 	if errs[0].Data["raw_sha1"] != rawSHA1(raw) {
 		t.Errorf("raw_sha1 = %v, want %s", errs[0].Data["raw_sha1"], rawSHA1(raw))
 	}
-	if fits, err := recordFitsDatadogLimit(errs[0]); err != nil || !fits {
-		t.Fatalf("unparsed_source should fit final Datadog log shape: fits=%v err=%v", fits, err)
-	}
 	// The record keeps all the bytes, so no evidence is missing (R4).
 	status := requireWirelessStatus(t, recs)
 	if status.Data["unparsed_sources_emitted"] != 1 || status.Data["partial"] != false {
@@ -391,8 +388,9 @@ func TestWirelessBluetoothEmptyOutputIsSourceFailure(t *testing.T) {
 	requireSourceError(t, status, systemProfilerTool, errSystemProfilerNoOutput.Error())
 }
 
-func TestWirelessWiFiDecodeErrorChunksRawAboveDatadogLimit(t *testing.T) {
-	raw := bytes.Repeat([]byte("x"), 800_000)
+func TestWirelessWiFiDecodeErrorKeepsLargeRawInOneRecord(t *testing.T) {
+	// Larger than the old 1 MB record limit.
+	raw := bytes.Repeat([]byte("x"), 1_200_000)
 	p := filepath.Join(t.TempDir(), "large-bad-known-networks.plist")
 	if err := os.WriteFile(p, raw, 0o600); err != nil {
 		t.Fatal(err)
@@ -405,36 +403,26 @@ func TestWirelessWiFiDecodeErrorChunksRawAboveDatadogLimit(t *testing.T) {
 		t.Fatalf("collect: %v", err)
 	}
 	requireRecordsByKind(t, recs, "collection_error", 0)
+	requireRecordsByKind(t, recs, "unparsed_source_chunk", 0)
 	errs := requireRecordsByKind(t, recs, "unparsed_source", 1)
-	if _, ok := errs[0].Data["raw_b64"]; ok {
-		t.Fatal("unparsed_source should omit raw_b64 when the full record exceeds the Datadog limit")
+	encoded, ok := errs[0].Data["raw_b64"].(string)
+	if !ok {
+		t.Fatalf("unparsed_source = %#v, want raw_b64", errs[0].Data)
 	}
-	chunkCount, ok := errs[0].Data["raw_chunk_count"].(int)
-	if !ok || chunkCount <= 1 {
-		t.Fatalf("raw_chunk_count = %#v, want more than 1", errs[0].Data["raw_chunk_count"])
+	gotRaw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("decode raw_b64: %v", err)
 	}
-	if fits, err := recordFitsDatadogLimit(errs[0]); err != nil || !fits {
-		t.Fatalf("chunk parent should fit final Datadog log shape: fits=%v err=%v", fits, err)
+	if !bytes.Equal(gotRaw, raw) {
+		t.Fatal("raw_b64 does not hold all the artifact bytes")
 	}
-	chunks := requireRecordsByKind(t, recs, "unparsed_source_chunk", chunkCount)
-	reassembled := make([]byte, 0, len(raw))
-	for i, chunk := range chunks {
-		if chunk.Data["raw_chunk_index"] != i {
-			t.Fatalf("chunk index = %v, want %d", chunk.Data["raw_chunk_index"], i)
-		}
-		decoded, err := base64.StdEncoding.DecodeString(chunk.Data["raw_b64"].(string))
-		if err != nil {
-			t.Fatalf("decode chunk %d: %v", i, err)
-		}
-		reassembled = append(reassembled, decoded...)
-		if fits, err := recordFitsDatadogLimit(chunk); err != nil || !fits {
-			t.Fatalf("chunk %d should fit final Datadog log shape: fits=%v err=%v", i, fits, err)
-		}
+	if _, ok := errs[0].Data["raw_chunk_count"]; ok {
+		t.Error("unparsed_source has the removed raw_chunk_count field")
 	}
-	if !bytes.Equal(reassembled, raw) {
-		t.Fatal("raw chunks did not reassemble to original artifact bytes")
+	status := requireWirelessStatus(t, recs)
+	if status.Data["unparsed_sources_emitted"] != 1 || status.Data["partial"] != false {
+		t.Errorf("unparsed_sources_emitted, partial = %v, %v; want 1, false", status.Data["unparsed_sources_emitted"], status.Data["partial"])
 	}
-	requireWirelessStatus(t, recs)
 }
 
 // setPath overrides a package-level path var and restores it via t.Cleanup, so

@@ -22,7 +22,6 @@ const (
 	firewallSocketfilterfwTimeout = 30 * time.Second // BOUNDS: inventory tool
 	firewallPfctlTimeout          = 30 * time.Second // BOUNDS: inventory tool
 	firewallCommandWaitDelay      = 5 * time.Second  // BOUNDS
-	maxFirewallToolRuns           = 4096             // BOUNDS: runs of one tool
 )
 
 // firewallCommandRunner runs one command. Tests replace it (ACQ-8 seam).

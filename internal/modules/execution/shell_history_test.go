@@ -493,10 +493,11 @@ func TestShellHistoryParsesEveryEntry(t *testing.T) {
 	}
 }
 
-func TestShellHistoryDroppedTimestampDetailsAreBounded(t *testing.T) {
+func TestShellHistoryDroppedTimestampDetailsAreAllKept(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, ".bash_history")
-	droppedCount := shellHistoryMaxDroppedTimestampDetail + 2
+	// The old detail list stopped at 512 timestamps.
+	const droppedCount = 600
 	data := strings.Repeat("#1700000000\n", droppedCount+1) + "whoami\n"
 	writeShellHistoryFixture(t, path, []byte(data))
 
@@ -506,14 +507,17 @@ func TestShellHistoryDroppedTimestampDetailsAreBounded(t *testing.T) {
 		t.Fatalf("commands = %d, want 1", len(commands))
 	}
 	command := commands[0].Data
-	if command["dropped_timestamp_count"] != droppedCount || command["dropped_timestamps_omitted"] != 2 {
-		t.Fatalf("dropped timestamp counters = %#v, want total %d and omitted 2", command, droppedCount)
+	if command["dropped_timestamp_count"] != droppedCount {
+		t.Fatalf("dropped_timestamp_count = %#v, want %d", command["dropped_timestamp_count"], droppedCount)
 	}
-	if details, ok := command["dropped_timestamps"].([]string); !ok || len(details) != shellHistoryMaxDroppedTimestampDetail {
-		t.Fatalf("dropped timestamp details = %#v, want %d retained values", command["dropped_timestamps"], shellHistoryMaxDroppedTimestampDetail)
+	if _, ok := command["dropped_timestamps_omitted"]; ok {
+		t.Error("command has the removed dropped_timestamps_omitted field")
 	}
-	if raw, ok := command["dropped_timestamps_raw"].([]string); !ok || len(raw) != shellHistoryMaxDroppedTimestampDetail {
-		t.Fatalf("raw dropped timestamp details = %#v, want %d retained values", command["dropped_timestamps_raw"], shellHistoryMaxDroppedTimestampDetail)
+	if details, ok := command["dropped_timestamps"].([]string); !ok || len(details) != droppedCount {
+		t.Fatalf("dropped timestamp details = %d values, want %d", len(details), droppedCount)
+	}
+	if raw, ok := command["dropped_timestamps_raw"].([]string); !ok || len(raw) != droppedCount {
+		t.Fatalf("raw dropped timestamp details = %d values, want %d", len(raw), droppedCount)
 	}
 }
 
@@ -541,10 +545,11 @@ func TestShellHistoryCommandPreservesOriginalBytesAsBase64(t *testing.T) {
 	}
 }
 
-func TestShellHistoryOversizedCommandUsesBoundedExactChunks(t *testing.T) {
+func TestShellHistoryLargeCommandIsKeptWhole(t *testing.T) {
 	home := t.TempDir()
 	path := filepath.Join(home, ".bash_history")
-	raw := bytes.Repeat([]byte{0x01}, 2*shellHistoryRawChunkBytes+17)
+	// Larger than the old 64 KiB preview and the old 920 KiB record limit.
+	raw := bytes.Repeat([]byte{0x01}, 1<<20)
 	writeShellHistoryFixture(t, path, raw)
 	mtime := time.Unix(1_700_000_123, 0).UTC()
 	if err := os.Chtimes(path, mtime, mtime); err != nil {
@@ -560,42 +565,22 @@ func TestShellHistoryOversizedCommandUsesBoundedExactChunks(t *testing.T) {
 	if !command.EventTime.Equal(mtime) || command.EventTimeDesc != "history file modification time" || command.Data["timestamp_present"] != false {
 		t.Fatalf("untimed command timeline = (%s, %q, %#v), want file mtime, concise description, and timestamp_present=false", command.EventTime, command.EventTimeDesc, command.Data["timestamp_present"])
 	}
-	if command.Data["content_chunked"] != true || command.Data["command_truncated"] != true || command.Data["raw_entry_truncated"] != true {
-		t.Fatalf("bounded command metadata = %#v, want chunked and truncated previews", command.Data)
+	if command.Data["command"] != string(raw) || command.Data["raw_entry"] != string(raw) {
+		gotCommand, _ := command.Data["command"].(string)
+		gotRawEntry, _ := command.Data["raw_entry"].(string)
+		t.Fatalf("command = %d bytes, raw_entry = %d bytes, want both %d bytes", len(gotCommand), len(gotRawEntry), len(raw))
 	}
-	chunks := shellHistoryRecordsByKind(records, shellHistoryKindCommandRawChunk)
-	if len(chunks) != 3 || command.Data["raw_chunk_count"] != len(chunks) {
-		t.Fatalf("chunks = %d, command metadata = %#v; want three linked chunks", len(chunks), command.Data)
+	for _, field := range []string{"content_chunked", "command_truncated", "raw_entry_truncated", "raw_chunk_count"} {
+		if _, ok := command.Data[field]; ok {
+			t.Errorf("command has the removed %s field", field)
+		}
 	}
-	var reassembled []byte
-	for index, chunk := range chunks {
-		if chunk.Data["raw_chunk_index"] != index || chunk.Data["entry_index"] != 0 || chunk.Data["raw_source_sha1"] != command.Data["raw_source_sha1"] {
-			t.Errorf("chunk %d metadata = %#v, want ordered link to entry zero", index, chunk.Data)
-		}
-		if !chunk.EventTime.Equal(mtime) || chunk.EventTimeDesc != "history file modification time" {
-			t.Errorf("chunk %d timeline = (%s, %q), want file mtime fallback", index, chunk.EventTime, chunk.EventTimeDesc)
-		}
-		decoded, err := base64.StdEncoding.DecodeString(chunk.Data["raw_chunk_base64"].(string))
-		if err != nil {
-			t.Fatalf("decode chunk %d: %v", index, err)
-		}
-		reassembled = append(reassembled, decoded...)
-	}
-	if !bytes.Equal(reassembled, raw) {
-		t.Fatal("reassembled raw chunks differ from source command bytes")
-	}
-	for _, record := range append(commands, chunks...) {
-		encoded, err := record.JSONLine()
-		if err != nil {
-			t.Fatalf("encode %v record: %v", record.Data["record_kind"], err)
-		}
-		if len(encoded) > shellHistoryMaxRecordEncodedBytes {
-			t.Errorf("%v record = %d bytes, above %d-byte cap", record.Data["record_kind"], len(encoded), shellHistoryMaxRecordEncodedBytes)
-		}
+	if chunks := shellHistoryRecordsByKind(records, "command_raw_chunk"); len(chunks) != 0 {
+		t.Errorf("command_raw_chunk records = %d, want 0", len(chunks))
 	}
 	status := shellHistoryRecordsByKind(records, shellHistoryKindStatus)
-	if len(status) != 1 || status[0].Data["commands_emitted"] != 1 || status[0].Data["command_chunks_emitted"] != 3 {
-		t.Fatalf("status = %#v, want one command and three chunks", status)
+	if len(status) != 1 || status[0].Data["commands_emitted"] != 1 || status[0].Data["partial"] == true {
+		t.Fatalf("status = %#v, want one command and not partial", status)
 	}
 }
 

@@ -933,111 +933,45 @@ func TestProcess_UnparseableLStart(t *testing.T) {
 	}
 }
 
-// TestProcess_SizeGuard validates the 920 KiB encoded ceiling.
-func TestProcess_SizeGuard(t *testing.T) {
-	// A representative below-ceiling command string should emit normally.
-	underLimit := strings.Repeat("a", 100<<10) // 100 KiB
+// TestProcess_LargeArgvKept validates that a command line larger than the old
+// 920 KiB record limit is kept whole: the run does not fail and the record is
+// not partial.
+func TestProcess_LargeArgvKept(t *testing.T) {
+	command := "/sbin/launchd " + strings.Repeat("a", 1<<20)
 	psA := "  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 /sbin/launchd\n"
-	psB := psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd "+underLimit)
+	psB := psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", command)
 	m := processModule{
 		psStructuredRunner: runnerFrom(psA),
 		psArgsRunner:       runnerFrom(psB),
 		lsofRunner:         runnerFrom(""),
 	}
 	byKind := collectAll(t, m)
-	if len(byKind[processKindProcess]) != 1 {
-		t.Fatal("want 1 process record under the ceiling")
+	procs := byKind[processKindProcess]
+	if len(procs) != 1 {
+		t.Fatalf("process records = %d, want 1", len(procs))
 	}
-	// A command string far over the ceiling should be rejected with an error.
-	overLimit := strings.Repeat("a", processMaxRecordEncodedBytes+4096)
-	psB2 := psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd "+overLimit)
-	m2 := processModule{
-		psStructuredRunner: runnerFrom(psA),
-		psArgsRunner:       runnerFrom(psB2),
-		lsofRunner:         runnerFrom(""),
+	if procs[0].Data["command"] != command {
+		t.Errorf("command length = %d, want %d (full argv)", len(procs[0].Data["command"].(string)), len(command))
 	}
-	var records2 []types.Record
-	// An oversized parent is a hard failure after a bounded diagnostic.
-	err := m2.Stream(t.Context(), newTestCollectionRun(m2), func(r types.Record) error {
-		records2 = append(records2, r)
-		return nil
-	})
-	if err == nil {
-		t.Fatal("Stream returned nil on the over-ceiling path")
+	if procs[0].Data["evidence_partial"] == true {
+		t.Error("large argv record is partial, want complete")
 	}
-	found := false
-	for _, r := range records2 {
-		if r.Data["record_kind"] == processKindUnrepresentable && r.Data["class"] == "record_unrepresentable" {
-			found = true
-			// The fallback must name its victim: the analyst can identify
-			// which process's record was sacrificed.
-			if r.Data["process_id"].(int) != 100 {
-				t.Errorf("record_unrepresentable process_id = %v, want 100 (victim attribution)", r.Data["process_id"])
-			}
-			if r.Data["failed_record_kind"] != processKindProcess {
-				t.Errorf("failed_record_kind = %v, want process", r.Data["failed_record_kind"])
-			}
-			if _, ok := r.Data["command_excerpt"]; !ok {
-				t.Error("want a command_excerpt on the record_oversized fallback")
-			}
-		}
-		if r.Data["record_kind"] == processKindCollectionStatus {
-			if s := r.Data["processes_emitted"].(int); s != 0 {
-				t.Errorf("processes_emitted = %d, want 0 (oversized record must not be counted)", s)
-			}
-			if p := r.Data["parse_errors"].(int); p != 0 {
-				t.Errorf("parse_errors = %d, want 0 (size failure is not a parse error)", p)
-			}
-			if e := r.Data["emission_errors"].(int); e != 1 {
-				t.Errorf("emission_errors = %d, want 1", e)
-			}
-			if term := r.Data["termination"].(string); term != "failed" {
-				t.Errorf("termination = %q, want failed", term)
-			}
-		}
+	if len(byKind[processKindUnrepresentable]) != 0 {
+		t.Errorf("unrepresentable records = %d, want 0", len(byKind[processKindUnrepresentable]))
 	}
-	if !found {
-		t.Error("want a record_unrepresentable diagnostic for the over-ceiling record")
+	status := byKind[processKindCollectionStatus][0].Data
+	if status["termination"] != "completed" || status["partial"] != false || status["emission_errors"] != 0 {
+		t.Errorf("status termination=%v partial=%v emission_errors=%v, want completed/false/0",
+			status["termination"], status["partial"], status["emission_errors"])
 	}
 }
 
-// TestProcess_ExactRecordLimit locks the inclusive encoded-size contract. A
-// standalone record and an inline descriptor-bearing record may be exactly 920 KiB;
-// one additional byte must be rejected for standalone data or switch the
-// descriptor set losslessly to bounded chunk storage.
-func TestProcess_ExactRecordLimit(t *testing.T) {
+// TestProcess_DescriptorChunkBoundary locks the inclusive inline boundary. An
+// inline descriptor-bearing record may be exactly processDescriptorChunkBytes;
+// one additional byte switches the descriptor set to chunk storage without
+// loss.
+func TestProcess_DescriptorChunkBoundary(t *testing.T) {
 	at := time.Unix(0, 0).UTC()
-	standalone := types.Record{
-		Module:        processModuleName,
-		Category:      processCategory,
-		CollectionID:  "collection",
-		Hostname:      "host",
-		Collected:     at,
-		EventTime:     at,
-		EventTimeDesc: processEventTimeProcess,
-		Tool:          "kangal",
-		ToolVersion:   types.Version,
-		Data: map[string]any{
-			"record_kind": processKindProcess,
-			"command":     "",
-		},
-	}
-	baseSize, err := encodedRecordSize(standalone)
-	if err != nil {
-		t.Fatalf("encode standalone baseline: %v", err)
-	}
-	standalone.Data["command"] = strings.Repeat("x", processMaxRecordEncodedBytes-baseSize)
-	if size, sizeErr := encodedRecordSize(standalone); sizeErr != nil || size != processMaxRecordEncodedBytes {
-		t.Fatalf("standalone exact size = %d, error %v; want %d", size, sizeErr, processMaxRecordEncodedBytes)
-	}
-	if err := validateRecordSize(standalone); err != nil {
-		t.Fatalf("exact-limit standalone record rejected: %v", err)
-	}
-	standalone.Data["command"] = standalone.Data["command"].(string) + "x"
-	if err := validateRecordSize(standalone); err == nil {
-		t.Fatal("standalone record one byte over limit was accepted")
-	}
-
 	newState := func() *processRunState {
 		return &processRunState{
 			snapshotStart: at,
@@ -1089,14 +1023,14 @@ func TestProcess_ExactRecordLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode inline baseline: %v", err)
 	}
-	padding := processMaxRecordEncodedBytes - inlineSize
+	padding := processDescriptorChunkBytes - inlineSize
 	if padding <= 1 {
 		t.Fatalf("inline padding = %d, want room to construct exact boundary", padding)
 	}
 	exactName := observation.descriptors[0].name + strings.Repeat("x", padding)
 	observation.descriptors[0].name = exactName
-	if size, sizeErr := encodedRecordSize(inlineCandidate(observation)); sizeErr != nil || size != processMaxRecordEncodedBytes {
-		t.Fatalf("inline exact size = %d, error %v; want %d", size, sizeErr, processMaxRecordEncodedBytes)
+	if size, sizeErr := encodedRecordSize(inlineCandidate(observation)); sizeErr != nil || size != processDescriptorChunkBytes {
+		t.Fatalf("inline exact size = %d, error %v; want %d", size, sizeErr, processDescriptorChunkBytes)
 	}
 
 	exactState := newState()
@@ -1134,12 +1068,6 @@ func TestProcess_ExactRecordLimit(t *testing.T) {
 	if len(overflowRecords) != 2 || overflowRecords[0].Data["file_descriptor_storage"] != descriptorStorageChunked ||
 		overflowRecords[1].Data["record_kind"] != descriptorChunkKind {
 		t.Fatalf("one-byte-over records = %d, want chunked parent plus one chunk", len(overflowRecords))
-	}
-	for i, record := range overflowRecords {
-		size, sizeErr := encodedRecordSize(record)
-		if sizeErr != nil || size > processMaxRecordEncodedBytes {
-			t.Errorf("overflow record %d size = %d, error %v; limit %d", i, size, sizeErr, processMaxRecordEncodedBytes)
-		}
 	}
 	chunkDescriptors := fileDescriptors(t, overflowRecords[1])
 	if len(chunkDescriptors) != 1 || chunkDescriptors[0]["name"] != exactName+"x" {
@@ -1201,8 +1129,8 @@ func TestProcess_DescriptorChunkingLossless(t *testing.T) {
 		if err != nil {
 			t.Fatalf("record %d JSONLine: %v", i, err)
 		}
-		if len(encoded) > processMaxRecordEncodedBytes {
-			t.Errorf("record %d encoded size = %d, exceeds %d", i, len(encoded), processMaxRecordEncodedBytes)
+		if len(encoded) > processDescriptorChunkBytes {
+			t.Errorf("record %d encoded size = %d, exceeds %d", i, len(encoded), processDescriptorChunkBytes)
 		}
 		switch record.Data["record_kind"] {
 		case processKindProcess:
@@ -1283,8 +1211,9 @@ func TestProcess_DescriptorChunkingLossless(t *testing.T) {
 
 // TestProcess_ChunkCountWidth validates the planner's fixed point at the
 // one-to-two-digit chunk-count boundary. Final chunk metadata must participate
-// in the limit: one byte of spare capacity is sufficient, while a descriptor
-// that fits only with the provisional one-digit count is unrepresentable.
+// in the chunk size: one byte of spare capacity is sufficient, while a
+// descriptor that fits only with the provisional one-digit count still gets
+// its own chunk.
 func TestProcess_ChunkCountWidth(t *testing.T) {
 	state := &processRunState{
 		snapshotStart: time.Unix(0, 0).UTC(),
@@ -1308,16 +1237,18 @@ func TestProcess_ChunkCountWidth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode initial chunk: %v", err)
 	}
-	descriptor["name"] = descriptor["name"].(string) + strings.Repeat("x", processMaxRecordEncodedBytes-size)
+	descriptor["name"] = descriptor["name"].(string) + strings.Repeat("x", processDescriptorChunkBytes-size)
 
 	descriptors := make([]map[string]any, 10)
 	for i := range descriptors {
 		descriptors[i] = descriptor
 	}
-	_, err = planDescriptorChunks(state, parent, observation, "lsof:0", descriptors)
-	var unrepresentable *descriptorUnrepresentableError
-	if !errors.As(err, &unrepresentable) {
-		t.Fatalf("planDescriptorChunks error = %v, want descriptorUnrepresentableError", err)
+	overRanges, err := planDescriptorChunks(state, parent, observation, "lsof:0", descriptors)
+	if err != nil {
+		t.Fatalf("planDescriptorChunks over chunk size: %v", err)
+	}
+	if len(overRanges) != 10 {
+		t.Fatalf("over-size chunk ranges = %d, want 10 (one descriptor each)", len(overRanges))
 	}
 
 	descriptor["name"] = strings.TrimSuffix(descriptor["name"].(string), "x")
@@ -1335,67 +1266,50 @@ func TestProcess_ChunkCountWidth(t *testing.T) {
 		if sizeErr != nil {
 			t.Fatalf("encode finalized chunk %d: %v", i, sizeErr)
 		}
-		if chunkSize > processMaxRecordEncodedBytes {
-			t.Errorf("finalized chunk %d size = %d, exceeds %d", i, chunkSize, processMaxRecordEncodedBytes)
+		if chunkSize > processDescriptorChunkBytes {
+			t.Errorf("finalized chunk %d size = %d, exceeds %d", i, chunkSize, processDescriptorChunkBytes)
 		}
 	}
 }
 
-// TestProcess_DescriptorTooLargeFailsBeforeParent validates that an
-// individually unrepresentable descriptor hard-fails without emitting its
-// parent or any chunk from that set.
-func TestProcess_DescriptorTooLargeFailsBeforeParent(t *testing.T) {
+// TestProcess_DescriptorLargerThanChunkKept validates that one descriptor
+// larger than the chunk size is kept whole in its own chunk, and the run
+// completes without partial evidence.
+func TestProcess_DescriptorLargerThanChunkKept(t *testing.T) {
 	psA := "  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 /sbin/launchd\n"
 	psB := psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd")
-	tooLargeName := "/tmp/" + strings.Repeat("x", processMaxRecordEncodedBytes)
+	largeName := "/tmp/" + strings.Repeat("x", processDescriptorChunkBytes)
 	lsof := strings.Join([]string{
 		"p100", "claunchd", "Lroot", "u0",
-		"f7", "ar", "tREG", "n" + tooLargeName,
+		"f7", "ar", "tREG", "n" + largeName,
 	}, "\x00") + "\x00"
 	m := processModule{
 		psStructuredRunner: runnerFrom(psA),
 		psArgsRunner:       runnerFrom(psB),
 		lsofRunner:         runnerFrom(lsof),
 	}
-	var records []types.Record
-	err := m.Stream(t.Context(), newTestCollectionRun(m), func(record types.Record) error {
-		records = append(records, record)
-		return nil
-	})
-	if err == nil {
-		t.Fatal("Stream returned nil for an individually unrepresentable descriptor")
+	byKind := collectAll(t, m)
+	procs := byKind[processKindProcess]
+	if len(procs) != 1 || procs[0].Data["file_descriptor_storage"] != descriptorStorageChunked {
+		t.Fatalf("process records = %v, want one chunked parent", procs)
 	}
-	var diagnostic, status *types.Record
-	for i := range records {
-		record := records[i]
-		switch record.Data["record_kind"] {
-		case processKindProcess, descriptorChunkKind:
-			t.Errorf("unexpected partial descriptor-set record kind %v", record.Data["record_kind"])
-		case processKindUnrepresentable:
-			if record.Data["class"] == "record_unrepresentable" {
-				diagnosticRecord := record
-				diagnostic = &diagnosticRecord
-			}
-		case processKindCollectionStatus:
-			statusRecord := record
-			status = &statusRecord
-		}
+	chunks := byKind[descriptorChunkKind]
+	if len(chunks) != 1 {
+		t.Fatalf("descriptor chunks = %d, want 1", len(chunks))
 	}
-	if diagnostic == nil {
-		t.Fatal("want record_unrepresentable diagnostic")
+	descriptors := fileDescriptors(t, chunks[0])
+	if len(descriptors) != 1 || descriptors[0]["fd"] != 7 || descriptors[0]["name"] != largeName {
+		t.Error("large descriptor not kept whole in its chunk")
 	}
-	if diagnostic.Data["failed_record_kind"] != descriptorChunkKind || diagnostic.Data["fd"] != 7 {
-		t.Errorf("diagnostic victim = kind %v fd %v, want file_descriptor_chunk fd 7",
-			diagnostic.Data["failed_record_kind"], diagnostic.Data["fd"])
+	if len(byKind[processKindUnrepresentable]) != 0 {
+		t.Errorf("unrepresentable records = %d, want 0", len(byKind[processKindUnrepresentable]))
 	}
-	if status == nil {
-		t.Fatal("want failed collection_status")
-	}
-	if status.Data["termination"] != "failed" || status.Data["file_descriptors_emitted"] != 0 ||
-		status.Data["file_descriptors_unemitted_count"] != 1 || status.Data["emission_errors"] != 1 {
-		t.Errorf("status termination=%v emitted=%v unemitted=%v emission_errors=%v, want failed/0/1/1",
-			status.Data["termination"], status.Data["file_descriptors_emitted"],
-			status.Data["file_descriptors_unemitted_count"], status.Data["emission_errors"])
+	status := byKind[processKindCollectionStatus][0].Data
+	if status["termination"] != "completed" || status["partial"] != false ||
+		status["file_descriptors_emitted"] != 1 || status["file_descriptors_unemitted_count"] != 0 {
+		t.Errorf("status termination=%v partial=%v emitted=%v unemitted=%v, want completed/false/1/0",
+			status["termination"], status["partial"], status["file_descriptors_emitted"],
+			status["file_descriptors_unemitted_count"])
 	}
 }
 
@@ -1733,6 +1647,43 @@ func TestProcess_PSMalformedLines(t *testing.T) {
 				t.Errorf("status = %v, want one failed truncated snapshot", status)
 			}
 		})
+	}
+}
+
+// TestProcess_LongMalformedLineKeptWhole validates that a malformed line
+// longer than the old 512-byte excerpt limit stays whole in raw. The
+// diagnostic is not partial because the raw value is kept.
+func TestProcess_LongMalformedLineKeptWhole(t *testing.T) {
+	psA := "  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 /sbin/launchd\n"
+	longLine := "  abc " + strings.Repeat("z", 4096)
+	m := processModule{
+		psStructuredRunner: runnerFrom(psA + longLine + "\n"),
+		psArgsRunner:       runnerFrom(psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd")),
+		lsofRunner:         runnerFrom(""),
+	}
+	byKind := collectAll(t, m)
+	var diag *types.Record
+	for i := range byKind[processKindDiagnostic] {
+		if byKind[processKindDiagnostic][i].Data["class"] == "ps_line_too_short" {
+			diag = &byKind[processKindDiagnostic][i]
+		}
+	}
+	if diag == nil {
+		t.Fatal("want a ps_line_too_short diagnostic")
+	}
+	if diag.Data["raw"] != longLine {
+		t.Errorf("raw length = %d, want %d (full line)", len(diag.Data["raw"].(string)), len(longLine))
+	}
+	if _, ok := diag.Data["raw_truncated"]; ok {
+		t.Error("raw_truncated is set, want no such field")
+	}
+	if diag.Data["evidence_partial"] == true {
+		t.Error("diagnostic with full raw is partial, want complete")
+	}
+	status := byKind[processKindCollectionStatus][0].Data
+	if status["parse_unparsed_count"] != 1 || status["parse_errors"] != 0 || status["partial"] != false {
+		t.Errorf("status parse_unparsed_count=%v parse_errors=%v partial=%v, want 1/0/false",
+			status["parse_unparsed_count"], status["parse_errors"], status["partial"])
 	}
 }
 
@@ -2387,8 +2338,11 @@ func TestProcess_ArgsTruncatedTail(t *testing.T) {
 	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "ps_args_truncated_tail" {
 			found = true
-			// The partial tail is not kept: the diagnostic is partial
-			// evidence (R4).
+			// The tail bytes stay as raw. The diagnostic stays partial
+			// because the tool failed and the rest of the line is lost.
+			if e.Data["raw"] != "  200 0 Fri Jul 31 10:01:00 2026 /sbin/cro" {
+				t.Errorf("ps_args_truncated_tail raw = %q, want the cut tail bytes", e.Data["raw"])
+			}
 			if e.Data["evidence_partial"] != true {
 				t.Errorf("ps_args_truncated_tail evidence_partial = %v, want true", e.Data["evidence_partial"])
 			}
@@ -2528,6 +2482,10 @@ func TestProcess_LSOFTruncatedTail(t *testing.T) {
 	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"].(string) == "lsof_truncated_tail" {
 			found = true
+			if e.Data["raw"] != "cgho" || e.Data["evidence_partial"] != true {
+				t.Errorf("lsof_truncated_tail raw = %q partial = %v, want the cut tail bytes and partial",
+					e.Data["raw"], e.Data["evidence_partial"])
+			}
 		}
 	}
 	if !found {

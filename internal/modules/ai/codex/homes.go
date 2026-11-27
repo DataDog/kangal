@@ -36,11 +36,6 @@ const (
 	// pipes after the run ends (BOUNDS). transcriptsDsclTimeout is the time
 	// limit of the one dscl run.
 	transcriptsDsclWaitDelay = 5 * time.Second
-	// maxTranscriptsDsclStdoutBytes is the dscl output that the module
-	// parses. More output is a truncated discovery (BOUNDS).
-	maxTranscriptsDsclStdoutBytes = 8 << 20
-	// maxTranscriptsDsclStderrBytes is the dscl stderr that the module keeps.
-	maxTranscriptsDsclStderrBytes = 64 << 10
 )
 
 // transcriptsHome is one home directory to scan. username is the name of the
@@ -174,7 +169,6 @@ var dsclFailureStages = map[string]string{
 	"dscl_exec_failed":       "exec",
 	"dscl_deadline_exceeded": "deadline",
 	"dscl_decode_failed":     "decode",
-	"dscl_output_truncated":  "truncated",
 }
 
 // dsclTranscriptsHomes runs dscl once and returns every published home of
@@ -183,13 +177,15 @@ func dsclTranscriptsHomes(ctx context.Context) ([]transcriptsHome, []homeIssue) 
 	callCtx, cancel := context.WithTimeout(ctx, transcriptsDsclTimeout)
 	defer cancel()
 	cmd := transcriptsDsclCommand(callCtx, "/usr/bin/dscl", "-plist", ".", "-readall", "/Users", "RecordName", "UniqueID", "NFSHomeDirectory")
-	var stdout, stderr cappedBuffer
-	stdout.limit, stderr.limit = maxTranscriptsDsclStdoutBytes, maxTranscriptsDsclStderrBytes
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "LANG=C", "HOME=/var/empty"}
 	cmd.WaitDelay = transcriptsDsclWaitDelay
-	if err := cmd.Run(); err != nil {
+	// An explicit buffer keeps all of stderr. Output() keeps only its first
+	// and last 32 KiB.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
 		log.Debug().Err(err).Msg("codex_transcripts: dscl enumeration failed")
 		if ctx.Err() != nil {
 			return nil, nil
@@ -198,47 +194,21 @@ func dsclTranscriptsHomes(ctx context.Context) ([]transcriptsHome, []homeIssue) 
 		if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			reason = "dscl_deadline_exceeded"
 		}
-		if text := bytes.TrimSpace(stderr.buf.Bytes()); len(text) > 0 {
-			err = fmt.Errorf("%w; %s", err, stderrText(text, stderr.overflow))
+		if text := bytes.TrimSpace(stderr.Bytes()); len(text) > 0 {
+			err = fmt.Errorf("%w; %s", err, stderrText(text))
 		}
 		return nil, []homeIssue{{reason: reason, parseError: err.Error()}}
 	}
-	if stdout.overflow {
-		return nil, []homeIssue{{reason: "dscl_output_truncated", parseError: fmt.Sprintf("dscl printed more than %d bytes", maxTranscriptsDsclStdoutBytes)}}
-	}
-	return parseDsclHomes(stdout.buf.Bytes())
+	return parseDsclHomes(out)
 }
 
-// cappedBuffer keeps the first limit bytes of what is written to it and
-// remembers that more arrived.
-type cappedBuffer struct {
-	buf      bytes.Buffer
-	limit    int
-	overflow bool
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	written := len(p)
-	room := c.limit - c.buf.Len()
-	if len(p) > room {
-		c.overflow = true
-		p = p[:room]
-	}
-	c.buf.Write(p)
-	return written, nil
-}
-
-// stderrText formats the dscl stderr for an error text: quoted, or base64
-// when it is not valid UTF-8, with a marker when it was cut.
-func stderrText(text []byte, cut bool) string {
-	marker := ""
-	if cut {
-		marker = fmt.Sprintf(" [truncated after %d bytes]", maxTranscriptsDsclStderrBytes)
-	}
+// stderrText formats the dscl stderr for an error text: quoted, or hex when
+// it is not valid UTF-8.
+func stderrText(text []byte) string {
 	if !utf8.Valid(text) {
-		return fmt.Sprintf("stderr_hex: %x%s", text, marker)
+		return fmt.Sprintf("stderr_hex: %x", text)
 	}
-	return fmt.Sprintf("stderr: %q%s", text, marker)
+	return fmt.Sprintf("stderr: %q", text)
 }
 
 // parseDsclHomes decodes the record array of
@@ -438,7 +408,7 @@ func addHomeDiscovery(st *collection.Status, issues []homeIssue) {
 	accountsExcluded, homesExcluded := 0, 0
 	for _, issue := range issues {
 		switch issue.reason {
-		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed", "dscl_output_truncated", "users_dir_unreadable":
+		case "dscl_exec_failed", "dscl_deadline_exceeded", "dscl_decode_failed", "users_dir_unreadable":
 			// emitHomeDiscoveryFailures records a failed source.
 		case "missing_home", "var_empty_home", "relative_home", "home_absent":
 			accountsExcluded++

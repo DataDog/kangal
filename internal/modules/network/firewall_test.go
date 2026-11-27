@@ -411,7 +411,7 @@ func TestFirewallHappyPath(t *testing.T) {
 	fwRequireCounters(t, status, map[string]int{
 		"pf_config_files_emitted": 2, "pf_queries_emitted": 8 + 3*len(fwAnchors), "alf_queries_emitted": 5,
 		"alf_app_rules_emitted": 3, "alf_plists_emitted": 1, "artifacts_excluded": 1,
-		"pf_references_excluded": 1, "pf_queries_skipped": 0, "pf_anchors_skipped": 0, "alf_queries_unparsed_count": 0,
+		"pf_references_excluded": 1, "pf_queries_skipped": 0, "alf_queries_unparsed_count": 0,
 	})
 	if fwPartial(status) {
 		t.Errorf("partial = true, want false; status %#v", status.Data)
@@ -627,7 +627,7 @@ func TestFirewallReferences(t *testing.T) {
 				t.Errorf("outcomes, directives = %v, %v; want %v, %v", outcomes, directives, tt.wantOutcomes, tt.wantDirectives)
 			}
 			status := requireStatus(t, recs, collection.TerminationCompleted)
-			fwRequireCounters(t, status, map[string]int{"pf_references_excluded": tt.wantExcluded, "pf_references_skipped": 0})
+			fwRequireCounters(t, status, map[string]int{"pf_references_excluded": tt.wantExcluded})
 		})
 	}
 }
@@ -681,36 +681,35 @@ func TestFirewallReferencePathMapping(t *testing.T) {
 func TestFirewallReferenceDepth(t *testing.T) {
 	dir := fwUsePaths(t)
 	fwUseOutputs(t, fwBaseOutputs(t))
-	// pf.conf is depth 0. f1 is depth 1, and f8 is depth 8. f8 names f9.
+	// pf.conf is depth 0 and f12 is depth 12. The old limit was 8. f12
+	// names f1 again: seen ends the loop.
+	const last = 12
 	fwWrite(t, firewallPaths.pfConf, []byte("include \""+dir+"/f1\"\n"))
-	for i := 1; i <= 9; i++ {
-		content := fmt.Sprintf("include \"%s/f%d\"\n", dir, i+1)
-		if i == 9 {
-			content = "# end\n"
+	for i := 1; i <= last; i++ {
+		next := i + 1
+		if i == last {
+			next = 1
 		}
-		fwWrite(t, filepath.Join(dir, fmt.Sprintf("f%d", i)), []byte(content))
+		fwWrite(t, filepath.Join(dir, fmt.Sprintf("f%d", i)), []byte(fmt.Sprintf("include \"%s/f%d\"\n", dir, next)))
 	}
 	recs := fwStream(t)
 
-	if got := len(recordsByKind(recs, "pf_config_file")); got != 9 {
-		t.Errorf("pf_config_file records = %d, want 9 (pf.conf and f1 to f8)", got)
+	if got := len(recordsByKind(recs, "pf_config_file")); got != last+1 {
+		t.Errorf("pf_config_file records = %d, want %d (pf.conf and f1 to f%d)", got, last+1, last)
 	}
-	f8 := fwFileByPath(t, recs, filepath.Join(dir, "f8"))
-	if f8.Data["reference_depth"] != 8 {
-		t.Errorf("f8 depth = %v, want 8", f8.Data["reference_depth"])
+	deepest := fwFileByPath(t, recs, filepath.Join(dir, fmt.Sprintf("f%d", last)))
+	if deepest.Data["reference_depth"] != last {
+		t.Errorf("f%d depth = %v, want %d", last, deepest.Data["reference_depth"], last)
 	}
-	if refs := fwRefs(t, f8); len(refs) != 1 || refs[0]["outcome"] != "depth_limit" {
-		t.Errorf("f8 references = %#v, want one depth_limit", refs)
-	}
-	for _, r := range recordsByKind(recs, "pf_config_file") {
-		if r.Data["path"] == filepath.Join(dir, "f9") {
-			t.Error("f9 was collected, want it left out at depth 9")
-		}
+	if refs := fwRefs(t, deepest); len(refs) != 1 || refs[0]["outcome"] != "duplicate" {
+		t.Errorf("f%d references = %#v, want one duplicate", last, refs)
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
-	fwRequireCounters(t, status, map[string]int{"pf_references_skipped": 1})
-	if !fwPartial(status) {
-		t.Error("partial = false, want true after the depth limit")
+	// fwBaseOutputs makes pfctl fail, so only the reference counters are
+	// checked here.
+	fwRequireCounters(t, status, map[string]int{"pf_references_excluded": 1, "pf_config_file_errors": 0})
+	if _, ok := status.Data["pf_references_skipped"]; ok {
+		t.Error("status has the removed pf_references_skipped counter")
 	}
 }
 
@@ -989,8 +988,9 @@ func TestFirewallRunnerTimeout(t *testing.T) {
 	}
 }
 
-func TestFirewallTableRunLimit(t *testing.T) {
+func TestFirewallManyTablesAreAllQueried(t *testing.T) {
 	fwUsePaths(t)
+	// The old limit stopped at 4096 pfctl runs.
 	const names = 4100
 	var table strings.Builder
 	for i := range names {
@@ -1010,8 +1010,8 @@ func TestFirewallTableRunLimit(t *testing.T) {
 	})
 	recs := fwStream(t)
 
-	if n := calls.count(firewallPfctlPath); n != maxFirewallToolRuns {
-		t.Errorf("pfctl runs = %d, want %d", n, maxFirewallToolRuns)
+	if n, want := calls.count(firewallPfctlPath), len(firewallPFQueries)+names; n != want {
+		t.Errorf("pfctl runs = %d, want %d", n, want)
 	}
 	var tableRecords int
 	for _, r := range recordsByKind(recs, "pf_query") {
@@ -1019,14 +1019,15 @@ func TestFirewallTableRunLimit(t *testing.T) {
 			tableRecords++
 		}
 	}
-	allowed := maxFirewallToolRuns - len(firewallPFQueries)
-	if tableRecords != allowed {
-		t.Errorf("table_addresses records = %d, want %d", tableRecords, allowed)
+	if tableRecords != names {
+		t.Errorf("table_addresses records = %d, want %d", tableRecords, names)
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
-	fwRequireCounters(t, status, map[string]int{"pf_tables_skipped": names - allowed})
-	if !fwPartial(status) {
-		t.Error("partial = false, want true after the run limit")
+	if fwPartial(status) {
+		t.Errorf("partial = true, want false; status %#v", status.Data)
+	}
+	if errs := recordsByKind(recs, collection.ErrorRecordKind); len(errs) != 0 {
+		t.Errorf("collection_error records = %#v, want none", errs)
 	}
 }
 
@@ -1583,8 +1584,9 @@ func TestFirewallPfctlAnchorTables(t *testing.T) {
 	}
 }
 
-func TestFirewallAnchorRunLimit(t *testing.T) {
+func TestFirewallManyAnchorsAreAllQueried(t *testing.T) {
 	fwUsePaths(t)
+	// The old limit of 4096 pfctl runs stopped before the last anchors.
 	const anchors = 1400
 	var list strings.Builder
 	for i := range anchors {
@@ -1604,14 +1606,12 @@ func TestFirewallAnchorRunLimit(t *testing.T) {
 	})
 	recs := fwStream(t)
 
-	queried := (maxFirewallToolRuns - len(firewallPFQueries)) / len(firewallPFAnchorQueries)
-	if n := calls.count(firewallPfctlPath); n != len(firewallPFQueries)+queried*len(firewallPFAnchorQueries) {
-		t.Errorf("pfctl runs = %d, want %d", n, len(firewallPFQueries)+queried*len(firewallPFAnchorQueries))
+	if n, want := calls.count(firewallPfctlPath), len(firewallPFQueries)+anchors*len(firewallPFAnchorQueries); n != want {
+		t.Errorf("pfctl runs = %d, want %d", n, want)
 	}
 	status := requireStatus(t, recs, collection.TerminationCompleted)
-	fwRequireCounters(t, status, map[string]int{"pf_anchors_skipped": anchors - queried})
-	if !fwPartial(status) {
-		t.Error("partial = false, want true after the run limit")
+	if fwPartial(status) {
+		t.Errorf("partial = true, want false; status %#v", status.Data)
 	}
 }
 

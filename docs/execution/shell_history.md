@@ -4,7 +4,7 @@
 **Evidence type**: Bash/zsh history files + filesystem metadata<br>
 **Default paths**: `~/.bash_history`, `~/.zsh_history`, `~/.bash_sessions/*.history`, `~/.bash_sessions/*.historynew`, `~/.zsh_sessions/*.history`, `~/.zsh_sessions/*.historynew`<br>
 **Source code**: `internal/modules/execution/shell_history.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -14,11 +14,11 @@ Bash and zsh history files contain command text from a shell.[^1][^3] An entry d
 
 ### What Kangal collects
 
-Kangal reads fixed Bash and zsh history paths and Apple Terminal session files.[^6] It emits file metadata, commands and linked raw chunks for large entries. Custom `HISTFILE` paths are outside this search.[^5]
+Kangal reads fixed Bash and zsh history paths and Apple Terminal session files.[^6] It emits file metadata and commands. Each command keeps its full text. The output writer splits a record above 920 KiB into `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records). Custom `HISTFILE` paths are outside this search.[^5]
 
 ## Record kinds
 
-The module emits exactly six `data.record_kind` values:
+The module emits exactly five `data.record_kind` values:
 
 ### `history_file`
 
@@ -26,11 +26,7 @@ one anchor for each collected history file, plus metadata-only anchors for sourc
 
 ### `command`
 
-one parsed entry in on-disk order; oversized text fields become bounded previews.
-
-### `command_raw_chunk`
-
-one exact base64 segment of an oversized command's captured source bytes.
+one parsed entry in on-disk order, with its full text.
 
 ### `excluded_entry`
 
@@ -54,7 +50,6 @@ This module adds:
 - [`homes_scanned_count`](#datahomes_scanned_count)
 - [`history_files_emitted`](#datahistory_files_emitted)
 - [`commands_emitted`](#datacommands_emitted)
-- [`command_chunks_emitted`](#datacommand_chunks_emitted)
 - [`read_errors`](#dataread_errors)
 - [`integrity_errors`](#dataintegrity_errors)
 - [`symlinks_excluded`](#datasymlinks_excluded)
@@ -70,10 +65,10 @@ This module adds:
 - **Bash timestamps**: a `#<epoch-seconds>` line is preserved in `timestamp_raw` and normalized into `timestamp_value` plus `event_time`. Bash uses timestamp lines to delimit multiline history entries; all physical lines until the next timestamp remain one command.[^1]
 - **zsh extended history**: `EXTENDED_HISTORY` entries use `: <epoch>:<elapsed-seconds>;<command>`. The epoch becomes `timestamp_value`; duration becomes `elapsed_seconds`.[^3]
 - **zsh multiline history**: zsh 5.9 joins a newline-terminated physical line when its raw final byte is `\`, replacing exactly that final backslash with a newline. The collector follows that source behavior even when several backslashes are present.[^4]
-- **Raw bytes**: `raw_entry` is the readable representation. `raw_entry_base64` preserves an exact source slice when zsh metafy encoding or invalid UTF-8 would make JSON text lossy. For oversized entries, bounded `command`/`raw_entry` previews replace the full text and ordered `command_raw_chunk` records preserve every exact raw source byte.
+- **Raw bytes**: `raw_entry` is the readable representation. `raw_entry_base64` preserves an exact source slice when zsh metafy encoding or invalid UTF-8 would make JSON text lossy.
 - **Hashes**: `sha1` is lowercase hexadecimal over the complete regular file. For a clean empty file it is the SHA-1 of the empty byte slice. If a read returns useful bytes plus an error, it covers only the recovered prefix; inspect `content_partial` and `read_error` before using it as a full-file digest.
 - **Times**: normalized timestamps and file times use UTC RFC3339Nano. File times are in the [file metadata object](../output/record-schema.md#file-metadata-object), which also keeps the exact `<name>_time_raw` value. Original shell epochs remain available as integer seconds. An epoch outside JSON's representable years 0000–9999 is not converted: Bash retains the line as an untimed command, while zsh retains the full entry with `parse_anomaly: malformed_extended_history`.
-- **No time filtering**: timestamped and untimed entries are emitted. Untimed command and linked chunk records use the source file's modification time as a file-level timeline anchor; `timestamp_present` remains `false`, and `entry_index` preserves command order.
+- **No time filtering**: timestamped and untimed entries are emitted. Untimed command records use the source file's modification time as a file-level timeline anchor; `timestamp_present` remains `false`, and `entry_index` preserves command order.
 
 ## Field reference
 
@@ -111,7 +106,7 @@ Account that has the home that Kangal inspects. Some `excluded_entry` records ar
 
 **Source:** Directory Services account names
 
-Sorted account names associated with the inspected home. Present on home-scoped `history_file`, `command`, and `command_raw_chunk` records. Also present on the `excluded_entry` record of a home that does not exist or that macOS protects. Use this field when `username` is empty because a home is shared.
+Sorted account names associated with the inspected home. Present on home-scoped `history_file` and `command` records. Also present on the `excluded_entry` record of a home that does not exist or that macOS protects. Use this field when `username` is empty because a home is shared.
 
 ### `collected`
 
@@ -123,13 +118,13 @@ UTC time captured once for the module run and shared by its records.
 
 **Source:** Derived — record-specific source
 
-For a readable `history_file`, this is birth time when available, otherwise modification time. For a timestamped `command`, it is the shell timestamp. For an untimed `command` or linked `command_raw_chunk`, it is the source file modification time as a file-level timeline anchor rather than a command execution time. Metadata-only anchors, `excluded_entry`, `collection_error`, and `collection_status` records use collection time.
+For a readable `history_file`, this is birth time when available, otherwise modification time. For a timestamped `command`, it is the shell timestamp. For an untimed `command`, it is the source file modification time as a file-level timeline anchor rather than a command execution time. Metadata-only anchors, `excluded_entry`, `collection_error`, and `collection_status` records use collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-States exactly how `event_time` was selected. Untimed commands and chunks use `history file modification time`.
+States exactly how `event_time` was selected. Untimed commands use `history file modification time`.
 
 ### `source_path`
 
@@ -153,7 +148,7 @@ Kangal binary version string.
 
 **Source:** Derived — record discriminator
 
-One of `history_file`, `command`, `command_raw_chunk`, `excluded_entry`, `collection_error`, or `collection_status`.
+One of `history_file`, `command`, `excluded_entry`, `collection_error`, or `collection_status`.
 
 ### `data.source_type`
 
@@ -283,77 +278,25 @@ One of `symlink`, `non_regular`, `invalid_path`, `open_error`, `stat_error`, `re
 
 **Source:** History entry bytes
 
-Best-effort decoded command text. For zsh it is unmetafied and continuation newlines are reconstructed. When `command_truncated` is true, this is a bounded preview; exact source bytes remain in the linked chunks.
+Best-effort decoded command text. For zsh it is unmetafied and continuation newlines are reconstructed.
 
 ### `data.raw_entry`
 
 **Source:** History entry bytes
 
-Readable representation of the entry payload. Bash excludes its separate timestamp line, which remains in `timestamp_raw`. zsh retains its decoded extended-history prefix and continuation backslashes. When `raw_entry_truncated` is true, this is a bounded preview. Use `raw_entry_base64` or linked chunks for exact captured bytes.
+Readable representation of the entry payload. Bash excludes its separate timestamp line, which remains in `timestamp_raw`. zsh retains its decoded extended-history prefix and continuation backslashes. Use `raw_entry_base64` for exact captured bytes.
 
 ### `data.raw_entry_base64`
 
 **Source:** History entry bytes — base64
 
-Base64 of the exact captured source slice when JSON text would be lossy or zsh metafy bytes differ from the decoded representation. Present only when the full value fits the command record; oversized entries use `command_raw_chunk`. For Bash, a separate timestamp line is represented by `timestamp_raw`, not this field.
+Base64 of the exact captured source slice when JSON text would be lossy or zsh metafy bytes differ from the decoded representation. For Bash, a separate timestamp line is represented by `timestamp_raw`, not this field.
 
 ### `data.command_encoding`
 
 **Source:** Derived — UTF-8 validation
 
 `non_utf8` when the decoded command or original source is not valid UTF-8.
-
-### `data.content_chunked`
-
-**Source:** Derived — per-record size guard
-
-`true` when exact `raw_source` bytes are emitted in linked `command_raw_chunk` records.
-
-### `data.command_bytes`
-
-**Source:** Derived — decoded command
-
-Original byte length of the decoded command before preview truncation. Present with `content_chunked`.
-
-### `data.raw_entry_bytes`
-
-**Source:** Derived — readable raw representation
-
-Original byte length of `raw_entry` before preview truncation. Present with `content_chunked`.
-
-### `data.raw_source_bytes`
-
-**Source:** Captured source bytes
-
-Total exact source-byte length represented by the chunk set. Present on the parent command and each chunk.
-
-### `data.raw_source_sha1`
-
-**Source:** Derived — captured entry source bytes
-
-SHA-1 join and integrity key for the complete ordered raw chunk set.
-
-### `data.raw_chunk_count`
-
-**Source:** Derived — chunking
-
-Number of linked `command_raw_chunk` records expected for this command.
-
-**`command_raw_chunk`**
-
-Total chunks expected for the entry. Every chunk repeats the same value.
-
-### `data.command_truncated`
-
-**Source:** Derived — 64 KiB preview ceiling
-
-`true` when `command` is a bounded preview rather than the complete decoded value.
-
-### `data.raw_entry_truncated`
-
-**Source:** Derived — 64 KiB preview ceiling
-
-`true` when `raw_entry` is a bounded preview rather than the complete readable representation.
 
 ### `data.entry_index`
 
@@ -407,49 +350,25 @@ Stable value describing preserved malformed evidence: `ambiguous_timestamp_line`
 
 **Source:** Derived — consecutive Bash timestamp lines
 
-Total superseded timestamp markers observed before the effective timestamp. This remains exact even when detail arrays are capped.
-
-### `data.dropped_timestamps_omitted`
-
-**Source:** Derived — 512-value detail ceiling
-
-Number of superseded timestamp values omitted from each detail array after the first 512. Their existence remains explicit; the file anchor hash still covers the captured source.
+Total superseded timestamp markers observed before the effective timestamp.
 
 ### `data.dropped_timestamps`
 
 **Source:** Derived — consecutive Bash timestamp lines
 
-Up to the first 512 UTC RFC3339Nano values superseded by a later consecutive timestamp before the command. Use `dropped_timestamp_count` and `dropped_timestamps_omitted` to assess any omitted detail.
+All UTC RFC3339Nano values superseded by a later consecutive timestamp before the command.
 
 ### `data.dropped_timestamps_raw`
 
 **Source:** Bash history bytes
 
-Verbatim source text corresponding to `dropped_timestamps` in matching order, subject to the same 512-value detail ceiling.
+Verbatim source text corresponding to `dropped_timestamps` in matching order.
 
 ### `data.source_file_sha1`
 
 **Source:** Derived — parent anchor hash
 
 Join key back to the `history_file` record's `sha1` for the captured source.
-
-### `data.raw_chunk_index`
-
-**Source:** Derived — chunk order
-
-Zero-based chunk order within the entry. Reassemble in ascending order.
-
-### `data.raw_chunk_bytes`
-
-**Source:** Derived — captured source bytes
-
-Decoded byte length of this chunk, at most 384 KiB.
-
-### `data.raw_chunk_base64`
-
-**Source:** Captured source bytes — base64
-
-Exact source bytes for this chunk. After ordered base64 decoding and concatenation, verify the result against `raw_source_bytes` and `raw_source_sha1`.
 
 **Collection status**
 
@@ -478,12 +397,6 @@ Number of `history_file` records, including readable files and metadata-only hom
 **Source:** Derived — emitted commands
 
 Number of `command` records delivered before termination.
-
-### `data.command_chunks_emitted`
-
-**Source:** Derived — emitted exact-byte chunks
-
-Number of `command_raw_chunk` records delivered before termination. `commands_emitted` counts only parent semantic command records.
 
 ### `data.read_errors`
 
@@ -599,7 +512,6 @@ A run of the same shape ends with this status record. The counts are illustrativ
 ```json
 {
   "data": {
-    "command_chunks_emitted": 0,
     "commands_emitted": 2023,
     "data_vaults_excluded": 0,
     "discovery_source": "dscl",

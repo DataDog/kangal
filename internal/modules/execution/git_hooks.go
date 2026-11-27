@@ -55,7 +55,6 @@ const (
 	// config.worktree, any of which could change the effective core.hooksPath. It is attached to every
 	// recognized executable hook row (the old per-row "repo_local_config_only" reason it replaces).
 	activeByGitUncertainConfigUnevaluated = "config_includes_env_not_evaluated"
-	activeByGitUncertainConfigTruncated   = "core_hooks_path_config_truncated"
 	activeByGitUncertainConfigError       = "core_hooks_path_config_error"
 	activeByGitUncertainHookCaseMismatch  = "hook_name_case_mismatch"
 	activeByGitUncertainHookStatFailed    = "hook_stat_failed"
@@ -70,39 +69,12 @@ const (
 	hookSourceCoreHooksPath = "core_hooks_path"
 	hookSourceSubmodule     = "submodule_hooks"
 
-	// maxHookPreviewBytes is how many leading bytes are read and kept for shebang / content_preview /
-	// is_binary detection (separate from hashing, which always streams the FULL file). It is the read
-	// window for the captured hook body: a hook record carries its full body up to this many bytes
-	// (each hook is its own JSONL entry with its own ~1 MiB budget), not a tiny snippet. Larger files
-	// are flagged with preview_truncated; the sha1 still covers the whole file.
-	maxHookPreviewBytes = 256 << 10 // 256 KiB
-
-	// maxHookRecordEncodedBytes is the encoded-size guard for a per-hook record. JSON escaping inflates
-	// bytes (newlines/quotes ~2x, control chars up to 6x), so a 256 KiB raw body could in the worst case
-	// exceed Datadog's 1 MiB (1048576 bytes) per-entry hard limit once escaped and combined with metadata.
-	// When an assembled per-hook record's JSONLine() exceeds this cap, its content_preview is shrunk
-	// (rune-wise) until the record fits, leaving margin below 1 MiB. The sha1 is always full regardless,
-	// so evidence integrity is preserved even when the preview is capped.
-	maxHookRecordEncodedBytes = 920 << 10 // 920 KiB
-
-	// maxConfigLineBytes is the per-line ceiling for the streaming config scanner. A single config
-	// line longer than this is malformed; the scanner returns bufio.ErrTooLong, which the parser
-	// treats as truncation (configTruncated) rather than silently dropping the rest of the file.
-	maxConfigLineBytes = 1 << 20 // 1 MiB
-
 	// maxCommondirBytes caps the bounded read of a .git/commondir file: commondir holds a single
 	// path, so 4 KiB ≫ PATH_MAX. An adversarial huge commondir (during a full-filesystem sweep)
 	// would otherwise require reading the whole file into memory; an oversized file is surfaced as
 	// commondirErr rather than using a truncated path.
 	maxCommondirBytes = 4096
 )
-
-// maxConfigScanBytes is the total-bytes DoS backstop when streaming a repository config file looking
-// for core.hooksPath. Git config files are small; a file larger than this is pathological (or an
-// adversarial pad to hide a late hooksPath), so the scan stops and reports configTruncated rather
-// than reading unbounded. It is a var, not a const, so tests can lower it (save/restore) to exercise
-// the truncation path without writing a multi-hundred-MiB fixture.
-var maxConfigScanBytes = 256 << 20 // 256 MiB
 
 // Buffers for io.CopyBuffer into SHA-1 (reused via sync.Pool to reduce per-hook heap churn).
 // Pointers to slices are pooled (not slices) so Put does not allocate (staticcheck SA6002).
@@ -307,14 +279,10 @@ type hooksPathConfig struct {
 	// ("system", "global", "repo_local"). "global" is omitted when the work-tree owner's home dir
 	// could not be resolved, so the omission is auditable in the repository record.
 	scopesSearched []string
-	// configTruncated is true when a scanned config file was not read to EOF before the streaming
-	// parser hit a byte/line backstop, so a core.hooksPath defined past the cut would be invisible.
-	// It is tracked even when !defined: when no hooksPath was seen in the read portion, a truncated
-	// scan means "we cannot be sure hooksPath is unset", which drives active_by_git_uncertain.
-	configTruncated bool
-	// configError is true when a consulted config file had a malformed core.hooksPath assignment or
-	// could not be read as a regular file. The malformed value is not decoded into raw/resolved, but a
-	// value from another file stays; active_by_git is marked uncertain.
+	// configError is true when a consulted config file had a malformed core.hooksPath assignment, was
+	// not a regular file, or could not be opened or read to EOF. The malformed value is not decoded
+	// into raw/resolved, but a value from another file stays; active_by_git is marked uncertain. It
+	// is tracked even when !defined: an unread file can hide a core.hooksPath.
 	configError bool
 	// originSymlinkTarget is the os.Readlink text when origin is a symlink.
 	originSymlinkTarget string
@@ -322,11 +290,11 @@ type hooksPathConfig struct {
 	// every scope, with the Go error text. See coreHooksPathFileResult.fileIssues for the issue kinds.
 	configFileIssues []gitHooksConfigFileIssue
 	// systemCandidates lists, per Git installation, the system-scope core.hooksPath value, for every
-	// installation that defines one, is truncated or invalid, or has an issue. It is set whatever
+	// installation that defines one, is invalid, or has an issue. It is set whatever
 	// scope wins.
 	systemCandidates []gitHooksSystemCandidate
 	// systemDiffers is true when the system scope decides core.hooksPath and the present Git
-	// installations do not agree on the value, or one installation is truncated or invalid.
+	// installations do not agree on the value, or one installation is invalid.
 	systemDiffers bool
 }
 
@@ -340,7 +308,6 @@ type gitHooksSystemCandidate struct {
 	raw                 string
 	resolved            string
 	disabled            bool
-	truncated           bool
 	configError         bool
 	configFileIssues    []gitHooksConfigFileIssue
 }
@@ -363,20 +330,19 @@ var _ registry.Module = gitHooksModule{}
 func init() { registry.Register(gitHooksModule{}) }
 
 type gitHooksStats struct {
-	candidates                  int
-	repositories                int
-	hooks                       int
-	resolveErrors               int
-	observationErrors           int
-	evidenceRecords             int
-	hookReadErrors              int
-	hookDirectoryErrors         int
-	modulesWalkErrors           int
-	configTruncatedRepositories int
-	configErrorRepositories     int
-	commondirErrors             int
-	sharedHookReadErrors        int
-	hookSymlinkReadErrors       int
+	candidates              int
+	repositories            int
+	hooks                   int
+	resolveErrors           int
+	observationErrors       int
+	evidenceRecords         int
+	hookReadErrors          int
+	hookDirectoryErrors     int
+	modulesWalkErrors       int
+	configErrorRepositories int
+	commondirErrors         int
+	sharedHookReadErrors    int
+	hookSymlinkReadErrors   int
 	// configFileIssueRepositories counts repository records with config_file_issues.
 	configFileIssueRepositories int
 	// defaultGitInstall and xcodeSelectLinkError record the default Apple Git selection of the run.
@@ -405,9 +371,6 @@ func (s *gitHooksStats) observeEmittedRecord(record types.Record) {
 		s.hookReadErrors += gitHooksDataInt(record.Data, "hooks_read_error_count")
 		s.hookDirectoryErrors += gitHooksDataInt(record.Data, "hooks_dir_read_error_count")
 		s.modulesWalkErrors += gitHooksDataInt(record.Data, "modules_walk_error_count")
-		if truncated, _ := record.Data["core_hooks_path_config_truncated"].(bool); truncated {
-			s.configTruncatedRepositories++
-		}
 		if invalid, _ := record.Data["core_hooks_path_config_error"].(bool); invalid {
 			s.configErrorRepositories++
 		}
@@ -442,7 +405,7 @@ func (s *gitHooksStats) observeEmittedRecord(record types.Record) {
 
 func (s *gitHooksStats) parserErrorCount() int {
 	return s.hookReadErrors + s.hookDirectoryErrors + s.modulesWalkErrors +
-		s.configTruncatedRepositories + s.configErrorRepositories + s.commondirErrors +
+		s.configErrorRepositories + s.commondirErrors +
 		s.sharedHookReadErrors + s.hookSymlinkReadErrors
 }
 
@@ -1161,7 +1124,6 @@ func addGitHooksStatus(st *collection.Status, stats *gitHooksStats) {
 		{"hook_read_errors", stats.hookReadErrors},
 		{"hook_directory_errors", stats.hookDirectoryErrors},
 		{"modules_walk_errors", stats.modulesWalkErrors},
-		{"config_truncated_skipped", stats.configTruncatedRepositories},
 		{"config_errors", stats.configErrorRepositories},
 		{"config_file_errors", stats.configFileIssueRepositories},
 		{"commondir_errors", stats.commondirErrors},
@@ -1502,18 +1464,17 @@ func openGitHooksCommondir(ctx context.Context, commondirPath string) (*os.File,
 }
 
 // coreHooksPathFileResult is the parsed core.hooksPath from a single config FILE, returned by
-// parseLastCoreHooksPathFromFile. It aligns with the raw/defined/truncated/configError fields of
-// scopeConfigResult (which accumulates these across a scope's files). truncated is set when the file
-// was not consumed to EOF (a backstop tripped, or the file exists but could not be opened or read);
-// configError when a parsed value was malformed or the target is not a regular file. fileIssues
-// carries the error text of each of these cases, and of a failed readlink or a dangling symlink.
+// parseLastCoreHooksPathFromFile. It aligns with the raw/defined/configError fields of
+// scopeConfigResult (which accumulates these across a scope's files). configError is set when a
+// parsed value was malformed, the target is not a regular file, or the file exists but could not be
+// opened or read to EOF. fileIssues carries the error text of each of these cases, and of a failed
+// readlink or a dangling symlink.
 type coreHooksPathFileResult struct {
 	raw         string
 	defined     bool
-	truncated   bool
 	configError bool
 	// fileIssues are the error texts for this file: an open or read failure, a non-regular target, a
-	// failed readlink, a dangling symlink, or a byte or line limit that cut the scan. A text for a
+	// failed readlink, or a dangling symlink. A text for a
 	// symlinked file includes the symlink target. It is empty for a missing file that is not a symlink.
 	fileIssues []string
 	// symlinkTarget is the os.Readlink text when the config path is a symlink (one level, not
@@ -1565,13 +1526,9 @@ func mergeGitHooksConfigFileIssues(issues []gitHooksConfigFileIssue, add ...[]gi
 // backslash-newline continuations into logical lines, then applies the shared
 // coreHooksPathParseState: the last hooksPath in [core] wins.
 //
-// truncated is set when the scan stops before EOF. The causes are: the total bytes exceed
-// maxConfigScanBytes, a physical line exceeds maxConfigLineBytes (bufio.ErrTooLong), a continued
-// logical line exceeds maxConfigLineBytes, or an open or read fails. A value past the cut is not
-// visible, so the caller must report the uncertainty and not trust !defined.
-//
 // configError is set when a core.hooksPath value is malformed (for example an invalid escape). It is
-// also set when the config path is a FIFO, directory or other non-regular file. Kangal follows
+// also set when the config path is a FIFO, directory or other non-regular file, or when an open or
+// read fails: a value past the failure is not visible, so the caller must not trust !defined. Kangal follows
 // symlinks, as Git does, but does not read a non-regular target.
 func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	symlinkTarget, linkIssue := gitHooksConfigSymlinkTarget(cfgPath)
@@ -1604,15 +1561,10 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 		}
 		log.Debug().Str("path", cfgPath).Err(err).Msg("git_hooks: open config file failed")
 		fileIssues = append(fileIssues, withLink(err.Error()))
-		if errors.Is(err, errGitHooksConfigNotRegular) {
-			// A non-regular target is not read: the value Git would read stays unknown.
-			return coreHooksPathFileResult{configError: true, fileIssues: fileIssues, symlinkTarget: symlinkTarget}
-		}
-		// The file exists but is unreadable: a hooksPath in it may be hidden.
-		return coreHooksPathFileResult{truncated: true, fileIssues: fileIssues, symlinkTarget: symlinkTarget}
+		// A non-regular or unreadable target is not read: the value Git would read stays unknown.
+		return coreHooksPathFileResult{configError: true, fileIssues: fileIssues, symlinkTarget: symlinkTarget}
 	}
 	defer func() { _ = f.Close() }()
-	lineLimitIssue := withLink(fmt.Sprintf("git_hooks: config file %q has a line over the %d-byte line limit; the scan stopped there", cfgPath, maxConfigLineBytes))
 
 	var src io.Reader = f
 	if testGitHooksWrapConfigReader != nil {
@@ -1620,46 +1572,23 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	}
 	r := bufio.NewReaderSize(src, 64<<10)
 	var st coreHooksPathParseState
-	var consumed int64
 	var logical []byte
 	var inContinuation bool
-	var truncated bool
+	var readFailed bool
 	for {
-		lineBytes, hasNewline, physicalBytes, readErr := readConfigPhysicalLine(r)
+		lineBytes, hasNewline, readErr := readConfigPhysicalLine(r)
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
-			// Any mid-scan error means the file was not read to EOF, so a core.hooksPath past the
-			// failure point is invisible: mark truncated for ALL such errors, not only ErrTooLong.
-			// A line longer than maxConfigLineBytes is malformed; keep the distinct Warn message.
-			if errors.Is(readErr, bufio.ErrTooLong) {
-				log.Debug().Str("path", cfgPath).Int("max_line_bytes", maxConfigLineBytes).Msg("git_hooks: config line exceeded length backstop; truncated")
-				fileIssues = append(fileIssues, lineLimitIssue)
-			} else {
-				log.Debug().Str("path", cfgPath).Err(readErr).Msg("git_hooks: read config file failed")
-				fileIssues = append(fileIssues, withLink(fmt.Errorf("git_hooks: read config file %q: %w", cfgPath, readErr).Error()))
-			}
-			truncated = true
+			// A mid-scan error means the file was not read to EOF, so a core.hooksPath past the
+			// failure point is invisible.
+			log.Debug().Str("path", cfgPath).Err(readErr).Msg("git_hooks: read config file failed")
+			fileIssues = append(fileIssues, withLink(fmt.Errorf("git_hooks: read config file %q: %w", cfgPath, readErr).Error()))
+			readFailed = true
 			break
 		}
-		// Count the physical bytes read from the file against the total budget. Stop before
-		// processing further once the DoS backstop is exceeded, marking the scan truncated.
-		consumed += int64(physicalBytes)
-		if consumed > int64(maxConfigScanBytes) {
-			log.Debug().Str("path", cfgPath).Int("max_bytes", maxConfigScanBytes).Msg("git_hooks: config scan exceeded byte backstop; truncated")
-			fileIssues = append(fileIssues, withLink(fmt.Sprintf("git_hooks: config file %q exceeds the %d-byte scan limit; the scan stopped there", cfgPath, maxConfigScanBytes)))
-			truncated = true
-			break
-		}
-
 		part, continued := splitConfigContinuation(lineBytes, hasNewline, inContinuation)
-		if len(logical)+len(part) > maxConfigLineBytes {
-			log.Debug().Str("path", cfgPath).Int("max_line_bytes", maxConfigLineBytes).Msg("git_hooks: logical config line exceeded length backstop; truncated")
-			fileIssues = append(fileIssues, lineLimitIssue)
-			truncated = true
-			break
-		}
 		if inContinuation || continued {
 			logical = append(logical, part...)
 			if continued {
@@ -1673,7 +1602,7 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 		}
 		st.consume(part, cfgPath)
 	}
-	if !truncated && inContinuation {
+	if !readFailed && inContinuation {
 		st.consume(logical, cfgPath)
 	}
 	for _, issue := range st.issues {
@@ -1682,8 +1611,7 @@ func parseLastCoreHooksPathFromFile(cfgPath string) coreHooksPathFileResult {
 	return coreHooksPathFileResult{
 		raw:           st.raw,
 		defined:       st.defined,
-		truncated:     truncated,
-		configError:   st.configError,
+		configError:   st.configError || readFailed,
 		fileIssues:    fileIssues,
 		symlinkTarget: symlinkTarget,
 	}
@@ -1743,43 +1671,28 @@ func openGitHooksConfigFile(cfgPath string) (*os.File, error) {
 	return f, nil
 }
 
-func readConfigPhysicalLine(r *bufio.Reader) (line []byte, hasNewline bool, bytesRead int, err error) {
+// readConfigPhysicalLine returns the next physical line without its LF or CRLF ending. A line has
+// no length limit, so a long line is read whole.
+func readConfigPhysicalLine(r *bufio.Reader) (line []byte, hasNewline bool, err error) {
 	for {
 		frag, readErr := r.ReadSlice('\n')
-		bytesRead += len(frag)
-		if len(frag) > 0 {
-			line = append(line, frag...)
-		}
+		line = append(line, frag...)
 		switch {
 		case readErr == nil:
-			contentBytes := bytesRead - 1
-			if contentBytes > 0 && line[len(line)-2] == '\r' {
-				contentBytes--
-			}
-			if contentBytes > maxConfigLineBytes {
-				return nil, false, bytesRead, bufio.ErrTooLong
-			}
-			hasNewline = true
 			line = line[:len(line)-1]
 			if len(line) > 0 && line[len(line)-1] == '\r' {
 				line = line[:len(line)-1]
 			}
-			return line, hasNewline, bytesRead, nil
+			return line, true, nil
 		case errors.Is(readErr, bufio.ErrBufferFull):
-			if bytesRead > maxConfigLineBytes {
-				return nil, false, bytesRead, bufio.ErrTooLong
-			}
 			continue
 		case errors.Is(readErr, io.EOF):
-			if bytesRead == 0 {
-				return nil, false, 0, io.EOF
+			if len(line) == 0 {
+				return nil, false, io.EOF
 			}
-			if bytesRead > maxConfigLineBytes {
-				return nil, false, bytesRead, bufio.ErrTooLong
-			}
-			return line, false, bytesRead, nil
+			return line, false, nil
 		default:
-			return nil, false, bytesRead, readErr
+			return nil, false, readErr
 		}
 	}
 }
@@ -2007,13 +1920,12 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 	var raw string
 	var defined bool
 	var origin string
-	var truncated bool
 	var configError bool
 	var originLink string
 	var fileIssues []gitHooksConfigFileIssue
 	if filepath.Clean(cfgGit) == filepath.Clean(cfgBase) {
 		g := parseLastCoreHooksPathFromFile(cfgGit)
-		raw, defined, truncated, configError = g.raw, g.defined, g.truncated, g.configError
+		raw, defined, configError = g.raw, g.defined, g.configError
 		fileIssues = appendGitHooksConfigFileIssue(fileIssues, cfgGit, g.fileIssues)
 		if defined {
 			origin, originLink = cfgGit, g.symlinkTarget
@@ -2021,7 +1933,6 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 	} else {
 		base := parseLastCoreHooksPathFromFile(cfgBase)
 		git := parseLastCoreHooksPathFromFile(cfgGit)
-		truncated = base.truncated || git.truncated
 		configError = base.configError || git.configError
 		fileIssues = appendGitHooksConfigFileIssue(fileIssues, cfgBase, base.fileIssues)
 		fileIssues = appendGitHooksConfigFileIssue(fileIssues, cfgGit, git.fileIssues)
@@ -2035,24 +1946,22 @@ func mergeCoreHooksPath(gitDir, hookBase, workTree string) hooksPathConfig {
 	// A config error in one file does not remove a value parsed from the other file: keep the value
 	// and mark the error, so active_by_git is uncertain but the directory is still inventoried.
 	if !defined {
-		// Preserve the truncation signal even when no hooksPath was seen in the read portion:
-		// a hooksPath defined past the cut would be invisible, so the caller must not treat
-		// !defined as a definitive "hooksPath unset".
-		return hooksPathConfig{configTruncated: truncated, configError: configError, configFileIssues: fileIssues}
+		// Preserve the error signal even when no hooksPath was seen: a hooksPath in an unread
+		// file is invisible, so the caller must not treat !defined as a definitive "hooksPath unset".
+		return hooksPathConfig{configError: configError, configFileIssues: fileIssues}
 	}
 	out.raw = raw
 	out.defined = true
 	out.origin = origin
 	out.originSymlinkTarget = originLink
-	out.configTruncated = truncated
 	out.configError = configError
 	out.configFileIssues = fileIssues
 	cooked := out.raw
 	if cooked == "" {
 		// An empty hooksPath value (e.g. "hooksPath = ") is treated as unset:
 		// Git falls back to the default hooks dir. Return zero to preserve this semantic
-		// (but keep the truncation signal, as with the !defined path above).
-		return hooksPathConfig{configTruncated: truncated, configError: configError, configFileIssues: fileIssues}
+		// (but keep the error signal, as with the !defined path above).
+		return hooksPathConfig{configError: configError, configFileIssues: fileIssues}
 	}
 	if isDevNullHooksPath(cooked) {
 		out.disabled = true
@@ -2074,14 +1983,13 @@ func isDevNullHooksPath(s string) bool {
 }
 
 // scopeConfigResult is the parsed core.hooksPath from a single configuration scope (system or a
-// per-UID global), computed once and cached on runConfigCache. raw/defined/truncated/configError
+// per-UID global), computed once and cached on runConfigCache. raw/defined/configError
 // mirror parseLastCoreHooksPathFromFile's return for the winning file within that scope (last-defined
 // wins among a scope's candidate files). consulted is false only for a global scope whose owner home
 // dir could not be resolved, so that scope is reported as "not searched" rather than "searched, empty".
 type scopeConfigResult struct {
 	raw         string
 	defined     bool
-	truncated   bool
 	configError bool
 	consulted   bool
 	origin      string // config file that supplied the winning (last-defined-wins) value
@@ -2106,12 +2014,10 @@ type runConfigCache struct {
 	// systemInstalls holds each Git installation's parsed system scope, in gitHooksSystemInstalls
 	// order. system is the entry for the default Apple Git installation.
 	systemInstalls []gitHooksSystemInstallResult
-	// otherSystemTruncated and otherSystemError are true when a non-default installation's system
-	// config was truncated or had a config error.
-	otherSystemTruncated bool
-	otherSystemError     bool
+	// otherSystemError is true when a non-default installation's system config had a config error.
+	otherSystemError bool
 	// systemDiffers is true when the present Git installations do not agree on the system-scope
-	// core.hooksPath value, or one installation is truncated or invalid.
+	// core.hooksPath value, or one installation is invalid.
 	systemDiffers bool
 	// defaultInstall and xcodeSelectLinkErr record the default Apple Git selection for the status
 	// record.
@@ -2139,7 +2045,6 @@ func (rc *runConfigCache) clone() *runConfigCache {
 		systemComputed:         rc.systemComputed,
 		system:                 rc.system,
 		systemInstalls:         slices.Clone(rc.systemInstalls),
-		otherSystemTruncated:   rc.otherSystemTruncated,
 		otherSystemError:       rc.otherSystemError,
 		systemDiffers:          rc.systemDiffers,
 		defaultInstall:         rc.defaultInstall,
@@ -2212,7 +2117,6 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 			rc.system = res
 			continue
 		}
-		rc.otherSystemTruncated = rc.otherSystemTruncated || res.truncated
 		rc.otherSystemError = rc.otherSystemError || res.configError
 	}
 	rc.systemDiffers = gitHooksSystemValuesDiffer(rc.systemInstalls)
@@ -2226,13 +2130,13 @@ func (rc *runConfigCache) systemConfig() scopeConfigResult {
 }
 
 // gitHooksSystemValuesDiffer reports whether the present Git installations have different system-scope
-// core.hooksPath values. An unset or empty value counts as one value. An installation with a truncated
-// or invalid file also counts as different: its value is unknown.
+// core.hooksPath values. An unset or empty value counts as one value. An installation with an invalid
+// or unreadable file also counts as different: its value is unknown.
 func gitHooksSystemValuesDiffer(installs []gitHooksSystemInstallResult) bool {
 	seen := make(map[string]struct{})
 	for _, install := range installs {
 		res := install.result
-		if res.truncated || res.configError {
+		if res.configError {
 			return true
 		}
 		if !install.present {
@@ -2311,8 +2215,8 @@ func (rc *runConfigCache) globalConfig(uid uint64) scopeConfigResult {
 }
 
 // parseScopeConfigFiles parses the given config files in order, applying last-defined-wins so a later
-// file's core.hooksPath overrides an earlier one (matching Git's within-scope precedence). truncated
-// and configError accumulate across all consulted files. A missing file is simply "not defined here".
+// file's core.hooksPath overrides an earlier one (matching Git's within-scope precedence).
+// configError accumulates across all consulted files. A missing file is simply "not defined here".
 func parseScopeConfigFiles(files []string) scopeConfigResult {
 	return parseGitHooksScopeConfigFiles(files, parseLastCoreHooksPathFromFile)
 }
@@ -2323,9 +2227,6 @@ func parseGitHooksScopeConfigFiles(files []string, parse func(string) coreHooksP
 	var res scopeConfigResult
 	for _, f := range files {
 		fr := parse(f)
-		if fr.truncated {
-			res.truncated = true
-		}
 		if fr.configError {
 			res.configError = true
 		}
@@ -2348,8 +2249,7 @@ func parseGitHooksScopeConfigFiles(files []string, parse func(string) coreHooksP
 //   - raw, resolved, defined, disabled, origin and scope describe the winning value.
 //   - scopesSearched lists the consulted scopes in precedence order. "global" is absent when the
 //     owner's home cannot be resolved.
-//   - configTruncated and configError are set when the winning file or a higher-precedence file is
-//     truncated or has an error. When no repo-local or global value wins, the files of the other Git
+//   - configError is set when the winning file or a higher-precedence file has an error. When no repo-local or global value wins, the files of the other Git
 //     installations count too. With no winner, any consulted file counts.
 //   - An error in one file does not remove a value from another file of the same scope.
 //   - systemCandidates and configFileIssues are set whatever scope wins. systemDiffers is set only
@@ -2383,32 +2283,29 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 	switch {
 	case repoLocal.defined:
 		// repoLocal already carries a fully-resolved hooksPathConfig (raw/resolved/disabled/origin
-		// plus its own truncated/error). Adopt it and tag the scope.
+		// plus its own error flag). Adopt it and tag the scope.
 		out = repoLocal
 		out.scope = coreHooksPathScopeRepoLocal
 		out.scopesSearched = scopesSearched
 		out.systemCandidates = candidates
 		out.configFileIssues = configFileIssues
-		// Conservative truncation/error: only the winning scope's own file is higher-or-equal here
+		// Conservative error flag: only the winning scope's own file is higher-or-equal here
 		// (repo-local is the top scope), so repoLocal's own flags already capture the right answer.
 		return out
 	case global.consulted && global.defined:
 		out = resolveScopeHooksPath(global.raw, workTree, global.origin, coreHooksPathScopeGlobal)
 		out.originSymlinkTarget = global.originSymlinkTarget
-		// configTruncated/error: winning file (global) OR any higher-precedence file (repo-local).
-		out.configTruncated = global.truncated || repoLocal.configTruncated
+		// configError: winning file (global) OR any higher-precedence file (repo-local).
 		out.configError = global.configError || repoLocal.configError
 	case system.defined:
 		out = resolveScopeHooksPath(system.raw, workTree, system.origin, coreHooksPathScopeSystem)
 		out.originSymlinkTarget = system.originSymlinkTarget
-		// Winning file (system) OR any higher-precedence file (global, repo-local). A truncated or
-		// invalid system config of another Git installation also makes the result uncertain.
-		out.configTruncated = system.truncated || rc.otherSystemTruncated || global.truncated || repoLocal.configTruncated
+		// Winning file (system) OR any higher-precedence file (global, repo-local). An invalid or
+		// unreadable system config of another Git installation also makes the result uncertain.
 		out.configError = system.configError || rc.otherSystemError || global.configError || repoLocal.configError
 	default:
-		// Nothing usable defined at any scope. Surface uncertainty if ANY consulted file was truncated
-		// or malformed (a hooksPath defined past the cut / a malformed assignment could change this).
-		out.configTruncated = system.truncated || rc.otherSystemTruncated || global.truncated || repoLocal.configTruncated
+		// Nothing usable defined at any scope. Surface uncertainty if ANY consulted file was
+		// unreadable or malformed (a hooksPath in it could change this).
 		out.configError = system.configError || rc.otherSystemError || global.configError || repoLocal.configError
 	}
 	out.scopesSearched = scopesSearched
@@ -2423,18 +2320,17 @@ func resolveEffectiveHooksPath(gitDir, hookBase, workTree string, ownerUID uint6
 }
 
 // gitHooksSystemCandidates returns, in installation order, each Git installation's system-scope
-// core.hooksPath for a repository, for every installation that defines one, is truncated or invalid,
+// core.hooksPath for a repository, for every installation that defines one, is invalid,
 // or has an issue. A relative value resolves against workTree, as for the winning value.
 func gitHooksSystemCandidates(installs []gitHooksSystemInstallResult, workTree string) []gitHooksSystemCandidate {
 	var out []gitHooksSystemCandidate
 	for _, install := range installs {
 		res := install.result
-		if !res.defined && !res.truncated && !res.configError && len(res.configFileIssues) == 0 {
+		if !res.defined && !res.configError && len(res.configFileIssues) == 0 {
 			continue
 		}
 		c := gitHooksSystemCandidate{
 			install:          install.install,
-			truncated:        res.truncated,
 			configError:      res.configError,
 			configFileIssues: res.configFileIssues,
 		}
@@ -2460,7 +2356,7 @@ func (hpc hooksPathConfig) gitHooksSystemCandidatesApply() bool {
 
 // gitHooksCandidateHooksPathConfig returns the hooksPathConfig that a Git installation's system candidate gives
 // for a repository. It keeps the repository's uncertainty flags, which already include every system,
-// global and repo-local truncation or config error.
+// global and repo-local config error.
 func gitHooksCandidateHooksPathConfig(c gitHooksSystemCandidate, hpc hooksPathConfig) hooksPathConfig {
 	return hooksPathConfig{
 		raw:                 c.raw,
@@ -2471,7 +2367,6 @@ func gitHooksCandidateHooksPathConfig(c gitHooksSystemCandidate, hpc hooksPathCo
 		originSymlinkTarget: c.originSymlinkTarget,
 		scope:               coreHooksPathScopeSystem,
 		scopesSearched:      hpc.scopesSearched,
-		configTruncated:     hpc.configTruncated || c.truncated,
 		configError:         hpc.configError || c.configError,
 		systemDiffers:       hpc.systemDiffers,
 	}
@@ -2790,9 +2685,6 @@ func coreHooksPathConfigUncertainReasons(hpc hooksPathConfig, hookSource string)
 		return nil
 	}
 	var reasons []string
-	if hpc.configTruncated {
-		reasons = append(reasons, activeByGitUncertainConfigTruncated)
-	}
 	if hpc.configError {
 		reasons = append(reasons, activeByGitUncertainConfigError)
 	}
@@ -2805,10 +2697,9 @@ func coreHooksPathConfigUncertainReasons(hpc hooksPathConfig, hookSource string)
 // uncertainReasonSet selects which active_by_git_uncertain reasons apply to a recognized-executable
 // hook row. recognizedHookUncertainReasons emits the selected reasons in a single fixed canonical order
 // so every row kind (success path, stat-error placeholder, ...) produces the same ordering for the same
-// set. configTruncated/configError mirror coreHooksPathConfigUncertainReasons (set when the config scan
-// was incomplete/malformed for a non-submodule source).
+// set. configError mirrors coreHooksPathConfigUncertainReasons (set when a config file was
+// unreadable or malformed for a non-submodule source).
 type uncertainReasonSet struct {
-	configTruncated   bool
 	configError       bool
 	systemDiffers     bool
 	configUnevaluated bool
@@ -2818,15 +2709,11 @@ type uncertainReasonSet struct {
 }
 
 // recognizedHookUncertainReasons returns the selected reasons in the canonical order:
-// config_truncated, config_error, system_differs, config_unevaluated, case_mismatch, stat_failed,
-// executable_unknown.
+// config_error, system_differs, config_unevaluated, case_mismatch, stat_failed, executable_unknown.
 // Only reasons whose flag is set are emitted. addActiveByGitUncertainty dedups preserving first-seen
 // order, so feeding the result in this order yields canonical output.
 func recognizedHookUncertainReasons(s uncertainReasonSet) []string {
 	var reasons []string
-	if s.configTruncated {
-		reasons = append(reasons, activeByGitUncertainConfigTruncated)
-	}
 	if s.configError {
 		reasons = append(reasons, activeByGitUncertainConfigError)
 	}
@@ -2849,12 +2736,11 @@ func recognizedHookUncertainReasons(s uncertainReasonSet) []string {
 }
 
 // uncertainReasonSetFromConfig converts the config-level uncertainty of a recognised hook row into the
-// set: config truncated, config error and system config differs by Git installation. It also sets
+// set: config error and system config differs by Git installation. It also sets
 // config_includes_env_not_evaluated, which every recognised executable or stat-error row carries.
 // The caller then sets the per-row case, stat and executable flags.
 func uncertainReasonSetFromConfig(hpc hooksPathConfig, hookSource string) uncertainReasonSet {
 	return uncertainReasonSet{
-		configTruncated:   hpc.configTruncated && hookSource != hookSourceSubmodule,
 		configError:       hpc.configError && hookSource != hookSourceSubmodule,
 		systemDiffers:     hpc.systemDiffers && hookSource != hookSourceSubmodule,
 		configUnevaluated: true,
@@ -2970,8 +2856,8 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 		hookSource := hookSourceForDirectory(dir, hpc, defaultHooksDir)
 		dirActive := hookDirIsActive(hookSource, hpc, defaultHooksDir)
 		// Config uncertainty marks rows as active_by_git_uncertain. The causes are: a consulted config
-		// file was truncated or had an error, or the Git installations have different system values.
-		// Git config is last-value-wins, so a truncated scan makes the effective path unknown.
+		// file was unreadable or had an error, or the Git installations have different system values.
+		// Git config is last-value-wins, so an unread file makes the effective path unknown.
 		// submodule_hooks do not depend on the parent repository's core.hooksPath uncertainty.
 		configUncertainReasons := coreHooksPathConfigUncertainReasons(hpc, hookSource)
 
@@ -2986,7 +2872,7 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 				"active_by_git": dirActive,
 				"read_error":    err.Error(),
 			}
-			// Mirror the per-file uncertainty decoration: a truncated config makes the effective
+			// Mirror the per-file uncertainty decoration: an unreadable config makes the effective
 			// core.hooksPath unknown, a malformed value makes it unreliable, and even a complete
 			// merge of system+global+repo-local cannot see env / include / worktree overrides.
 			if len(configUncertainReasons) > 0 {
@@ -3169,7 +3055,7 @@ func scanHookDirectories(ctx context.Context, hookDirs []string, workTree string
 			// disk, but env overrides (GIT_CONFIG_*, `-c core.hooksPath=`), include / includeIf, and
 			// per-worktree config.worktree are still not evaluated, any of which could redirect Git
 			// toward this dir (flipping false to true) or away from it (flipping true to false). A
-			// truncated/malformed config adds further uncertainty (configUncertainReasons). Non-hook or
+			// unreadable/malformed config adds further uncertainty (configUncertainReasons). Non-hook or
 			// non-executable files are not flagged because Git never runs them. active_by_git stays a
 			// clean bool.
 			if isRecognizedGitHookName(name) {
@@ -3206,8 +3092,7 @@ type repoRecordContext struct {
 
 // assembleRepoRecord builds the header+detail records for one work tree: a single "repository"
 // summary record FIRST, followed by one "hook" record per inventoried hook (real hooks and
-// placeholder/issue rows alike), each emitted as its own JSONL entry with its own ~1 MiB budget so a
-// hook's full body fits. hb carries the commondir resolution diagnostic from resolveHooksBaseDir: when
+// placeholder/issue rows alike), each emitted as its own JSONL entry. hb carries the commondir resolution diagnostic from resolveHooksBaseDir: when
 // hb.commondirErr is non-nil the commondir file was unreadable/empty or its target could not be
 // validated, and is surfaced as commondir_error (with commondir_common_path when hb.commonPath names the
 // parsed target). eventTime is the repo aggregate (res.maxEvent, else a fallback).
@@ -3284,9 +3169,6 @@ func assembleRepoRecord(rc repoRecordContext, res repoScanResult, eventTime time
 	if hpc.resolved != "" {
 		repoData["core_hooks_path_resolved"] = canonicalOutputPath(hpc.resolved)
 	}
-	if hpc.configTruncated {
-		repoData["core_hooks_path_config_truncated"] = true
-	}
 	if hpc.configError {
 		repoData["core_hooks_path_config_error"] = true
 	}
@@ -3306,9 +3188,6 @@ func assembleRepoRecord(rc repoRecordContext, res repoScanResult, eventTime time
 			}
 			if c.resolved != "" {
 				entry["resolved"] = c.resolved
-			}
-			if c.truncated {
-				entry["config_truncated"] = true
 			}
 			if c.configError {
 				entry["config_error"] = true
@@ -3342,8 +3221,7 @@ func assembleRepoRecord(rc repoRecordContext, res repoScanResult, eventTime time
 // and shared (global/system) hook builders. It clones the hookRecord's data map, sets the record_kind
 // discriminator and discovery_root, merges the caller-supplied extra keys (repo-correlation fields for a
 // per-repo hook; scope/origin for a shared hook), builds the envelope (SourcePath = the hook path,
-// EventTime = the hook's own logical time, Username = the caller-resolved username), and applies the
-// encoded-size guard so the entry stays well under Datadog's 1 MiB per-entry limit.
+// EventTime = the hook's own logical time, Username = the caller-resolved username).
 func buildHookRecordCommon(hostname, discoveryRoot string, hr hookRecord, extra map[string]any, username string) types.Record {
 	data := maps.Clone(hr.data)
 	data["record_kind"] = "hook"
@@ -3354,9 +3232,7 @@ func buildHookRecordCommon(hostname, discoveryRoot string, hr hookRecord, extra 
 	if eventTimeDesc == "" {
 		eventTimeDesc = hookEventDescReal
 	}
-	rec := newGitHooksRecord(hostname, hr.sourcePath, hr.eventTime, eventTimeDesc, username, data)
-	capHookRecordEncodedSize(&rec)
-	return rec
+	return newGitHooksRecord(hostname, hr.sourcePath, hr.eventTime, eventTimeDesc, username, data)
 }
 
 // buildHookRecord assembles one per-repo per-hook types.Record (record_kind "hook") from a hookRecord.
@@ -3373,85 +3249,6 @@ func buildHookRecord(workTree, gitDir, discoveryRoot, hostname string, hr hookRe
 		"git_dir":         gitDir,
 	}
 	return buildHookRecordCommon(hostname, discoveryRoot, hr, extra, username)
-}
-
-// capHookRecordEncodedSize shrinks a per-hook record's content_preview (a hook record key) so
-// the record's JSONLine() encoding stays at or below maxHookRecordEncodedBytes — provably under
-// Datadog's 1 MiB per-entry hard limit even after JSON escaping inflates the body. It estimates the
-// overflow, trims the preview proportionally (rune-wise, re-using the "…" ellipsis), and verifies in a
-// few iterations rather than a 1-rune-at-a-time loop. When trimmed, preview_truncated is set and
-// content_preview_size_capped marks that the cut was due to the entry-size limit (distinct from
-// the 256 KiB read-window truncation). If removing the entire preview is still not enough (should not
-// happen for real hooks), content_preview is dropped and the flags are still set. The sha1 stays
-// full regardless, so evidence integrity is preserved.
-func capHookRecordEncodedSize(rec *types.Record) {
-	encodedLen := func() int {
-		b, err := rec.JSONLine()
-		if err != nil {
-			// A record that cannot be encoded cannot be sized; leave it unmodified and let the
-			// downstream writer surface the marshal error. Log at Warn so the unsizable record is
-			// not a silent gap — the downstream failure would otherwise be the only signal.
-			log.Debug().Str("path", rec.SourcePath).Msg("git_hooks: cannot encode hook record for size check; left untrimmed")
-			return -1
-		}
-		return len(b)
-	}
-
-	n := encodedLen()
-	if n < 0 || n <= maxHookRecordEncodedBytes {
-		return
-	}
-	fileMap := rec.Data
-	preview, _ := fileMap["content_preview"].(string)
-	if preview == "" {
-		return
-	}
-
-	// A hook whose record would exceed the encoded-entry cap has its content_preview trimmed so the
-	// record stays under Datadog's per-entry limit. This is an expected, benign action recorded durably
-	// by the content_preview_size_capped flag on the record, so it is logged at Debug (not Warn). The
-	// full-body sha1 is always retained regardless.
-	log.Debug().Str("path", rec.SourcePath).Int("encoded_bytes", n).Int("cap_bytes", maxHookRecordEncodedBytes).Msg("git_hooks: hook record exceeded encoded-size cap; content_preview trimmed")
-
-	markCapped := func() {
-		fileMap["preview_truncated"] = true
-		fileMap["content_preview_size_capped"] = true
-	}
-
-	runeCount := utf8.RuneCountInString(preview)
-	// Iterate a few times: each pass estimates how many runes must go to absorb the byte overflow
-	// (overflow bytes ≈ runes to drop, an under-estimate since multibyte runes free more than one
-	// byte, so convergence is from above), trims, then re-measures. Bounded to a handful of passes.
-	for range 8 {
-		overflow := n - maxHookRecordEncodedBytes
-		if overflow <= 0 {
-			break
-		}
-		// Drop at least the overflow in runes, plus a small margin for the ellipsis/escaping, but
-		// never more than what remains.
-		drop := overflow + 64
-		keep := max(runeCount-drop, 0)
-		if keep == 0 {
-			// Removing the whole preview: drop the key entirely and mark the cap.
-			delete(fileMap, "content_preview")
-			markCapped()
-			return
-		}
-		trimmed, _ := truncatePreviewRunes(preview, keep)
-		fileMap["content_preview"] = trimmed
-		preview = trimmed
-		runeCount = utf8.RuneCountInString(trimmed) // includes the appended ellipsis rune
-		markCapped()
-		n = encodedLen()
-		if n < 0 || n <= maxHookRecordEncodedBytes {
-			return
-		}
-	}
-	// Fallback: if still over after bounded passes, remove content_preview entirely.
-	if n > maxHookRecordEncodedBytes {
-		delete(fileMap, "content_preview")
-		markCapped()
-	}
 }
 
 // buildRepoRecord gathers the hook inventory for one work tree and returns the header+detail records:
@@ -3830,15 +3627,14 @@ func collectHookDirectories(gitDir string, hpc hooksPathConfig, defaultHooksDir 
 // fi is the fstat of the read descriptor. entryInfo is the lstat of the directory entry; the record
 // keeps it only when the entry is a symbolic link.
 type hookComputedFields struct {
-	fi                os.FileInfo
-	entryInfo         os.FileInfo
-	digest            string
-	isBinary          bool
-	symlinkTarget     string
-	symlinkReadErr    string
-	preview           string
-	shebang           string
-	previewBytesTrunc bool
+	fi             os.FileInfo
+	entryInfo      os.FileInfo
+	digest         string
+	isBinary       bool
+	symlinkTarget  string
+	symlinkReadErr string
+	preview        string
+	shebang        string
 }
 
 // buildHookFileMap assembles the hook map with its nested "file" object from pre-computed fields.
@@ -3894,9 +3690,6 @@ func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOp
 	if cf.isBinary {
 		out["is_binary"] = true
 	}
-	if cf.previewBytesTrunc {
-		out["preview_truncated"] = true
-	}
 	if !cf.isBinary {
 		if cf.preview != "" {
 			out["content_preview"] = cf.preview
@@ -3908,7 +3701,7 @@ func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOp
 	return out
 }
 
-// hookFileToMap reads one hook: full-file streaming SHA-1, preview from the first bytes via TeeReader, passwd cache lookups.
+// hookFileToMap reads one hook: full-file SHA-1 and full body in one pass via TeeReader, passwd cache lookups.
 // The returned bool is the execute bit observed on the open fd (fdExec); callers use it for the emitted
 // executable field and the hooks_executable_count tally so both agree with the opened file, not a pre-open stat.
 func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map[string]any, bool, time.Time, error) {
@@ -3963,33 +3756,28 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map
 	defer hashBufPool.Put(bufp)
 
 	h := sha1.New()
-	// The first maxHookPreviewBytes bytes are captured simultaneously with hashing via TeeReader,
-	// feeding the content_preview/shebang derivation and the is_binary heuristic. Hashing then
-	// continues over the rest of the file with no cap: the sha1 always covers the WHOLE file so it
-	// is matchable against external hashes (threat intel, sha1sum), not a partial digest.
-	var previewScratch bytes.Buffer
-	limitedFirst := io.LimitReader(f, int64(maxHookPreviewBytes))
-	if _, err := io.CopyBuffer(h, io.TeeReader(limitedFirst, &previewScratch), buf); err != nil {
-		return nil, fdExec, logicalTime, fmt.Errorf("git_hooks: read hook %q: %w", hookPath, err)
-	}
-	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+	// The whole file is hashed and captured in one pass via TeeReader. The sha1 covers the whole file,
+	// so it is matchable against external hashes (threat intel, sha1sum). The captured body feeds the
+	// is_binary heuristic and, for a text hook, the full content_preview and shebang.
+	var body bytes.Buffer
+	body.Grow(int(fi.Size()))
+	if _, err := io.CopyBuffer(h, io.TeeReader(f, &body), buf); err != nil {
 		return nil, fdExec, logicalTime, fmt.Errorf("git_hooks: read hook %q: %w", hookPath, err)
 	}
 
-	previewBuf := previewScratch.Bytes()
-	preview, shebang := previewShebangFromBuf(previewBuf)
-	previewBytesTrunc := int64(len(previewBuf)) < fi.Size()
-
+	bodyBytes := body.Bytes()
 	cf := hookComputedFields{
-		fi:                fi,
-		entryInfo:         lfi,
-		digest:            hex.EncodeToString(h.Sum(nil)),
-		isBinary:          bufferLooksBinary(previewBuf),
-		symlinkTarget:     symlinkTarget,
-		symlinkReadErr:    symlinkReadErr,
-		preview:           preview,
-		shebang:           shebang,
-		previewBytesTrunc: previewBytesTrunc,
+		fi:             fi,
+		entryInfo:      lfi,
+		digest:         hex.EncodeToString(h.Sum(nil)),
+		isBinary:       bufferLooksBinary(bodyBytes),
+		symlinkTarget:  symlinkTarget,
+		symlinkReadErr: symlinkReadErr,
+	}
+	// A binary hook keeps only the digest and metadata, so skip the string
+	// copy of its body.
+	if !cf.isBinary {
+		cf.preview, cf.shebang = previewShebangFromBuf(bodyBytes)
 	}
 	return buildHookFileMap(canonicalOutputPath(hookPath), cf, opts, fdExec), fdExec, logicalTime, nil
 }
@@ -4012,8 +3800,6 @@ func previewShebangFromBuf(buf []byte) (preview, shebang string) {
 	if len(firstLine) >= 2 && firstLine[0] == '#' && firstLine[1] == '!' {
 		shebang = strings.TrimSpace(string(firstLine))
 	}
-	// The 256 KiB read window (maxHookPreviewBytes) is the sole bound on the preview length; the
-	// whole captured buffer is the body. Truncation past that window is signalled by preview_truncated.
 	return string(buf), shebang
 }
 
@@ -4028,20 +3814,6 @@ func maxTime(a, b time.Time) time.Time {
 
 func logicalHookTimeFromInfo(fi os.FileInfo) time.Time {
 	return maxTime(fi.ModTime().UTC(), birthTimeFromInfo(fi))
-}
-
-func truncatePreviewRunes(s string, maxRunes int) (out string, truncated bool) {
-	if maxRunes <= 0 {
-		return "", false
-	}
-	n := 0
-	for i := range s {
-		if n >= maxRunes {
-			return s[:i] + "…", true
-		}
-		n++
-	}
-	return s, false
 }
 
 func birthTimeFromInfo(fi os.FileInfo) time.Time {

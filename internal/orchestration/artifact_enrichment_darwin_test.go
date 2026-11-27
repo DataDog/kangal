@@ -1007,6 +1007,24 @@ func TestDecodeBundleExecutableDoesNotRetainPlist(t *testing.T) {
 	}
 }
 
+func TestBundleMetadataReadsLargeInfoPlistWhole(t *testing.T) {
+	// The padding makes Info.plist larger than the old 4 MiB read limit.
+	bundle, executablePath := enrichmentTestAppBundle(t, map[string]any{
+		"CFBundleExecutable": "Example",
+		"Padding":            strings.Repeat("p", 5<<20),
+	})
+	service := newBundleService(2)
+	t.Cleanup(func() { _ = service.Close() })
+
+	result, err := service.Metadata(t.Context(), bundle)
+	if err != nil {
+		t.Fatalf("Metadata() error = %v, want nil for a large Info.plist", err)
+	}
+	if result.ExecutableReference.Path != executablePath {
+		t.Fatalf("Metadata() executable path = %q, want %q", result.ExecutableReference.Path, executablePath)
+	}
+}
+
 func TestBundleMetadataDoesNotCacheOversizedExecutableName(t *testing.T) {
 	bundle, _ := enrichmentTestAppBundle(t, map[string]any{"CFBundleExecutable": "Example"})
 	oversized := strings.Repeat("x", maxCachedBundleResultBytes+1)

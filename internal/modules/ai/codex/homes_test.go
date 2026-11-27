@@ -252,19 +252,23 @@ func TestTranscriptsHomesDirectoryServiceFailuresFallBackToUsersDir(t *testing.T
 	}
 }
 
-func TestTranscriptsHomesTruncatedDirectoryServiceOutputIsAFailure(t *testing.T) {
+func TestTranscriptsHomesLargeDirectoryServiceOutputIsParsedWhole(t *testing.T) {
 	fx := newDiscoveryFixture(t, "")
-	big := filepath.Join(evalTempDir(t), "big")
-	writeFile(t, big, []byte(strings.Repeat("x", maxTranscriptsDsclStdoutBytes+1)))
-	fx.setDscl(t, func(ctx context.Context) *exec.Cmd { return exec.CommandContext(ctx, "/bin/cat", big) })
-	fx.mkHome(t, "other")
+	alice := fx.mkHome(t, "alice")
+	// The second record name makes the output larger than the old 8 MiB
+	// limit.
+	outputFile := filepath.Join(evalTempDir(t), "dscl.plist")
+	writeFile(t, outputFile, []byte(dsclPlist(dsclAccount{names: []string{"alice", strings.Repeat("x", 9<<20)}, uid: "501", homes: []string{alice}})))
+	fx.setDscl(t, func(ctx context.Context) *exec.Cmd { return exec.CommandContext(ctx, "/bin/cat", outputFile) })
 
 	homes, issues := discoverTranscriptsHomes(t.Context())
-	if _, ok := findIssue(issues, "dscl_output_truncated"); !ok {
-		t.Fatalf("issues = %v, want dscl_output_truncated", issues)
+	for _, issue := range issues {
+		if strings.HasPrefix(issue.reason, "dscl_") {
+			t.Fatalf("issues = %v, want no dscl failure", issues)
+		}
 	}
-	if len(homes) != 1 {
-		t.Errorf("homes = %v, want the /Users home", homes)
+	if got := homeNames(homes); !reflect.DeepEqual(got, map[string]string{alice: "alice"}) {
+		t.Errorf("homes = %v, want the dscl home of alice", got)
 	}
 }
 
