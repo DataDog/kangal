@@ -1328,7 +1328,7 @@ func TestNPMStreamAcquisitionCallbackCancellationAndSourceSummary(t *testing.T) 
 	})
 
 	t.Run("provider failure is status", func(t *testing.T) {
-		summary := collection.FilesystemSummary{PrepareError: "prepare failed", WalkError: "walk failed", IssueCount: 1,
+		summary := collection.FilesystemSummary{PrepareError: "prepare failed", WalkError: "walk failed",
 			Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/root", Error: "denied"}}}
 		records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{summary: summary}))
 		if err != nil {
@@ -2417,7 +2417,7 @@ func TestNPMRecordsWalkerExclusions(t *testing.T) {
 	exclusion, _ := collection.FilesystemIssueExclusion(issue, nil)
 	records, err := streamNPMTest(t.Context(), newNPMTestRun(t, &fakeNPMFilesystemHandle{
 		exclusions: []collection.Exclusion{exclusion},
-		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+		summary:    collection.FilesystemSummary{Issues: []collection.FilesystemIssue{issue}},
 	}))
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)

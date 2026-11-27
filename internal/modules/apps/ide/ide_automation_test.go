@@ -787,7 +787,7 @@ func TestIDEAutomationStreamRefusesChangedCandidateBeforeRead(t *testing.T) {
 func TestIDEAutomationStreamProviderFailureSummaryEmitsStatus(t *testing.T) {
 	sourceErr := &collection.FilesystemSourceError{Phase: collection.FilesystemErrorWalk, Path: "/Users", Err: fs.ErrPermission}
 	handle := &fakeIDEFilesystemHandle{
-		summary: collection.FilesystemSummary{WalkError: sourceErr.Error(), IssueCount: 1},
+		summary: collection.FilesystemSummary{WalkError: sourceErr.Error()},
 	}
 	records := streamIDEAutomationTest(t, handle)
 	if err := statustest.Validate(records); err != nil {
@@ -1148,8 +1148,7 @@ func TestIDEFilesystemMetadataIssuesUseOnlyAvailableComparableFields(t *testing.
 
 func TestIDEAutomationStatusIncludesWalkerIssues(t *testing.T) {
 	handle := &fakeIDEFilesystemHandle{summary: collection.FilesystemSummary{
-		IssueCount: 1,
-		Issues:     []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
+		Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
 	}}
 	records := streamIDEAutomationTest(t, handle)
 	status := records[0].Data
@@ -1175,7 +1174,6 @@ func TestIDEAutomationStatusPartialOnlyForWalkerIssues(t *testing.T) {
 		{
 			name: "one coverage issue exists",
 			summary: collection.FilesystemSummary{
-				IssueCount:       1,
 				Issues:           []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
 				SymlinksExcluded: 2000,
 			},
@@ -1238,7 +1236,7 @@ func TestIDEAutomationRecordsWalkerExclusions(t *testing.T) {
 	exclusion, _ := collection.FilesystemIssueExclusion(issue, nil)
 	records := streamIDEAutomationTest(t, &fakeIDEFilesystemHandle{
 		exclusions: []collection.Exclusion{exclusion},
-		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+		summary:    collection.FilesystemSummary{Issues: []collection.FilesystemIssue{issue}},
 	})
 	excluded := 0
 	for _, record := range records {

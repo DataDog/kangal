@@ -132,7 +132,7 @@ The module writes the standard [status record](../output/status-record.md) as it
 This module adds:
 
 - The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
-- `data_vaults_excluded` and `protected_by_macos_excluded`: the directories that macOS protects and that the walker did not enter. Each path has one `excluded_entry` record, counts one time in its counter and in `source_issue_count`, and can be in the `source_issues` sample. They do not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
+- `data_vaults_excluded` and `protected_by_macos_excluded`: the directories that macOS protects and that the walker did not enter. Each path has one `excluded_entry` record, counts one time in its counter and in `source_issue_count`, and is an entry in `source_issues`. They do not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
 - `candidates_count`: candidates that the module inspected. Each candidate gives one `package` record or one `excluded_entry` record. When collection completes, this value is equal to `evidence_emitted` plus `non_directory_slot_entries_excluded`.
 - `evidence_emitted`: `package` records written, partial records included.
 - `packages_emitted`: records with a parsed manifest. Local project manifests and manifests with missing identity fields are included.

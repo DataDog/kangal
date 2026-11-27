@@ -134,7 +134,7 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEConsumers(t *testing.T) {
 			t.Errorf("%s symlinks not followed = %d, want 2", name, result.summary.SymlinksExcluded)
 		}
 		// An excluded symlink is a counter, not an issue.
-		if result.summary.IssueCount != 0 || len(result.summary.Issues) != 0 {
+		if len(result.summary.Issues) != 0 {
 			t.Errorf("%s issue summary = %+v, want no issues", name, result.summary)
 		}
 		if !slices.Equal(result.summary.Roots, []string{root}) {
@@ -985,10 +985,10 @@ func TestFilesystemNPMRootIssuesDoNotMarkIDEConsumerPartial(t *testing.T) {
 	}
 	npm := receiveFilesystemResult(t, npmResult)
 	ide := receiveFilesystemResult(t, ideResult)
-	if npm.summary.IssueCount != 1 || len(npm.summary.Issues) != 1 {
+	if len(npm.summary.Issues) != 1 {
 		t.Errorf("npm issue summary = %+v, want one npm discovery issue", npm.summary)
 	}
-	if ide.summary.IssueCount != 0 || len(ide.summary.Issues) != 0 {
+	if len(ide.summary.Issues) != 0 {
 		t.Errorf("IDE issue summary = %+v, want no npm-specific issue", ide.summary)
 	}
 }
@@ -1310,8 +1310,8 @@ func TestFilesystemWalkEntryErrorsArePartialCoverage(t *testing.T) {
 	if got.err != nil {
 		t.Fatalf("Consume() error = %v", got.err)
 	}
-	if got.summary.IssueCount != 1 || len(got.summary.Issues) != 1 {
-		t.Fatalf("issue summary = %+v, want one retained issue", got.summary)
+	if len(got.summary.Issues) != 1 {
+		t.Fatalf("issue summary = %+v, want one issue", got.summary)
 	}
 	if got.summary.Issues[0].Kind != collection.FilesystemIssueWalk || got.summary.Issues[0].Error != walkIssue.Error() {
 		t.Errorf("walk issue = %+v", got.summary.Issues[0])
@@ -1372,8 +1372,8 @@ func TestFilesystemClassificationFailureMarksUnmatchedDescendingConsumerPartial(
 	if len(got.candidates) != 0 {
 		t.Errorf("candidates = %d, want no IDE artifact match", len(got.candidates))
 	}
-	if got.summary.IssueCount != 1 || len(got.summary.Issues) != 1 {
-		t.Fatalf("issue summary = %+v, want one retained classification issue", got.summary)
+	if len(got.summary.Issues) != 1 {
+		t.Fatalf("issue summary = %+v, want one classification issue", got.summary)
 	}
 	issue := got.summary.Issues[0]
 	if issue.Kind != collection.FilesystemIssueStat || issue.Path != unknownPath || issue.Error != fs.ErrPermission.Error() {
@@ -1432,8 +1432,8 @@ func TestFilesystemClassificationFailureCountsMatchingCandidateOnce(t *testing.T
 	if gotPaths := filesystemCandidatePaths(got.candidates); !slices.Equal(gotPaths, []string{matchPath}) {
 		t.Fatalf("candidate paths = %v, want one partial match %q", gotPaths, matchPath)
 	}
-	if got.summary.IssueCount != 1 || len(got.summary.Issues) != 1 {
-		t.Fatalf("issue summary = %+v, want one retained classification issue", got.summary)
+	if len(got.summary.Issues) != 1 {
+		t.Fatalf("issue summary = %+v, want one classification issue", got.summary)
 	}
 	issue := got.summary.Issues[0]
 	if issue.Kind != collection.FilesystemIssueStat || issue.Path != matchPath {
@@ -1569,7 +1569,7 @@ func TestFilesystemCandidateObservationFailuresAreRouted(t *testing.T) {
 			t.Errorf("issue = %+v, want no issue for an excluded symlink", issue)
 		}
 	}
-	if got.summary.IssueCount != 2 || len(got.summary.Issues) != 2 {
+	if len(got.summary.Issues) != 2 {
 		t.Errorf("issue summary = %+v, want 2 issues, all listed", got.summary)
 	}
 	if got.summary.SymlinksExcluded != 1 {
@@ -2852,7 +2852,7 @@ func TestFilesystemTimelineStreamsEveryCoverageError(t *testing.T) {
 	if len(result.coverageErrors) != 3 {
 		t.Errorf("streamed coverage errors = %d, want 3", len(result.coverageErrors))
 	}
-	if result.summary.IssueCount != 3 || len(result.summary.Issues) != 3 {
+	if len(result.summary.Issues) != 3 {
 		t.Errorf("summary = %+v, want 3 issues, all listed", result.summary)
 	}
 }
@@ -2969,7 +2969,7 @@ func TestFilesystemTimelineStreamsWalkFailureAtObservedBoundary(t *testing.T) {
 	if _, ok := result.coverageErrors[0].Candidate(); ok {
 		t.Error("boundary open failure unexpectedly has a candidate")
 	}
-	if result.summary.IssueCount != 1 || result.summary.MountBoundariesNotDescended != 0 {
+	if len(result.summary.Issues) != 1 || result.summary.MountBoundariesNotDescended != 0 {
 		t.Errorf("summary = %+v, want one issue and no observed boundary count", result.summary)
 	}
 }
@@ -3026,8 +3026,8 @@ func TestFilesystemTimelineDoesNotStreamNarrowInterestDiscoveryFailure(t *testin
 	if len(result.coverageErrors) != 0 {
 		t.Errorf("coverage errors = %+v, want none for an IDE-only discovery failure", result.coverageErrors)
 	}
-	if result.summary.IssueCount != 1 || len(result.summary.Issues) != 1 || result.summary.Issues[0] != discoveryIssue {
-		t.Errorf("summary issues = %+v, want retained IDE discovery issue", result.summary)
+	if len(result.summary.Issues) != 1 || result.summary.Issues[0] != discoveryIssue {
+		t.Errorf("summary issues = %+v, want the IDE discovery issue", result.summary)
 	}
 }
 

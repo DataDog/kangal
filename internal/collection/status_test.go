@@ -251,13 +251,10 @@ func TestStatusPartialDerivation(t *testing.T) {
 		{"source error", func(s *collection.Status) { s.SourceError("profiles", "exit status 1") }, true},
 		{"lossy issue", func(s *collection.Status) { s.Issue(collection.Issue{Kind: "walk", Path: "/x", Error: "e"}) }, true},
 		{"kept issue", func(s *collection.Status) { s.Issue(collection.Issue{Kind: "stderr", Error: "warning"}) }, false},
-		{"filesystem lossy count", func(s *collection.Status) {
-			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 2, SymlinksExcluded: 1})
-		}, true},
 		{"filesystem symlinks only", func(s *collection.Status) {
 			s.AddFilesystemSummary(collection.FilesystemSummary{SymlinksExcluded: 3})
 		}, false},
-		{"filesystem issues without count", func(s *collection.Status) {
+		{"filesystem walk issue", func(s *collection.Status) {
 			s.AddFilesystemSummary(collection.FilesystemSummary{Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/x", Error: "e"}}})
 		}, true},
 		{"unified log stderr only", func(s *collection.Status) {
@@ -671,7 +668,6 @@ func TestStatusAddFilesystemSummary(t *testing.T) {
 		QueueCapacity:                  64,
 		BackpressureEvents:             7,
 		BackpressureDuration:           1500 * time.Millisecond,
-		IssueCount:                     1,
 		Excluded:                       map[string]int{collection.DataVaultCounter: 2},
 		Issues: []collection.FilesystemIssue{
 			{Kind: collection.FilesystemIssueWalk, Path: "/w", Error: "operation not permitted"},
@@ -882,7 +878,7 @@ func TestPartialReasonsCoverEveryDerivedPartial(t *testing.T) {
 		"source error":   func(s *collection.Status) { s.SourceError("x", "y") },
 		"lossy issue":    func(s *collection.Status) { s.Issue(collection.Issue{Kind: "walk"}) },
 		"filesystem issue": func(s *collection.Status) {
-			s.AddFilesystemSummary(collection.FilesystemSummary{IssueCount: 1, Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/x", Error: "e"}}})
+			s.AddFilesystemSummary(collection.FilesystemSummary{Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/x", Error: "e"}}})
 		},
 	}
 	for name, apply := range cases {

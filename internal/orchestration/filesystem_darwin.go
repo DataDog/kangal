@@ -83,7 +83,6 @@ type filesystemConsumerStats struct {
 	symlinksExcluded     int
 	mountBoundaries      int
 	firmlinkDuplicates   int
-	keptEvidenceIssues   int
 	backpressureEvents   int
 	backpressureDuration time.Duration
 	issues               []collection.FilesystemIssue
@@ -1601,7 +1600,6 @@ func (s *filesystemSource) addIssue(
 	// that the walker excluded by design, the consumer gets it as one
 	// exclusion, and Consume counts it when the module does not take it.
 	if collection.IssueKeepsEvidence(string(issue.Kind)) {
-		consumer.stats.keptEvidenceIssues++
 		if exclusion, ok := collection.FilesystemIssueExclusion(issue, candidate); ok {
 			_ = s.sendDelivery(s.ctx, consumer, filesystemDelivery{exclusion: exclusion, excluded: true})
 		}
@@ -1634,11 +1632,9 @@ func (s *filesystemSource) finishConsumers(base collection.FilesystemSummary) {
 		summary.SymlinksExcluded = stats.symlinksExcluded
 		summary.MountBoundariesNotDescended = stats.mountBoundaries
 		summary.FirmlinkDuplicatesNotDescended = stats.firmlinkDuplicates
-		summary.KeptEvidenceIssueCount = stats.keptEvidenceIssues
 		summary.QueueCapacity = cap(consumer.queue)
 		summary.BackpressureEvents = stats.backpressureEvents
 		summary.BackpressureDuration = stats.backpressureDuration
-		summary.IssueCount = len(stats.issues)
 		summary.Issues = slices.Clone(stats.issues)
 		delivery := filesystemDelivery{terminal: true, summary: summary}
 

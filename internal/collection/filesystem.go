@@ -567,10 +567,6 @@ type FilesystemSummary struct {
 	QueueCapacity                  int
 	BackpressureEvents             int
 	BackpressureDuration           time.Duration
-	IssueCount                     int
-	// KeptEvidenceIssueCount counts the issues in IssueCount whose kind
-	// loses no evidence (IssueKeepsEvidence). They do not set partial.
-	KeptEvidenceIssueCount int
 	// Excluded counts, by _excluded counter, the walker exclusions
 	// (FilesystemIssueExclusion) that the module did not take with the
 	// Exclusion callback. AddFilesystemSummary adds them to the counters. An

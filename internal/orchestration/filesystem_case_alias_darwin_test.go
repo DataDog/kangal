@@ -257,7 +257,7 @@ func TestFilesystemTimelineRootNormalizationFailurePreservesOtherConsumers(t *te
 	if paths := filesystemCandidatePaths(ide.candidates); !slices.Equal(paths, []string{file}) {
 		t.Errorf("IDE paths = %v, want %s", paths, file)
 	}
-	if ide.summary.IssueCount != 0 {
+	if len(ide.summary.Issues) != 0 {
 		t.Errorf("IDE inherited timeline failure: %+v", ide.summary)
 	}
 }

@@ -174,8 +174,6 @@ type Status struct {
 
 	issues      []Issue
 	lossyIssues bool
-
-	filesystemLossy bool
 }
 
 // NewStatus returns a Status for one module run. fn is the module's record
@@ -511,11 +509,6 @@ func (s *Status) AddFilesystemSummary(sum FilesystemSummary) {
 	for _, issue := range sum.Issues {
 		s.issueLocked(Issue{Kind: string(issue.Kind), Path: issue.Path, Error: issue.Error})
 	}
-	// An issue that keeps evidence (IssueKeepsEvidence) does not set
-	// partial.
-	if sum.IssueCount > sum.KeptEvidenceIssueCount {
-		s.filesystemLossy = true
-	}
 	if sum.PrepareError != "" {
 		s.sourceErrorLocked("filesystem", "prepare: "+sum.PrepareError)
 	}
@@ -723,7 +716,7 @@ func (s *Status) recordLocked(termination string) types.Record {
 
 func (s *Status) partialLocked(termination string) bool {
 	if termination != TerminationCompleted || len(s.sourceErrors) > 0 || s.lossyIssues ||
-		s.filesystemLossy || s.evidencePartial > 0 {
+		s.evidencePartial > 0 {
 		return true
 	}
 	for key, n := range s.counters {

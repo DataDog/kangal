@@ -1364,12 +1364,11 @@ func TestStatusContractNeighborCache(t *testing.T) {
 	})
 }
 
-// TestNeighborCacheKeepsStderrAboveStatusLimit checks R17: the status keeps
-// the full stderr of each command in a descriptive key, also when the stderr
-// is larger than the status record limit. Stderr that is not valid UTF-8 goes
-// to the _base64 key. Each stderr issue stays in the sample as a short
-// pointer to its key.
-func TestNeighborCacheKeepsStderrAboveStatusLimit(t *testing.T) {
+// TestNeighborCacheKeepsLargeStderr checks R17: the status keeps the full
+// stderr of each command in a descriptive key, also when the stderr is larger
+// than one output line. Stderr that is not valid UTF-8 goes to the _base64
+// key. Each stderr issue in source_issues is a short pointer to its key.
+func TestNeighborCacheKeepsLargeStderr(t *testing.T) {
 	huge := "arp: " + strings.Repeat("a", 1<<20)
 	binary := "ndp: \xff\xfe"
 	m := stubNeighborFull(neighborStub{

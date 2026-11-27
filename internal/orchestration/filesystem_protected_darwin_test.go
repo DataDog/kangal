@@ -118,13 +118,6 @@ func TestFilesystemProtectedDirectoryIsNotACoverageLoss(t *testing.T) {
 				if len(summary.Issues) != 1 || summary.Issues[0].Kind != tc.wantKind || summary.Issues[0].Path != dir || summary.Issues[0].Error != tc.walkErr.Error() {
 					t.Fatalf("%s: issues = %+v, want one %s issue for %q", name, summary.Issues, tc.wantKind, dir)
 				}
-				kept := 0
-				if tc.wantKind != collection.FilesystemIssueWalk {
-					kept = 1
-				}
-				if summary.IssueCount != 1 || summary.KeptEvidenceIssueCount != kept {
-					t.Errorf("%s: summary = %+v, want 1 issue, %d kept", name, summary, kept)
-				}
 			}
 			counter := ""
 			switch tc.wantKind {

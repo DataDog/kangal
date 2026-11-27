@@ -211,7 +211,7 @@ func TestGitHooksStreamPreservesRepositoryObservationAndSourceStatus(t *testing.
 	summary := collection.FilesystemSummary{
 		Roots: []string{root}, SourceEntries: 9, SourceDirectories: 4, RoutedCandidates: 1,
 		PrunedDirectories: 2, QueueCapacity: 64, BackpressureEvents: 1, BackpressureDuration: 2 * time.Millisecond,
-		IssueCount: 1, Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueStat, Path: gitDir, Error: "bulk observation warning"}},
+		Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueStat, Path: gitDir, Error: "bulk observation warning"}},
 	}
 	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{
 		candidates: []collection.FilesystemCandidate{candidate}, summary: summary,
@@ -3384,7 +3384,6 @@ func useSearchRoots(t *testing.T, roots ...string) {
 		root = filepath.Clean(root)
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
-				summary.IssueCount++
 				summary.Issues = append(summary.Issues, collection.FilesystemIssue{
 					Kind: collection.FilesystemIssueWalk, Path: path, Error: walkErr.Error(),
 				})
@@ -4977,7 +4976,7 @@ func TestGitHooksRecordsWalkerExclusions(t *testing.T) {
 	exclusion, _ := collection.FilesystemIssueExclusion(issue, nil)
 	run := newGitHooksTestRunWithHandle(t, &fakeGitHooksFilesystemHandle{
 		exclusions: []collection.Exclusion{exclusion},
-		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+		summary:    collection.FilesystemSummary{Issues: []collection.FilesystemIssue{issue}},
 	})
 	var records []types.Record
 	if err := (gitHooksModule{}).Stream(t.Context(), run, func(record types.Record) error {

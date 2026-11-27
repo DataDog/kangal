@@ -594,7 +594,6 @@ func TestFilesystemSummaryCloneOwnsSlices(t *testing.T) {
 		QueueCapacity:                  64,
 		BackpressureEvents:             5,
 		BackpressureDuration:           2 * time.Second,
-		IssueCount:                     1,
 		PrepareError:                   "prepare",
 		WalkError:                      "walk",
 	}

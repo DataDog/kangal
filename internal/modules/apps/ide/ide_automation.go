@@ -143,7 +143,7 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 		Int("read_errors", stats.readErrors).
 		Int("content_unparsed_count", stats.contentUnparsed).
 		Int("integrity_errors", stats.integrityIssueCount).
-		Int("source_issue_count", summary.IssueCount).
+		Int("source_issue_count", len(summary.Issues)).
 		Int("backpressure_events", summary.BackpressureEvents).
 		Msg("ide_automation: collection complete")
 	return finishIDEAutomation(ctx, st, stats, nil)

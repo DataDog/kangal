@@ -106,8 +106,8 @@ func commandFailed(ctx context.Context, err error) bool {
 }
 
 // keepCommandStderr writes the full stderr of one command to the status key
-// stderrKey (R17). The size guard of the status does not drop this key: the
-// output writer splits a status record above the limit into chunks. Stderr
+// stderrKey (R17). The output writer splits a status record that is larger
+// than one output line into chunks without loss. Stderr
 // that is not valid UTF-8 goes to stderrKey + "_base64". The stderr issue is
 // a short pointer to the key: its error text gives the stderr size and the
 // key name, and not a second copy of the stderr.

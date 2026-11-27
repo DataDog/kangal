@@ -378,7 +378,10 @@ func TestFilesystemTimelineStreamsCoverageErrorsWithOptionalObservation(t *testi
 				t.Fatalf("records before delivery %d = %d, want %d; stream buffered an earlier item", index, len(emitted), index)
 			}
 		},
-		summary: collection.FilesystemSummary{IssueCount: 2},
+		summary: collection.FilesystemSummary{Issues: []collection.FilesystemIssue{
+			{Kind: collection.FilesystemIssueStat, Path: candidate.Path(), Error: "metadata was partial"},
+			{Kind: collection.FilesystemIssueWalk, Path: "/unreadable", Error: "permission denied"},
+		}},
 	}
 	run := newTimelineTestRun(t, handle)
 	err := module{}.Stream(t.Context(), run, func(record types.Record) error {
