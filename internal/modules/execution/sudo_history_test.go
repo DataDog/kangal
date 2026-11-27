@@ -34,7 +34,7 @@ func sudoEntryItem(t *testing.T, message string) collection.UnifiedLogItem {
 		"timestamp":        "2026-10-05 13:50:12.000000+0000",
 		"eventMessage":     message,
 		"processImagePath": "/usr/bin/sudo",
-	}, []byte(`{"timestamp":"2026-10-05 13:50:12.000000+0000","eventType":"logEvent","process":"sudo","eventMessage":"`+message+`"}`), "", collection.UnifiedLogRawEvidence{})
+	}, []byte(`{"timestamp":"2026-10-05 13:50:12.000000+0000","eventType":"logEvent","process":"sudo","eventMessage":"`+message+`"}`), "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem: %v", err)
 	}
@@ -43,7 +43,7 @@ func sudoEntryItem(t *testing.T, message string) collection.UnifiedLogItem {
 
 func sudoMalformedItem(t *testing.T) collection.UnifiedLogItem {
 	t.Helper()
-	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, []byte("not-json"), "invalid character 'o' looking for beginning of value", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, []byte("not-json"), "invalid character 'o' looking for beginning of value")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem malformed: %v", err)
 	}
@@ -416,7 +416,7 @@ func sudoProcessItem(t *testing.T, message string, pid int, at time.Time) collec
 	if err != nil {
 		t.Fatalf("marshal fixture entry: %v", err)
 	}
-	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, fields, raw, "", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, fields, raw, "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem: %v", err)
 	}
@@ -984,7 +984,7 @@ func TestSudoHeldNoticeOutlivesProviderBuffer(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	buffer := slices.Clone(original)
-	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, fields, buffer, "", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, fields, buffer, "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem: %v", err)
 	}
@@ -1164,7 +1164,7 @@ func TestSudoHistoryStreamFailsWithoutUnifiedLogHandle(t *testing.T) {
 func TestSudoTrailerEmitsNoRecord(t *testing.T) {
 	trailer, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemTrailer,
 		map[string]any{"count": json.Number("1"), "finished": json.Number("1")},
-		[]byte(`{"count":1,"finished":1}`), "", collection.UnifiedLogRawEvidence{})
+		[]byte(`{"count":1,"finished":1}`), "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem(trailer) error = %v", err)
 	}
@@ -1196,26 +1196,23 @@ func TestSudoTrailerEmitsNoRecord(t *testing.T) {
 func TestSudoRawEvidence(t *testing.T) {
 	wantSHA1 := func(b []byte) string { sum := sha1.Sum(b); return hex.EncodeToString(sum[:]) }
 	invalid := []byte{'o', 'k', 0xff, 0xfe}
-	prefix := []byte("{\"eventMessage\":\"cut")
+	large := []byte("{\"eventMessage\":\"" + strings.Repeat("x", 9<<20))
 	tests := []struct {
 		name string
 		kind collection.UnifiedLogItemKind
 		raw  []byte
-		info collection.UnifiedLogRawEvidence
 		want map[string]any
-		// absent keys: the old names and the keys the case must not carry.
+		// absent keys: the removed name and the keys the case must not carry.
 		absent []string
 	}{
 		{name: "complete line", kind: collection.UnifiedLogItemMalformed, raw: []byte("not-json"),
 			want: map[string]any{"raw_line": "not-json", "raw_line_base64": "bm90LWpzb24=",
 				"raw_line_sha1": wantSHA1([]byte("not-json")), "raw_line_original_length": 8},
-			absent: []string{"raw_line_truncated", "raw_line_retained_length", "raw_line_original_sha1"}},
-		{name: "truncated provider line", kind: collection.UnifiedLogItemMalformed, raw: prefix,
-			info: collection.UnifiedLogRawEvidence{Truncated: true, OriginalLength: 9 << 20, OriginalSHA1: "0123456789abcdef0123456789abcdef01234567"},
-			want: map[string]any{"raw_line": string(prefix), "raw_line_base64": base64.StdEncoding.EncodeToString(prefix),
-				"raw_line_truncated": true, "raw_line_original_length": 9 << 20,
-				"raw_line_sha1": "0123456789abcdef0123456789abcdef01234567"},
-			absent: []string{"raw_line_retained_length", "raw_line_original_sha1"}},
+			absent: []string{"raw_line_truncated"}},
+		{name: "large line kept whole", kind: collection.UnifiedLogItemMalformed, raw: large,
+			want: map[string]any{"raw_line": string(large), "raw_line_base64": base64.StdEncoding.EncodeToString(large),
+				"raw_line_original_length": len(large), "raw_line_sha1": wantSHA1(large)},
+			absent: []string{"raw_line_truncated"}},
 		{name: "invalid UTF-8", kind: collection.UnifiedLogItemMalformed, raw: invalid,
 			want: map[string]any{"raw_line_base64": base64.StdEncoding.EncodeToString(invalid),
 				"raw_line_sha1": wantSHA1(invalid), "raw_line_original_length": len(invalid)},
@@ -1223,19 +1220,19 @@ func TestSudoRawEvidence(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			item, err := collection.NewUnifiedLogItem(tt.kind, nil, tt.raw, "bad line", tt.info)
+			item, err := collection.NewUnifiedLogItem(tt.kind, nil, tt.raw, "bad line")
 			if err != nil {
-				t.Fatalf("NewUnifiedLogItem(%q) error = %v", tt.raw, err)
+				t.Fatalf("NewUnifiedLogItem(%d bytes) error = %v", len(tt.raw), err)
 			}
 			got := sudoRawEvidence(item)
 			for key, want := range tt.want {
 				if got[key] != want {
-					t.Errorf("sudoRawEvidence(%q) %s = %v, want %v", tt.raw, key, got[key], want)
+					t.Errorf("sudoRawEvidence(%d bytes) %s differs from the whole line", len(tt.raw), key)
 				}
 			}
 			for _, key := range tt.absent {
 				if _, ok := got[key]; ok {
-					t.Errorf("sudoRawEvidence(%q) %s present, want absent", tt.raw, key)
+					t.Errorf("sudoRawEvidence(%d bytes) %s present, want absent", len(tt.raw), key)
 				}
 			}
 		})
@@ -1244,7 +1241,7 @@ func TestSudoRawEvidence(t *testing.T) {
 
 func sudoGapItem(t *testing.T) collection.UnifiedLogItem {
 	t.Helper()
-	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemGap, nil, nil, "", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemGap, nil, nil, "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem gap: %v", err)
 	}
@@ -1716,7 +1713,7 @@ func TestSudoUnverifiedImageMarked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, fields, raw, "", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, fields, raw, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1841,9 +1838,8 @@ func TestSudoNoticeHugeActingUserKeptWhole(t *testing.T) {
 	}
 }
 
-// An orphan continuation line is not reassembled, so its acting user is
-// bounded only by the provider line limit; a 2 MiB user stays whole in the
-// envelope.
+// An orphan continuation line is not reassembled; a 2 MiB acting user stays
+// whole in the envelope.
 func TestSudoOrphanContinuationHugeActingUserKeptWhole(t *testing.T) {
 	start := time.Date(2026, 10, 5, 13, 50, 12, 0, time.UTC)
 	user := strings.Repeat("a", 2<<20)
@@ -2444,8 +2440,10 @@ func TestSudoHistoryLifecycle(t *testing.T) {
 		}
 		statuses := sudoRecords(records, "collection_status")
 		if len(statuses) != 1 || statuses[0].Data["sudo_malformed_emitted"] != 1 ||
-			statuses[0].Data["sudo_malformed_truncated_skipped"] != 0 || statuses[0].Data["partial"] != false {
+			statuses[0].Data["partial"] != false {
 			t.Errorf("status malformed counter = %v", statuses)
+		} else if _, ok := statuses[0].Data["sudo_malformed_truncated_skipped"]; ok {
+			t.Error("status has sudo_malformed_truncated_skipped, want absent")
 		}
 	})
 

@@ -189,25 +189,22 @@ func sudoHasDotDot(path string) bool {
 // sudoHistoryStats carries the counters and retained source metadata emitted
 // on the terminal status record.
 type sudoHistoryStats struct {
-	sudoRouted    int // routed source lines; gap controls are not counted
-	sudoEmitted   int
-	sudoMalformed int // malformed lines with the complete raw line
-	// sudoMalformedTruncated counts malformed lines that keep only a
-	// prefix of the raw line.
-	sudoMalformedTruncated int
-	sudoUnparseable        int // parse errors; the record keeps the raw message
-	sudoGaps               int // gap controls: undecodable lines the provider withheld
-	sudoNotices            int
-	sudoExits              int
-	sudoContinuations      int
-	sudoOrphans            int
-	sudoReassembled        int
-	sudoPendingBound       int
-	logQuery               collection.UnifiedLogQuery
-	logQuerySet            bool
-	logSummary             collection.UnifiedLogSummary
-	logSummarySet          bool
-	sourceErrors           map[string]string // source name -> error text of a source without a collection_error record
+	sudoRouted        int // routed source lines; gap controls are not counted
+	sudoEmitted       int
+	sudoMalformed     int // malformed lines with the complete raw line
+	sudoUnparseable   int // parse errors; the record keeps the raw message
+	sudoGaps          int // gap controls: undecodable lines the provider withheld
+	sudoNotices       int
+	sudoExits         int
+	sudoContinuations int
+	sudoOrphans       int
+	sudoReassembled   int
+	sudoPendingBound  int
+	logQuery          collection.UnifiedLogQuery
+	logQuerySet       bool
+	logSummary        collection.UnifiedLogSummary
+	logSummarySet     bool
+	sourceErrors      map[string]string // source name -> error text of a source without a collection_error record
 }
 
 // noteSourceError records one failed source in the status record's
@@ -316,18 +313,17 @@ func (sudoHistoryModule) finalize(ctx context.Context, st *collection.Status, st
 // keeps the record under the output limit.
 func addSudoHistoryStatus(st *collection.Status, stats *sudoHistoryStats) {
 	for counter, n := range map[string]int{
-		"sudo_routed_count":                stats.sudoRouted,
-		"sudo_commands_emitted":            stats.sudoEmitted,
-		"sudo_malformed_emitted":           stats.sudoMalformed,
-		"sudo_malformed_truncated_skipped": stats.sudoMalformedTruncated,
-		"sudo_unparsed_count":              stats.sudoUnparseable,
-		"sudo_gap_errors":                  stats.sudoGaps,
-		"sudo_notices_emitted":             stats.sudoNotices,
-		"sudo_exits_emitted":               stats.sudoExits,
-		"sudo_attached_count":              stats.sudoContinuations,
-		"sudo_orphaned_count":              stats.sudoOrphans,
-		"sudo_reassembled_count":           stats.sudoReassembled,
-		"sudo_pending_bound_count":         stats.sudoPendingBound,
+		"sudo_routed_count":        stats.sudoRouted,
+		"sudo_commands_emitted":    stats.sudoEmitted,
+		"sudo_malformed_emitted":   stats.sudoMalformed,
+		"sudo_unparsed_count":      stats.sudoUnparseable,
+		"sudo_gap_errors":          stats.sudoGaps,
+		"sudo_notices_emitted":     stats.sudoNotices,
+		"sudo_exits_emitted":       stats.sudoExits,
+		"sudo_attached_count":      stats.sudoContinuations,
+		"sudo_orphaned_count":      stats.sudoOrphans,
+		"sudo_reassembled_count":   stats.sudoReassembled,
+		"sudo_pending_bound_count": stats.sudoPendingBound,
 	} {
 		st.Add(counter, n)
 	}
@@ -712,20 +708,14 @@ func (c *sudoLogConsumer) corroboratesExit(key, command string) bool {
 }
 
 // emitMalformed emits a source line the provider could not decode. The
-// record keeps the raw line, so it is not partial evidence (R4). Only a line
-// that the provider cut to a prefix is partial.
+// record keeps the whole raw line, so it is not partial evidence (R4).
 func (c *sudoLogConsumer) emitMalformed(item collection.UnifiedLogItem) error {
 	log.Debug().Str("source", "unified_log").Msg("sudo_history: a sudo log line is malformed, so the module emits its raw line")
 	data := map[string]any{
 		"evidence_kind": "sudo_log_line",
 		"parse_error":   item.ParseError(),
 	}
-	if item.RawEvidence().Truncated {
-		c.stats.sudoMalformedTruncated++
-		data["evidence_partial"] = true
-	} else {
-		c.stats.sudoMalformed++
-	}
+	c.stats.sudoMalformed++
 	maps.Copy(data, sudoRawEvidence(item))
 	rec := newSudoRecord(c.collectedAt, c.collectedAt,
 		"collection_time (malformed unified log line)", sudoRecordSourcePath, c.snapshot.Hostname(), "",
@@ -761,8 +751,8 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 		usage.applyExitTrailer()
 	}
 
-	// The complete decoded object and bounded raw evidence are retained so
-	// no source field or over-limit provenance is lost.
+	// The complete decoded object and the whole raw line are retained so
+	// no source field is lost.
 	data := map[string]any{
 		"evidence_kind": "sudo_command",
 		"acting_user":   usage.actingUser,
@@ -838,12 +828,8 @@ func (c *sudoLogConsumer) emitNotice(line sudoLine, message string, p *sudoPendi
 	if parseErr != "" {
 		// Present but unparseable: emit the record with the parse error and
 		// the complete message; never drop it. The record keeps the raw
-		// message, so the parse error alone does not make the evidence
-		// partial (R4). A cut raw line does.
+		// message, so the parse error does not make the evidence partial (R4).
 		log.Debug().Str("source", "unified_log").Str("parse_error", parseErr).Msg("sudo_history: the module cannot parse a sudo notice, so it emits the raw message with the parse error")
-		if truncated, _ := line.raw["raw_line_truncated"].(bool); truncated {
-			data["evidence_partial"] = true
-		}
 		data["parse_error"] = parseErr
 		if p != nil && p.fragments > 1 {
 			data["reassembled_message"] = message
@@ -965,20 +951,13 @@ func sudoFragmentBudget(actingUser string, continuation bool) int {
 	return sudoSyslogMaxLen - prefix - len(actingUser)
 }
 
-// sudoRawEvidence keeps the provider's raw line per OUT-6 while the item is
-// valid: the retained bytes (the complete line, or the provider's prefix when
-// it cut the line), with the complete line's length and SHA-1.
+// sudoRawEvidence keeps the provider's whole raw line per OUT-6 while the
+// item is valid, with the line's length and SHA-1.
 func sudoRawEvidence(item collection.UnifiedLogItem) map[string]any {
 	raw := item.Raw()
 	data := map[string]any{"raw_line_base64": base64.StdEncoding.EncodeToString(raw)}
 	if utf8.Valid(raw) {
 		data["raw_line"] = string(raw)
-	}
-	if info := item.RawEvidence(); info.Truncated {
-		data["raw_line_truncated"] = true
-		data["raw_line_original_length"] = info.OriginalLength
-		data["raw_line_sha1"] = info.OriginalSHA1
-		return data
 	}
 	data["raw_line_original_length"] = len(raw)
 	data["raw_line_sha1"] = sudoSHA1Hex(raw)

@@ -95,7 +95,7 @@ func unifiedLogItems(t *testing.T, stdout string) []collection.UnifiedLogItem {
 		} else if isStreamTrailer(fields) {
 			kind = collection.UnifiedLogItemTrailer
 		}
-		item, err := collection.NewUnifiedLogItem(kind, fields, raw, parseError, collection.UnifiedLogRawEvidence{})
+		item, err := collection.NewUnifiedLogItem(kind, fields, raw, parseError)
 		if err != nil {
 			t.Fatalf("NewUnifiedLogItem(): %v", err)
 		}
@@ -276,9 +276,6 @@ this is not json
 	if got := status.Data["malformed_emitted"]; got != 1 {
 		t.Errorf("status malformed_emitted = %v, want 1", got)
 	}
-	if got := status.Data["malformed_truncated_skipped"]; got != 0 {
-		t.Errorf("status malformed_truncated_skipped = %v, want 0", got)
-	}
 	if got := status.Data["partial"]; got != false {
 		t.Errorf("status partial = %v, want false: the raw line is kept", got)
 	}
@@ -312,72 +309,34 @@ this is not json
 	}
 }
 
-func TestStreamTruncatedMalformedLinePreservesBoundedEvidence(t *testing.T) {
-	const (
-		retained       = "bounded prefix"
-		originalLength = 128
-		originalSHA1   = "0123456789abcdef0123456789abcdef01234567"
-	)
-	item, err := collection.NewUnifiedLogItem(
-		collection.UnifiedLogItemMalformed,
-		nil,
-		[]byte(retained),
-		"line exceeds the shared parser limit",
-		collection.UnifiedLogRawEvidence{
-			Truncated:      true,
-			OriginalLength: originalLength,
-			OriginalSHA1:   originalSHA1,
-		},
-	)
-	if err != nil {
-		t.Fatalf("NewUnifiedLogItem() error = %v, want nil", err)
-	}
-	handle := &fakeUnifiedLogHandle{
-		query: collection.UnifiedLogQuery{Scope: collection.UnifiedLogInterestAll, Invocation: testInvocation},
-		items: []collection.UnifiedLogItem{item},
-		summary: collection.UnifiedLogSummary{
-			SourceLines:     1,
-			SourceMalformed: 1,
-			RoutedLines:     1,
-			RoutedMalformed: 1,
-		},
-	}
-
+func TestStreamLargeMalformedLineKeptWhole(t *testing.T) {
+	// A 9 MiB line is larger than any former provider limit. The raw
+	// record keeps every byte, and the status is complete.
+	line := "x" + strings.Repeat("y", 9<<20)
+	handle := fakeHandle(t, line+"\n", "", collection.UnifiedLogSummary{})
 	status, entries := splitRecords(t, collectWith(t, handle))
 	if len(entries) != 1 {
 		t.Fatalf("entry records = %d, want 1", len(entries))
 	}
 	data := entries[0].Data
-	if got := data["raw_line"]; got != retained {
-		t.Errorf("raw_line = %q, want %q", got, retained)
+	encoded, _ := data["raw_line_b64"].(string)
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || string(decoded) != line {
+		t.Errorf("raw_line_b64 decodes to %d bytes (err %v), want the whole %d-byte line", len(decoded), err, len(line))
 	}
-	if got := data["raw_line_truncated"]; got != true {
-		t.Errorf("raw_line_truncated = %v, want true", got)
+	if data["raw_line"] != line {
+		t.Error("raw_line is not the whole line")
 	}
-	if got := data["raw_line_cap"]; got != len(retained) {
-		t.Errorf("raw_line_cap = %v, want %d", got, len(retained))
+	for _, key := range []string{"raw_line_truncated", "raw_line_cap", "raw_original_length", "raw_original_sha1", "evidence_partial"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("raw record has %s, want absent", key)
+		}
 	}
-	if got := data["raw_original_length"]; got != originalLength {
-		t.Errorf("raw_original_length = %v, want %d", got, originalLength)
+	if _, ok := status.Data["malformed_truncated_skipped"]; ok {
+		t.Error("status has malformed_truncated_skipped, want absent")
 	}
-	if got := data["raw_original_sha1"]; got != originalSHA1 {
-		t.Errorf("raw_original_sha1 = %v, want %q", got, originalSHA1)
-	}
-	if got := data["evidence_partial"]; got != true {
-		t.Errorf("evidence_partial = %v, want true: only a prefix is kept", got)
-	}
-	// Only a prefix of the line is kept, so evidence is missing (R4).
-	if got := status.Data["malformed_truncated_skipped"]; got != 1 {
-		t.Errorf("status malformed_truncated_skipped = %v, want 1", got)
-	}
-	if got := status.Data["malformed_emitted"]; got != 0 {
-		t.Errorf("status malformed_emitted = %v, want 0", got)
-	}
-	if got := status.Data["evidence_partial_emitted"]; got != 1 {
-		t.Errorf("status evidence_partial_emitted = %v, want 1", got)
-	}
-	if got := status.Data["partial"]; got != true {
-		t.Errorf("status partial = %v, want true", got)
+	if status.Data["malformed_emitted"] != 1 || status.Data["partial"] != false {
+		t.Errorf("status malformed_emitted/partial = %v/%v, want 1/false", status.Data["malformed_emitted"], status.Data["partial"])
 	}
 }
 

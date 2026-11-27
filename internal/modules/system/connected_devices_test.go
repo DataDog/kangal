@@ -128,8 +128,6 @@ func collectConnectedDevices(t *testing.T, ctx context.Context, m connectedDevic
 	return records, err
 }
 
-const testMaxUnifiedLogLineBytes = 8 << 20
-
 func unifiedLogFixture(t *testing.T, scope collection.UnifiedLogInterest, ndjson string, terminal collection.UnifiedLogSummary, terminalErr error) *fakeUnifiedLogHandle {
 	t.Helper()
 	handle := &fakeUnifiedLogHandle{
@@ -148,26 +146,9 @@ func unifiedLogFixture(t *testing.T, scope collection.UnifiedLogInterest, ndjson
 		}
 		handle.summary.SourceLines++
 		handle.summary.RoutedLines++
-		if len(raw) > testMaxUnifiedLogLineBytes {
-			retained := raw[:testMaxUnifiedLogLineBytes]
-			rawInfo := collection.UnifiedLogRawEvidence{
-				Truncated:      true,
-				OriginalLength: len(raw),
-				OriginalSHA1:   sha1Hex(raw),
-			}
-			item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, retained, "line exceeds test cap", rawInfo)
-			if err != nil {
-				t.Fatalf("NewUnifiedLogItem malformed: %v", err)
-			}
-			handle.items = append(handle.items, item)
-			handle.summary.SourceMalformed++
-			handle.summary.RoutedMalformed++
-			continue
-		}
-
 		entry, err := decodeJSONObject(raw)
 		if err != nil {
-			item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error(), collection.UnifiedLogRawEvidence{})
+			item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error())
 			if itemErr != nil {
 				t.Fatalf("NewUnifiedLogItem malformed: %v", itemErr)
 			}
@@ -190,7 +171,7 @@ func unifiedLogFixture(t *testing.T, scope collection.UnifiedLogInterest, ndjson
 			handle.summary.SourceEntries++
 			handle.summary.RoutedEntries++
 		}
-		item, itemErr := collection.NewUnifiedLogItem(kind, entry, raw, "", collection.UnifiedLogRawEvidence{})
+		item, itemErr := collection.NewUnifiedLogItem(kind, entry, raw, "")
 		if itemErr != nil {
 			t.Fatalf("NewUnifiedLogItem %s: %v", kind, itemErr)
 		}
@@ -384,21 +365,23 @@ func TestConnectedDevicesCollect(t *testing.T) {
 	}
 	assertClassification(t, status[0].Data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
 	for k, want := range map[string]int{
-		"displays_emitted":            1,
-		"display_adapters_emitted":    1,
-		"display_history_emitted":     0,
-		"audio_emitted":               1,
-		"audio_excluded":              2,
-		"thunderbolt_emitted":         1,
-		"usb_emitted":                 1,
-		"lines_read_count":            0,
-		"events_returned_count":       0,
-		"malformed_emitted":           0,
-		"malformed_truncated_skipped": 0,
+		"displays_emitted":         1,
+		"display_adapters_emitted": 1,
+		"display_history_emitted":  0,
+		"audio_emitted":            1,
+		"audio_excluded":           2,
+		"thunderbolt_emitted":      1,
+		"usb_emitted":              1,
+		"lines_read_count":         0,
+		"events_returned_count":    0,
+		"malformed_emitted":        0,
 	} {
 		if got := status[0].Data[k]; got != want {
 			t.Errorf("status %s = %v, want %d", k, got, want)
 		}
+	}
+	if _, ok := status[0].Data["malformed_truncated_skipped"]; ok {
+		t.Error("status has malformed_truncated_skipped, want absent")
 	}
 	if status[0].Data["device_log_filter_version"] != deviceLogFilterVersion {
 		t.Errorf("status device_log_filter_version = %v, want %s", status[0].Data["device_log_filter_version"], deviceLogFilterVersion)
@@ -700,8 +683,8 @@ func TestConnectedDevicesMalformedEntryLargeRawIsWhole(t *testing.T) {
 	if raw["oversized"] != huge || recs[0].Data["evidence_partial"] != nil {
 		t.Fatalf("malformed_entry raw kept whole/evidence_partial = %v/%v, want true/absent", raw["oversized"] == huge, recs[0].Data["evidence_partial"])
 	}
-	if stats.malformedEmitted != 1 || stats.malformedTruncated != 0 {
-		t.Fatalf("malformedEmitted/malformedTruncated = %d/%d, want 1/0", stats.malformedEmitted, stats.malformedTruncated)
+	if stats.malformedEmitted != 1 {
+		t.Fatalf("malformedEmitted = %d, want 1", stats.malformedEmitted)
 	}
 }
 
@@ -996,7 +979,7 @@ func TestConnectedDevicesJSONDecoderPreservesLargeNumbers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decodeJSONObject: %v", err)
 	}
-	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, entry, raw, "", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemEntry, entry, raw, "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem: %v", err)
 	}
@@ -1156,7 +1139,7 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 	if len(cdRecordsByKind(recs, "display_history_display")) == 0 {
 		t.Fatal("valid display-history siblings should still emit despite malformed entries")
 	}
-	if got := stats.malformedEmitted + stats.malformedTruncated; got != len(contexts) {
+	if got := stats.malformedEmitted; got != len(contexts) {
 		t.Fatalf("malformed entries = %d, want %d", got, len(contexts))
 	}
 }
@@ -2072,9 +2055,11 @@ func TestConnectedDevicesDeviceLogLargeEventIsWhole(t *testing.T) {
 	}
 }
 
-func TestConnectedDevicesDeviceLogOverCapLineContinues(t *testing.T) {
+// A malformed log line larger than any former provider limit is kept whole,
+// and the next line still emits.
+func TestConnectedDevicesDeviceLogLargeMalformedLineKeptWhole(t *testing.T) {
 	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
-	huge := strings.Repeat("x", testMaxUnifiedLogLineBytes+1024)
+	huge := strings.Repeat("x", 9<<20)
 	valid := `{"timestamp":"2026-06-30 12:00:00.000000-0700","eventType":"logEvent","eventMessage":"USB device connected","subsystem":"com.apple.iokit"}`
 	handle := unifiedLogFixture(t, collection.UnifiedLogInterestConnectedDevices, huge+"\n"+valid, collection.UnifiedLogSummary{}, nil)
 
@@ -2087,30 +2072,23 @@ func TestConnectedDevicesDeviceLogOverCapLineContinues(t *testing.T) {
 		t.Fatalf("malformed_entry = %d, want 1", len(malformed))
 	}
 	data := malformed[0].Data
-	if data["raw_truncated"] != true || data["evidence_partial"] != true {
-		t.Fatalf("over-cap malformed line missing truncation metadata: %v", data)
-	}
 	if data["raw_original_length"] != len(huge) || data["raw_sha1"] != sha1Hex([]byte(huge)) {
-		t.Fatalf("over-cap malformed line missing full-line length/hash: %v", data)
+		t.Fatalf("large malformed line length/hash = %v/%v, want %d/%s", data["raw_original_length"], data["raw_sha1"], len(huge), sha1Hex([]byte(huge)))
 	}
-	retained := []byte(huge)[:testMaxUnifiedLogLineBytes]
-	if data["raw_prefix_sha1"] != sha1Hex(retained) {
-		t.Fatalf("raw_prefix_sha1 = %v, want hash of retained prefix", data["raw_prefix_sha1"])
+	if data["raw"] != huge || data["raw_base64"] != base64.StdEncoding.EncodeToString([]byte(huge)) {
+		t.Fatal("raw/raw_base64 do not hold the whole line")
 	}
-	for _, old := range []string{"raw_line_truncated", "raw_line_cap", "raw_original_sha1"} {
-		if _, ok := data[old]; ok {
-			t.Fatalf("obsolete key %s present", old)
+	for _, key := range []string{"evidence_partial", "raw_truncated", "raw_prefix_sha1"} {
+		if _, ok := data[key]; ok {
+			t.Fatalf("large malformed line has %s, want absent", key)
 		}
-	}
-	if data["raw_base64"] != base64.StdEncoding.EncodeToString(retained) {
-		t.Fatal("raw_base64 is not the retained prefix")
 	}
 	if _, ok := malformed[0].Data["device_log_source_combined"]; ok {
 		t.Fatal("focused-query malformed line must not be marked as combined")
 	}
 	events := cdRecordsByKind(recs, "device_log_event")
 	if len(events) != 1 {
-		t.Fatalf("device_log_event = %d, want 1 after over-cap line", len(events))
+		t.Fatalf("device_log_event = %d, want 1 after the large line", len(events))
 	}
 
 }
@@ -2573,18 +2551,16 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal oversized device-log event: %v", err)
 	}
-	// A line that the provider cut yields one record with evidence_partial:
-	// true and nothing else fails, so that record alone must make the run
-	// partial. A malformed line that keeps its complete raw bytes and an
-	// oversized event that is emitted whole are not partial (R4).
+	// A malformed line keeps its complete raw bytes and an oversized event is
+	// emitted whole, so neither is partial (R4), whatever its size.
+	largeLine := strings.Repeat("x", 9<<20)
 	for _, tc := range []struct {
-		name        string
-		line        string
-		wantRaw     string // a malformed line whose raw bytes must stay in its record
-		wantPartial bool
+		name    string
+		line    string
+		wantRaw string // a malformed line whose raw bytes must stay in its record
 	}{
-		{name: "truncated log line", line: strings.Repeat("x", testMaxUnifiedLogLineBytes+1), wantPartial: true},
-		{name: "undecodable log line below cap", line: `{"eventMessage":`, wantRaw: `{"eventMessage":`},
+		{name: "large undecodable log line", line: largeLine, wantRaw: largeLine},
+		{name: "undecodable log line", line: `{"eventMessage":`, wantRaw: `{"eventMessage":`},
 		{name: "oversized device-log event", line: string(oversizedEvent)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2596,17 +2572,13 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 			if tc.wantRaw != "" {
 				malformed := cdRecordsByKind(recs, "malformed_entry")
 				if len(malformed) != 1 || malformed[0].Data["raw"] != tc.wantRaw || malformed[0].Data["evidence_partial"] != nil {
-					t.Fatalf("malformed_entry = %v, want one record keeping the raw line without evidence_partial", malformed)
+					t.Fatalf("malformed_entry = %d records, want one record keeping the raw line without evidence_partial", len(malformed))
 				}
 			}
 			status := cdStatus(t, recs)
-			wantCount := 0
-			if tc.wantPartial {
-				wantCount = 1
-			}
-			if status.Data["termination"] != "completed" || status.Data["partial"] != tc.wantPartial || status.Data["evidence_partial_emitted"] != wantCount {
-				t.Errorf("termination/partial/evidence_partial_emitted = %v/%v/%v, want completed/%v/%d",
-					status.Data["termination"], status.Data["partial"], status.Data["evidence_partial_emitted"], tc.wantPartial, wantCount)
+			if status.Data["termination"] != "completed" || status.Data["partial"] != false || status.Data["evidence_partial_emitted"] != 0 {
+				t.Errorf("termination/partial/evidence_partial_emitted = %v/%v/%v, want completed/false/0",
+					status.Data["termination"], status.Data["partial"], status.Data["evidence_partial_emitted"])
 			}
 			if err := statustest.Validate(recs); err != nil {
 				t.Errorf("Validate: %v", err)

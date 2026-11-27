@@ -22,11 +22,6 @@ func (*testUnifiedLogHandle) Consume(ctx context.Context, _ func(UnifiedLogItem)
 
 func TestNewUnifiedLogItemValidation(t *testing.T) {
 	validFields := map[string]any{"timestamp": "2026-08-27T12:00:00Z"}
-	validRawInfo := UnifiedLogRawEvidence{
-		Truncated:      true,
-		OriginalLength: 128,
-		OriginalSHA1:   strings.Repeat("a", 40),
-	}
 
 	tests := []struct {
 		name       string
@@ -34,7 +29,6 @@ func TestNewUnifiedLogItemValidation(t *testing.T) {
 		fields     map[string]any
 		raw        []byte
 		parseError string
-		rawInfo    UnifiedLogRawEvidence
 		wantErr    string
 	}{
 		{
@@ -74,39 +68,6 @@ func TestNewUnifiedLogItemValidation(t *testing.T) {
 			wantErr:    "malformed Unified Log item must not contain decoded fields",
 		},
 		{
-			name:       "truncated length not larger than retained data",
-			kind:       UnifiedLogItemMalformed,
-			raw:        []byte("prefix"),
-			parseError: "line too large",
-			rawInfo: UnifiedLogRawEvidence{
-				Truncated:      true,
-				OriginalLength: len("prefix"),
-				OriginalSHA1:   strings.Repeat("a", 40),
-			},
-			wantErr: "must exceed retained length",
-		},
-		{
-			name:       "truncated without SHA-1",
-			kind:       UnifiedLogItemMalformed,
-			raw:        []byte("prefix"),
-			parseError: "line too large",
-			rawInfo: UnifiedLogRawEvidence{
-				Truncated:      true,
-				OriginalLength: 128,
-			},
-			wantErr: "truncated Unified Log item requires original SHA-1",
-		},
-		{
-			name:       "complete item with truncation metadata",
-			kind:       UnifiedLogItemMalformed,
-			raw:        []byte("bad"),
-			parseError: "unexpected token",
-			rawInfo: UnifiedLogRawEvidence{
-				OriginalLength: 3,
-			},
-			wantErr: "complete Unified Log item must not contain truncation metadata",
-		},
-		{
 			name:   "valid entry",
 			kind:   UnifiedLogItemEntry,
 			fields: validFields,
@@ -121,13 +82,6 @@ func TestNewUnifiedLogItemValidation(t *testing.T) {
 			kind:       UnifiedLogItemMalformed,
 			raw:        []byte("bad"),
 			parseError: "unexpected token",
-		},
-		{
-			name:       "valid bounded malformed item",
-			kind:       UnifiedLogItemMalformed,
-			raw:        []byte("prefix"),
-			parseError: "line too large",
-			rawInfo:    validRawInfo,
 		},
 		{
 			name:    "kind after gap",
@@ -168,23 +122,11 @@ func TestNewUnifiedLogItemValidation(t *testing.T) {
 			parseError: "unexpected token",
 			wantErr:    "gap Unified Log item must not carry a payload",
 		},
-		{
-			name:    "gap with truncation metadata",
-			kind:    UnifiedLogItemGap,
-			rawInfo: validRawInfo,
-			wantErr: "gap Unified Log item must not carry a payload",
-		},
-		{
-			name:    "gap with original length only",
-			kind:    UnifiedLogItemGap,
-			rawInfo: UnifiedLogRawEvidence{OriginalLength: 3},
-			wantErr: "gap Unified Log item must not carry a payload",
-		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			item, err := NewUnifiedLogItem(tt.kind, tt.fields, tt.raw, tt.parseError, tt.rawInfo)
+			item, err := NewUnifiedLogItem(tt.kind, tt.fields, tt.raw, tt.parseError)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("NewUnifiedLogItem() error = %v, want text %q", err, tt.wantErr)
@@ -202,9 +144,6 @@ func TestNewUnifiedLogItemValidation(t *testing.T) {
 			}
 			if string(item.Raw()) != string(tt.raw) || (item.Fields() == nil) != (tt.fields == nil) {
 				t.Errorf("Raw() = %q, Fields() = %v, want raw %q and fields %v", item.Raw(), item.Fields(), tt.raw, tt.fields)
-			}
-			if item.RawEvidence() != tt.rawInfo {
-				t.Errorf("RawEvidence() = %+v, want %+v", item.RawEvidence(), tt.rawInfo)
 			}
 		})
 	}
@@ -238,7 +177,7 @@ func TestUnifiedLogItemFieldsReturnsIndependentTopLevelMap(t *testing.T) {
 		"message": "original",
 		"nested":  map[string]any{"shared": true},
 	}
-	item, err := NewUnifiedLogItem(UnifiedLogItemEntry, fields, []byte(`{"message":"original"}`), "", UnifiedLogRawEvidence{})
+	item, err := NewUnifiedLogItem(UnifiedLogItemEntry, fields, []byte(`{"message":"original"}`), "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem() error = %v, want nil", err)
 	}

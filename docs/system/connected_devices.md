@@ -78,7 +78,7 @@ One focused-query summary.
 
 ### `malformed_entry`
 
-A source value has an unexpected shape. The record keeps the complete value and does not set `partial`. Only a log line that the Unified Log provider cut has `evidence_partial: true`. `event_time` is the collection time, also for a display-history value.
+A source value has an unexpected shape. The record keeps the complete value and does not set `partial`. `event_time` is the collection time, also for a display-history value.
 
 ### `source_evidence`
 
@@ -115,7 +115,7 @@ This module adds:
 
 - the live and history counts: `displays_emitted`, `display_adapters_emitted`, `display_history_emitted`, `audio_emitted`, `audio_excluded`, `audio_excluded_by_scope`, `thunderbolt_emitted`, `usb_emitted` and `display_history_homes_excluded`
 - the retained-log counts: `device_log_events_emitted`, `lines_read_count`, `events_returned_count`, `events_excluded` and `trailers_emitted`
-- the malformed counts: `malformed_emitted` and `malformed_truncated_skipped`
+- the malformed count: `malformed_emitted`
 - `device_log_filter_version`, `device_log_source_combined` and `note`
 - `system_profiler_stderr`: a map from each `system_profiler` data type to the full stderr of its run. Kangal keeps the stderr on success and on failure. When the stderr is not valid UTF-8, the bytes are in `system_profiler_stderr_base64`.
 - `ioreg_stderr`: the full stderr of the `ioreg` run, on success and on failure. When the stderr is not valid UTF-8, the bytes are in `ioreg_stderr_base64`.
@@ -140,7 +140,7 @@ The Field reference below describes the fields that this module adds.
   `device_log_stream_trailer`. A broad shared trailer is source-global and is
   not emitted as a focused device trailer.
 - The module emits each record whole. The output writer splits a record that is too large for one line. See [large output records](../guide/output.md#large-output-records).
-- A malformed log line keeps its retained bytes in `raw_base64`, with its original length and SHA-1.
+- A malformed log line keeps the whole line in `raw_base64`, with `raw_original_length` and `raw_sha1`.
 - A `source_evidence` record keeps the whole raw output in `raw_b64`, with `raw_length` and `raw_sha1`.
 
 **Collection scope**
@@ -843,13 +843,11 @@ Full decoded log entry or focused trailer. Source keys are kept verbatim.
 - The module emits a focused-query line that it cannot decode as `malformed_entry`.
   It contains **data.context**, **data.got_type**, **data.parse_error**,
   **data.raw_base64**, **data.raw_original_length**, and **data.raw_sha1**. It
-  also contains **data.raw** when the bytes are valid UTF-8. A line over the
-  provider limit also contains **data.evidence_partial**, **data.raw_truncated**
-  and **data.raw_prefix_sha1**. Its **data.raw_original_length** and
-  **data.raw_sha1** then describe the whole line. On a combined query, the line
-  reaches this module and carries **data.device_log_source_combined**. A broad malformed line cannot be
-  classified as device evidence, so the provider counts it in
-  the status key `unroutable_malformed` instead of routing it to this module.
+  also contains **data.raw** when the bytes are valid UTF-8. The record keeps
+  the whole line. On a combined query, the line reaches this module and carries
+  **data.device_log_source_combined**. A broad malformed line cannot be
+  classified as device evidence, so the provider counts it in the status key
+  `unroutable_malformed` instead of routing it to this module.
 - **`device_log_stream_trailer`** — keeps the focused `log show` summary
   object, including `reported_count`, when only the connected-device Unified Log
   interest selected the command. A shared broad trailer is not a device count.
@@ -992,29 +990,17 @@ Malformed log line only. Byte length of the complete line.
 
 SHA-1 of the full raw error payload, or of the complete malformed log line.
 
-### `data.raw_prefix_sha1`
-
-**Source:** Device source observation or Kangal derivation
-
-Malformed log line only, with `raw_truncated`. SHA-1 of the retained prefix. The provider kept only this prefix.
-
 ### `data.raw_base64`
 
 **Source:** Device source observation or Kangal derivation
 
-Malformed log line only. The retained line bytes.
+Malformed log line only. All the line bytes.
 
 ### `data.evidence_partial`
 
 **Source:** Derived — set when the record does not keep all of its evidence
 
-Included only when true. The record does not keep all of its evidence. A malformed log line that the Unified Log provider cut has it, with `raw_truncated`. A display-history `source_evidence` record of a failed read also has it. Such a record sets the status `partial` to `true`.
-
-### `data.raw_truncated`
-
-**Source:** Device source observation or Kangal derivation
-
-Included only when true: a malformed log line that the Unified Log provider cut.
+Included only when true. The record does not keep all of its evidence. Only a display-history `source_evidence` record of a failed read has it. Such a record sets the status `partial` to `true`.
 
 ### `data.displays_emitted`
 
@@ -1093,12 +1079,6 @@ Status only. Always included. Focused summary trailers emitted as `device_log_st
 **Source:** Device source observation or Kangal derivation
 
 Status only. Always included. `malformed_entry` records that keep the complete raw value or line. It does not set `partial`.
-
-### `data.malformed_truncated_skipped`
-
-**Source:** Device source observation or Kangal derivation
-
-Status only. Always included. `malformed_entry` records of a log line that the Unified Log provider cut. A value above 0 sets `partial`.
 
 ### `data.device_log_filter_version`
 

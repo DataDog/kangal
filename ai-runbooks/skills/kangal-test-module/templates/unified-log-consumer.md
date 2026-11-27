@@ -75,7 +75,7 @@ The golden values are computed outside the module. Imports: `bytes`,
 func TestExampleStreamKeepsMalformedUnifiedLogItem(t *testing.T) {
 	const line = `{"eventMessage":` // a cut-off JSON line
 	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, []byte(line),
-		"unexpected end of JSON input", collection.UnifiedLogRawEvidence{})
+		"unexpected end of JSON input")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem(malformed %q) error = %v", line, err)
 	}
@@ -108,10 +108,8 @@ func TestExampleStreamKeepsMalformedUnifiedLogItem(t *testing.T) {
 			t.Errorf("Stream(malformed %q) status %s = %v, want %v", line, key, got, want)
 		}
 	}
-	for _, key := range []string{"raw_line_truncated", "evidence_partial"} { // OUT-7: the complete line is kept
-		if _, ok := recs[0].Data[key]; ok {
-			t.Errorf("Stream(malformed %q) %s present, want absent", line, key)
-		}
+	if _, ok := recs[0].Data["evidence_partial"]; ok { // OUT-7: the complete line is kept
+		t.Errorf("Stream(malformed %q) evidence_partial present, want absent", line)
 	}
 }
 
@@ -132,7 +130,7 @@ func TestExampleStreamKeepsLargeUnifiedLogLineWhole(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			raw := tt.raw
-			item, err := collection.NewUnifiedLogItem(tt.kind, tt.fields, raw, tt.pe, collection.UnifiedLogRawEvidence{})
+			item, err := collection.NewUnifiedLogItem(tt.kind, tt.fields, raw, tt.pe)
 			if err != nil {
 				t.Fatalf("NewUnifiedLogItem(%d-byte line) error = %v", len(raw), err)
 			}
@@ -189,7 +187,7 @@ func TestExampleStreamKeepsLargeUnifiedLogLineWhole(t *testing.T) {
 
 ```go
 func TestExampleStreamGapControlEmitsNoRecord(t *testing.T) {
-	gap, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemGap, nil, nil, "", collection.UnifiedLogRawEvidence{})
+	gap, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemGap, nil, nil, "")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem(gap) error = %v", err)
 	}

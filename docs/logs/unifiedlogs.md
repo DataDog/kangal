@@ -4,7 +4,7 @@
 **Evidence type**: Unified Logging System (`.tracev3` via `/usr/bin/log`)<br>
 **Default paths**: `/var/db/diagnostics` (with format/string data in `/var/db/uuidtext`)<br>
 **Source code**: `internal/modules/logs/unifiedlogs.go`<br>
-**Last updated**: 2026-11-22
+**Last updated**: 2026-11-27
 
 !!! warning "Large output"
     `fsevents`, `unifiedlogs` and `filesystem_timeline` can write tens of GB.
@@ -21,7 +21,7 @@ The Unified Logging System keeps messages selected by applications and macOS. It
 
 Kangal reads retained entries through `log show` and keeps every decoded source field. A shared query can also supply Connected Devices. The query ends at the first whole second at or after the collection snapshot; this can include less than one second after the snapshot.
 
-For a source line larger than 8 MiB, Kangal keeps bounded raw evidence. It does not keep the full line. The query has no provider-specific timeout. A slow consumer can delay it; source and output failures can prevent full delivery.
+Kangal reads each source line whole, with no size limit. The query has no provider-specific timeout. A slow consumer can delay it; source and output failures can prevent full delivery.
 
 ## Record kinds
 
@@ -29,7 +29,7 @@ Every record carries `data.record_kind`. Consumers filter on it.
 
 ### `log_entry`
 
-One unified-log entry with all fields from `log show`. A line that does not parse as a JSON object also produces a `log_entry` with bounded raw evidence and `parse_error`.
+One unified-log entry with all fields from `log show`. A line that does not parse as a JSON object also produces a `log_entry` with the whole raw line and `parse_error`.
 
 ### `stream_trailer`
 
@@ -47,7 +47,6 @@ The last record of the run uses the standard fields of the [status record](../ou
 - `lines_read_count`: source items, including blank and malformed lines.
 - `entries_emitted`: `log_entry` records written for decoded entries. This count does not include malformed lines, although their records also use `log_entry`.
 - `malformed_emitted`: malformed source lines that Kangal kept in full. Each one has a `log_entry` record with `raw_line`, `raw_line_b64` and `parse_error`. No evidence is missing, so this count does not set `partial`.
-- `malformed_truncated_skipped`: malformed source lines that are larger than the retention limit. Each one has a `log_entry` record that keeps only a prefix, with `raw_line_truncated: true` and `evidence_partial: true`. Evidence is missing, so a value above zero sets `partial`.
 - `timestamp_unparsed_count`: decoded entries without a usable timestamp. The original value stays in `data.timestamp`, so this count does not set `partial`.
 - `trailers_emitted`: `stream_trailer` records written.
 - `note`: a sentence that tells you what to do when the run collected zero entries because the stream or the log store was not available.
@@ -245,46 +244,15 @@ Present only on a `log_entry` whose NDJSON line could not be parsed. Holds a bes
 
 **Source:** Derived — captured on parse failure
 
-Base64 encoding of the retained raw bytes of an unparseable NDJSON line. It is
-lossless when `raw_line_truncated` is absent.
-
-### `data.raw_line_truncated`
-
-**Source:** Derived — bounded source line
-
-True when a source line is larger than 8 MiB. Its raw byte field contains only a prefix.
-
-### `data.raw_line_cap`
-
-**Source:** Derived — bounded source line
-
-Captured prefix length in bytes. The production provider keeps 8 MiB for an oversized line.
-
-### `data.raw_original_length`
-
-**Source:** Derived — bounded source line
-
-Full oversized source-line length in bytes, including the bytes not kept in the record.
-
-### `data.raw_original_sha1`
-
-**Source:** Derived — bounded source line
-
-SHA-1 of the full oversized source line, not only its captured prefix.
-
-### `data.evidence_partial`
-
-**Source:** Derived — bounded source line
-
-True when the record keeps only a prefix of the source line. Present only together with `raw_line_truncated`.
+Base64 encoding of all the raw bytes of an unparseable NDJSON line. It is
+lossless.
 
 ### `data.parse_error`
 
 **Source:** Derived
 
-Why the source line could not become a decoded item. This is a JSON decode error
-for invalid NDJSON, or a retention-limit error for an over-limit line. It pairs
-with `raw_line` and `raw_line_b64`.
+Why the source line could not become a decoded item. This is the JSON decode
+error for invalid NDJSON. It pairs with `raw_line` and `raw_line_b64`.
 
 ### `data.finished`
 
@@ -380,7 +348,6 @@ The matching `collection_status` record for the run:
     "lines_read_count": 8621,
     "entries_emitted": 8620,
     "malformed_emitted": 0,
-    "malformed_truncated_skipped": 0,
     "timestamp_unparsed_count": 0,
     "trailers_emitted": 1,
     "invocation": "/usr/bin/log show --style ndjson --info --debug --end 2026-06-11 09:34:27+0000",
