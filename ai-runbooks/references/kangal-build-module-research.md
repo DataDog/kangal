@@ -276,20 +276,19 @@ FIELD vocabulary in `kangal-module-conventions.md`.
 
 - Record kinds (OUT-3): <every `record_kind`, including `collection_status`,
   `collection_error` (OUT-7, with each source), `excluded_entry` (OUT-4, with
-  each reason) and `evidence_chunk` (OUT-6) when used>
+  each reason). The output writer, not the module, writes `evidence_chunk`
+  records for a large record (BOUNDS)>
 - Status-record counters (OUT-4): <the `kangal-implement-module` template's
   counters unless the module removes them; for a per-user module the ACQ-6
   counters; for a shared-source consumer, OUT-4's walker or Unified Log key
   set; plus its own, each with a FIELD counter suffix>
 - Timestamps (OUT-8): <each source timestamp with its epoch and unit>
 - Enums and bitfields (OUT-8): <each raw code with its `_label` source, or none>
-- Oversize content: <each value or artifact that can exceed a BOUNDS limit and
-  its handling (OUT-5, OUT-6; an artifact file is read whole, BOUNDS no read
-  limit), with the keys it
-  emits (for a Unified Log consumer the template's `raw_line*`, `entry_*`,
-  `evidence_chunked`, `evidence_id` and chunk keys), or none>
+- Large content: none. Each value, artifact file and record is kept whole
+  with no limit; the output writer splits a large record with no loss
+  (BOUNDS, OUT-5, OUT-6).
 - Subprocess tools (ACQ-5, pitfalls B5/B6): <each absolute tool path, BOUNDS
-  timeout and invocation count, or none>
+  timeout, invocation count and worker count, or none>
 - Users and homes (ACQ-6): <not per-user, or per-user (with the ACQ-6 status
   keys above and its `shared_home` and `home_without_account` issue kinds)
   plus every `dscl` attribute beyond the ACQ-6 defaults>
@@ -362,7 +361,8 @@ FIELD vocabulary in `kangal-module-conventions.md`.
 | threat | how it applies to this artifact | mitigation in the selected strategy | accepted residual (decision ID) |
 |--------|----------------------------------|-------------------------------------|----------------------------------|
 
-- Limits (from BOUNDS in `kangal-module-conventions.md`):
+- Limits (permitted kinds only, from BOUNDS in `kangal-module-conventions.md`;
+  no limit on evidence):
 
 | limit | value | policy value or exception | reason for an exception |
 |-------|-------|---------------------------|-------------------------|

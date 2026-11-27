@@ -51,12 +51,15 @@ deviations that new code must not reuse:
   `decodePlist` in `common.go`; use ACQ-2);
 - npm's output shape: manifest keys mirrored at the top level of its data
   records and `manifest_raw` with an encoding key (use FIELD and OUT-6), and
-  its 1,024-entry parent-name cache (a limit outside BOUNDS; a new module
-  takes its limits from BOUNDS or records an exception);
+  its 1,024-entry parent-name cache (a new module follows BOUNDS);
 - `filesystem_timeline`'s `coverage_error` records for terminal provider
   phases (use OUT-7's provider-failure rule);
 - the per-root `source_status` data records of the `system` plugin-bundle
-  modules: data records, not a second status record (OUT-4).
+  modules: data records, not a second status record (OUT-4);
+- module-written chunk records in `execution/process.go`,
+  `execution/shell_history.go`, `network/wireless.go`,
+  `system/connected_devices.go`, and `system/plugin_records.go` with its
+  callers (emit each record whole; the output writer splits it, BOUNDS).
 
 ## FIELD: field naming
 
@@ -79,16 +82,14 @@ vocabulary so the same meaning always has the same name:
 | `_sha1` | SHA-1 of the complete original value | `content_sha1` |
 | `_prefix_sha1` | SHA-1 of a retained prefix only | `content_prefix_sha1` |
 | `_original_length` | Length in bytes of the complete source value | `content_original_length` |
-| `_encoded_length` | Length in bytes of the JSON encoding of a decoded structure omitted for size (BOUNDS) | `entry_encoded_length` |
 | `_truncated` | `true` when the value was cut; present only when it was | `content_truncated` |
 | `_error` | A failure while acquiring or decoding this item, as text (OUT-2's out-of-range `<name>_error` is a value error, not a `<stage>_error`) | `read_error`, `parse_error` |
 | `_count` | A neutral number of items; it never shows missing evidence (OUT-4) | `grant_count`, `unparsed_count` |
 | `_emitted` / `_errors` / `_skipped` / `_excluded` | Status counters; OUT-4 gives the meaning of each | `records_emitted` |
 | `source_errors` | The one non-counter `_errors` key: a map from source name to error text, in the status record | `source_errors` |
 | `_label` | A human-readable decoding of the raw code kept in `<name>` | `auth_value_label` |
-| `_chunk_index` / `_chunk_count` | Position and total of an OUT-6 chunk | `content_chunk_index` |
 | `_values` | Per-leaf details for stand-in values inside a source container, keyed by JSON Pointer (see below) | `manifest_values` |
-| `evidence_partial` | `true` when this record's evidence is incomplete (OUT-5, OUT-7); present only when it is `true`. With OUT-6's `evidence_chunked` and `evidence_id`, the only `evidence_` keys on a data record | `evidence_partial` |
+| `evidence_partial` | `true` when this record's evidence is incomplete (OUT-5, OUT-7); present only when it is `true`. The only `evidence_` key that a module writes (the output writer writes `evidence_chunked` and `evidence_id` on its `evidence_manifest` and `evidence_chunk` records, BOUNDS) | `evidence_partial` |
 
 Rules:
 
@@ -197,8 +198,10 @@ section.
 Write a failed source with `st.Fail` (OUT-7) and a path excluded by design
 with `st.Excluded`. End every exit path in `return st.Finish(ctx, err)`. Do
 not write a stats type, an emit helper or a finalise helper. The helper
-writes the standard fields and the status time, derives `partial`, and keeps
-the issue sample (`collection.MaxStatusIssues`, BOUNDS) and the size guard.
+writes the standard fields and the status time, derives `partial`, and owns
+the issue list. A module does not limit or trim the issue list. The helper
+still keeps at most `collection.MaxStatusIssues` entries and then sets
+`source_issues_truncated`: an existing cap (BOUNDS).
 `statustest`, the registry contract test
 (`internal/registry/status_contract_darwin_test.go`), CHK-7 and CHK-8 catch a
 missing, extra or hand-built status record, a banned key and a counter with
@@ -215,7 +218,7 @@ The helper cannot make these decisions:
   |---|---|---|
   | `_emitted` | Records of one kind written | No |
   | `_errors` | Things that failed | Above 0 |
-  | `_skipped` | Evidence left out by a limit or a condition | Above 0 |
+  | `_skipped` | Evidence left out by a condition | Above 0 |
   | `_excluded` | Things absent or out of scope by design | No |
   | `_count` | A neutral count | No |
 
@@ -224,8 +227,7 @@ The helper cannot make these decisions:
   ACQ-6 account or entry that is not a home, a routed item that the
   specification leaves out, or a path that exists but is out of scope
   (`st.Excluded(counter, path, reason)`, with a short sentence as `reason`).
-  Use `_skipped` when a limit or a condition leaves out evidence in scope
-  (BOUNDS).
+  Use `_skipped` when a condition leaves out evidence in scope.
 - Add every counter at 0 at the start of the run, so a clean run shows its
   zeros.
 - **Evidence kept is not partial.** `partial` means "some evidence is
@@ -233,8 +235,6 @@ The helper cannot make these decisions:
   - an item not decoded whose raw bytes a record keeps in full (OUT-7);
   - a failed enrichment (OUT-7);
   - an out-of-range or NaN/±Inf value whose raw form is kept (OUT-2);
-  - a decoded structure omitted for size while the bytes are chunked
-    (BOUNDS);
   - an issue of a kind in `collection.IssueKeepsEvidence`;
   - a scope boundary of the shared filesystem provider
     (`pruned_directories`, `symlinks_excluded`,
@@ -253,15 +253,18 @@ The helper cannot make these decisions:
 - On CLI interrupt the status may not reach output; a provider may skip its
   summary on cancellation, but the module still attempts its own.
 
-### OUT-5 Bounded values
+### OUT-5 Whole values
 
-When a value is capped (BOUNDS), keep the bounded part and add:
+Emit each value whole. Do not cap, cut or preview a value (BOUNDS). The
+output writer splits a large record with no loss (`writeRecordLines` in
+`internal/output/record_chunks.go`). Do not add a record-size check or your
+own chunking.
 
-- `<field>_truncated: true`, and `evidence_partial: true` on the record
-  (FIELD);
-- `<field>_original_length`;
-- `<field>_sha1` over the complete original. When only a prefix could be
-  hashed, use `<field>_prefix_sha1`. Never label a prefix hash as the whole.
+Until a change removes an existing cap (BOUNDS), a value that the cap cuts
+keeps these keys: `<field>_truncated: true` and `evidence_partial: true` on
+the record (FIELD), `<field>_original_length`, and `<field>_sha1` over the
+complete original. When only a prefix could be hashed, it uses
+`<field>_prefix_sha1`. Never label a prefix hash as the whole.
 
 Use SHA-1 for evidence identity, matching the shared SHA-1 service.
 
@@ -272,15 +275,9 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   `<field>_original_length`. When the bytes are valid UTF-8 text, also add the
   printable `<field>`; this is the only second encoding allowed.
 - Do not add `hex`, `value` or a nested object.
-- Oversized content is chunked, never cut silently:
-  - each chunk record has `record_kind: "evidence_chunk"` and carries
-    `evidence_chunked: true`, `evidence_id`, `<field>_chunk_index` and
-    `<field>_chunk_count`;
-  - chunks follow the chunk size in BOUNDS;
-  - the parent keeps the complete length and SHA-1, the same `evidence_id`,
-    and `evidence_chunked: true`;
-  - chunk size counts raw bytes before base64; only `<field>_base64` is
-    chunked, and the printable `<field>` is omitted from a chunked value.
+- Emit raw bytes whole, in one record. Do not cut or chunk them. The output
+  writer splits a large record with no loss into one `evidence_manifest`
+  record and linked `evidence_chunk` records (BOUNDS).
 
 ### OUT-7 Errors as evidence
 
@@ -321,8 +318,8 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   `enrichment`. Never use `_errors`, `_skipped` or `evidence_partial` for it.
 - Never drop bytes that Kangal read. A decode failure keeps the raw bytes on
   the item record (`<field>_base64`, `<field>_sha1`,
-  `<field>_original_length`, `parse_error`), chunked only above the encoded
-  record size (OUT-6). `safefile.AddUnparsedBytes` writes these keys.
+  `<field>_original_length`, `parse_error`), whole (OUT-6).
+  `safefile.AddUnparsedBytes` writes these keys.
 - Keep captured command output and stderr in full, on success and on
   failure: `<tool>_output` and `<tool>_stderr`, or `Failure.Fields`, base64
   when not valid UTF-8. Per-line `stderr` issues do not replace them.
@@ -366,119 +363,66 @@ Shared providers own theirs in the orchestration contract's
 and [Unified Log](kangal-collection-orchestration/unified-log.md#unified-log-streaming)
 files.
 
-Choose limits from this table at the specification gate. A module that needs
-a different value records it as a named exception with its reason in the
-specification. Inside a fix, a new kind of limit (one with no row below) or
-a value other than its row's is a user decision: a specification exception, or
-a row in the fix ledger's "Decisions" table when there is no specification.
-Never add one silently.
+**Do not limit evidence (user rule).** Evidence is all that a module
+collects: artifact files, records, values, items, nested structures and
+subprocess output. Do not put a size, count or depth limit on evidence:
 
-**No read limit on an artifact file (user rule).** An artifact file is the
-evidence itself: a plist, a manifest, a history file, a database, or any
-other file that the module parses or keeps as evidence. Read and decode an
-artifact file whole, with no read limit and no parse limit:
+- Read and decode an artifact file whole. A large file that decodes is not
+  partial.
+- Keep all subprocess stdout and stderr (OUT-7).
+- Emit each record whole. The output writer splits a large record with no
+  loss: `writeRecordLines` in `internal/output/record_chunks.go` writes one
+  `evidence_manifest` record and linked `evidence_chunk` records
+  ([large output records](../../docs/guide/output.md#large-output-records)).
+  Do not add a record-size check, a preview or your own chunking.
+- A large or planted file is not a reason for a limit. Keep the evidence
+  whole.
 
-- Record size is never a reason to cap a read. The output writer splits an
-  oversized record into linked chunk records (OUT-6,
-  `internal/output/record_chunks.go`).
-- A large or planted file is not a reason to cap a read. Keep the evidence
-  whole. A large file that decodes is not partial.
-- Limits stay only for data that is not evidence: diagnostic excerpts,
-  previews, retained command output and stderr, and scans of external or
-  attached volumes (for example the approved FSEvents gzip diagnostic case).
-- A new read cap or parse cap on an artifact file is a B7 finding.
+**Permitted limits.** A limit on evidence is never permitted. Any other limit
+outside this list needs a user decision (below). These limits are permitted,
+and each one keeps all evidence:
 
-**Known capped readers (follow-ups).** These readers still cap an artifact
-file. Each one is a known follow-up, not a finding to raise again. Until a fix
-moves a reader to the rule, the reader keeps its documented over-limit
-handling (the legacy over-limit bullet below):
-
-- `system`: `decodePlist` and `readRegularFileInfo` (`maxPlistFileBytes`,
-  8 MiB) and its callers, `btm_login_items` (same limit), `tcc_grants`
-  (`tccMaxComponentBytes`), `login_hooks` (`plistDecodeMaxBytes` and the
-  256 KiB plist, target and filedata limits), `at_jobs` (job file and output
-  spool), `emond`, `tal_apps_relaunch`, `shell_startup_files` (startup file
-  and ZDOTDIR resolution), `connected_devices` (`maxDisplayHistoryBytes`);
-- `browser`: Safari plists (`maxPlistFileBytes`), Chrome extension manifests
-  (`maxManifestFileBytes`), Chrome notification preferences
-  (`maxPrefsFileSize`, also used by the Chrome extensions and common
-  Preferences readers), Chrome LevelDB fragments and fields;
-- `apps`: the `vscode_extensions` and `cursor_extensions` JSON readers
-  (`maxExtensionJSONBytes`);
-- `activity`: `utmpx`; `filesystem`: the FSEvents page limit and the
-  `fseventsd-uuid` limit (`fseventsUUIDLimit`); `execution`: the `git_hooks`
-  config-line, config-scan (`maxConfigScanBytes`) and `commondir`
-  (`maxCommondirBytes`) limits;
-- the `ide_automation` and npm manifest readers
-  ([filesystem orchestration](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming));
-- shared providers: the bundle provider's `Info.plist` limit and the Unified
-  Log line limit ([Unified Log](kangal-collection-orchestration/unified-log.md#unified-log-streaming)).
-
-These readers follow the rule: the plugin-bundle `Info.plist` reader
-(`readPluginPlist`: `directory_service_plugins`, `preference_panes`,
-`spotlight_importers`, `quicklook_plugins`), `install_history` and the
-`keychain_items` search-list reader.
+- internal sizes: a read buffer, a queue, a batch, a worker count, a cache
+  that reads the source again on a miss, or the output writer's event and
+  chunk sizes;
+- parser safety: a loop guard (use a visited set where it works, not a depth
+  limit), a check that a declared length is not larger than the real input,
+  and an overflow check. When a guard stops a parse, keep the raw bytes
+  (OUT-7);
+- external limits, for example the S3 PUT size;
+- subprocess timeouts, from this table:
 
 | Limit | Value |
 |---|---|
-| Encoded record size, measured on the JSON line | 920 KiB (`920 << 10`) |
-| Chunk size when content is split across records | 192 KiB |
-| Retained command output not parsed as an artifact | 256 KiB |
-| Raw diagnostic excerpt | 64 KiB |
-| Preview of a value repeated across records (joins, identifiers) | 4 KiB |
-| Bytes read from one artifact file | No limit: read the whole file (a known capped reader keeps its own limit until a fix moves it) |
-| One unit of a streamed store (page, fragment) | Known capped readers only: 64 MiB; a new reader keeps the whole unit |
-| Directory walk depth / reference-following depth | 16 / 8 |
-| Items per artifact / issues listed / enrichments per record | 4096 / 1,024 / 32 |
-| Runs of one tool that no shared handle covers, per run (pitfall B6) | 4096 |
 | Subprocess timeout: lookup tools (`dscl`, `id`) / inventory tools | 5 s / 30 s |
-| Subprocess stdout the module parses (artifact or discovery output) | 8 MiB |
-| Subprocess stderr retained | 64 KiB |
 | Subprocess `cmd.WaitDelay` | 5 s |
+
+A permitted limit needs no exception; name it per NAME. A module that
+needs a different timeout records it as a named exception with its reason in
+the specification. Inside a fix, a limit of a kind that BOUNDS does not
+permit, or a timeout other than its row's, is a user decision: a
+specification exception, or a row in the fix ledger's "Decisions" table when
+there is no specification. Never add one silently.
 
 Rules:
 
-- **Limit hit.** Never drop data silently; count every omission in the
-  status record. The handling depends on the limit type:
-  - a byte limit (data that is not evidence, or a known capped reader):
-    OUT-5 for a capped value, OUT-6 for chunked content;
-  - a count or depth limit (walk or reference depth, items, enrichments):
-    stop, and count the rest in a `_skipped` counter (the issue list sets
-    `source_issues_truncated` instead, OUT-4);
-  - a subprocess timeout, or truncated discovery output (ACQ-6): a failed
-    source (OUT-7).
+- A subprocess timeout is a failed source (OUT-7).
 - **Artifact retention.** These rules cover files a module reads into
   memory to parse (plist, JSON, text); staged SQLite stores follow ACQ-3.
-  The module reads the whole file (no read limit, above).
   - A fully decoded artifact keeps the decoded structure plus the file's
     `<field>_sha1` and `<field>_original_length` (a relaxed-plist retry also
     keeps the bytes, ACQ-4).
-  - When decoding fails or is incomplete, all its bytes are kept per OUT-6 with the `parse_error`: inline as
-    `<field>_base64`, chunked only when the record would exceed the encoded
-    record size. The raw diagnostic excerpt applies only to diagnostics such
-    as stderr (OUT-5). This is not partial (OUT-7).
-  - This bullet applies only to a known capped reader, never to a new reader.
-    The reader does not decode an artifact over its limit. Keep the bytes up
-    to the reader's limit, chunked (OUT-6), set `<field>_truncated: true`,
-    `<field>_original_length` from `Fstat`, and `<field>_sha1` over the whole
-    file: either computed locally while the module's own read streams to the
-    end of the file (keeping only the bytes up to the limit), or through `run.SHA1`
-    (ACQ-7; declare the SHA-1 service in `Plan()`) after checking that the
-    identity the service reports matches the module's own `Fstat` (ACQ-2),
-    when the module stops reading at the limit; count it in the status record.
-  - When the decoded structure would push a record over the encoded record
-    size, omit it, emit the file bytes chunked (OUT-6) instead, and set
-    `<container>_truncated: true` with `<container>_encoded_length`. The
-    chunks keep the complete evidence, so this sets neither
-    `evidence_partial` nor `partial` (OUT-4 exceptions).
+  - When decoding fails or is incomplete, all its bytes are kept inline as
+    `<field>_base64` (OUT-6) with the `parse_error`. This is not partial
+    (OUT-7).
 - Do not write custom depth or nesting pre-parsers for JSON or plist. The real
   decoder's errors are the only gate.
-- 920 KiB keeps records under the streamed-record limit (quoted as both 1 MiB
-  and 1,000,000 bytes).
-- The status helper owns the issues-listed limit and the status size guard;
-  a module does not define them again (OUT-4).
-- The other values become shared constants when the shared-helpers work
-  lands. Until then, define them in the module with the values above.
+
+**Existing caps.** Some readers and helpers still limit evidence: they cut,
+skip or preview a value, stop at an item or depth limit, or write their own
+chunk records. Each one is a defect. Do not copy it. A change that touches
+one removes it. A cap that a change does not touch is not a finding on that
+change.
 
 ## ACQ: acquisition and runtime
 
@@ -513,8 +457,7 @@ Rules:
     read ([orchestration contract](kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming));
   - a known path opened by name has no earlier observation: the type check
     is the whole check.
-- Read an artifact file whole, with no read limit (BOUNDS). A known capped
-  reader keeps its BOUNDS legacy over-limit handling until a fix moves it.
+- Read an artifact file whole, with no read limit (BOUNDS).
 - To read one user-writable file as root, use `internal/safefile`:
   `OpenRegularNoFollow` and a whole read, or `ReadRegularSame` (by path) or
   `ReadRegularAt` (by directory descriptor) with the size that the module
@@ -583,7 +526,8 @@ Rules:
 - `exec.CommandContext` under a timeout from BOUNDS, with `cmd.WaitDelay` set.
 - A fixed environment (`PATH=/usr/bin:/bin:/usr/sbin:/sbin`, `LC_ALL=C`,
   `LANG=C`, `HOME=/var/empty`) and `cmd.Dir = "/"`.
-- Bounded stdout and stderr (BOUNDS), kept in full in the records (OUT-7).
+- All stdout and stderr, with no size limit, kept in the records (OUT-7,
+  BOUNDS).
 
 ### ACQ-6 Users and homes
 
@@ -602,12 +546,12 @@ discovery reports it (no `/private` change) and a non-empty `error` text.
 - Until a shared home-discovery helper exists (a tracked follow-up), each
   module implements this itself (in `system`, use
   `system/home_discovery_status.go`).
-- A `dscl` failure, timeout or truncated output is a failed source (OUT-7,
+- A `dscl` failure or timeout is a failed source (OUT-7,
   source `dscl`); so is a `/Users` listing failure (source `/Users`). A
   module whose home discovery is one step uses the source `home_discovery`.
-  Its stdout is discovery output, not an artifact: the BOUNDS
-  artifact-retention rules do not keep its bytes, and the `collection_error`
-  carries the error text. Continue with the `/Users` homes, each with
+  Its stdout is discovery output, not evidence: parse it whole, with no
+  size limit. The BOUNDS artifact-retention rules do not keep its bytes, and
+  the `collection_error` carries the error text. Continue with the `/Users` homes, each with
   `Username: ""` and no `home_without_account` issue. Neither source is enough
   alone: `/Users` misses homes stored elsewhere, and the directory service
   misses home directories with no account record.
@@ -652,8 +596,7 @@ discovery reports it (no `/private` change) and a non-empty `error` text.
   path as the
   [orchestration contract](kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment)
   defines it. A module hashes the artifact files it reads itself locally,
-  over the whole file. Only a known capped reader that stops reading at its
-  limit hashes its own file through it (BOUNDS legacy over-limit bullet).
+  over the whole file.
 - Code signing, notarization and bundle metadata go through their handles.
 - Hash with local `crypto/sha1` only for bytes the module itself reads.
 - Broad filesystem discovery and Unified Log data come only from the shared
@@ -765,7 +708,8 @@ This is the single logging policy; `go-code-reviewer` enforces it.
     contract test requires the `Completed` call);
   - each failed source and each excluded path, with its record and its
     status entry;
-  - the edges of every limit the module declares;
+  - the edges of every permitted limit the module declares, and a value over
+    1 MiB kept whole in one record (BOUNDS);
   - each acquisition rule the module uses, for example ACQ-4 trailing JSON
     data and ACQ-6 merged and account-less homes;
   - OUT-8 conversions, each with a known raw input and expected output, an
@@ -791,7 +735,7 @@ Technical contracts keep their owners. Use the
 ## NAME: identifiers
 
 - **Module-specific limits.** Named constants: `max<Stem><Subject><Unit>`
-  (`maxHistoryRowBytes`) and `<stem><Tool>Timeout` (`historyDsclTimeout`).
+  (`maxHistoryWorkers`) and `<stem><Tool>Timeout` (`historyDsclTimeout`).
   Avoid `*Limit`, `*Cap`, `*Size` and `<stem>Max*`. Never an inline literal.
 - **Identifiers.** Prefer at most three words; a type name such as
   `UnifiedLog` counts as one. A longer name is a suggestion, not a required
@@ -834,7 +778,7 @@ regex candidates, not an exhaustive check; reviewers still enforce the rule
 | CHK-2 | A path-based read, stat, walk or resolution, which follows symlinked ancestors and, for some calls, the final component; allowed only for root-owned system paths or the ACQ-3 private staged copy, with the reason in the fix ledger (or, in the pre-review self-check, the decision log) | ACQ-2, pitfall B1 |
 | CHK-3 | A log level other than Debug in module code, through the global `log`, `log.Logger`, `log.Ctx(ctx)` or `zerolog.Ctx(ctx)` (a sub-logger held in a variable is not detected) | ACQ-9 |
 | CHK-4 | An environment knob in module code | ACQ-8, pitfall C1 |
-| CHK-5 | A new `const`, `var` or `=` line assigning a decimal numeric or duration literal (`<<` and `*` forms included): confirm it is not a limit, or that it is its BOUNDS row's value; a kind with no row, or a value other than its row's, needs a specification exception or a user decision ID. Not detected: `:=`, selector targets, multi-name declarations, hex, float, converted (`int64(8 << 20)`), parenthesised and inline literals, and `time.Second * 5` order | BOUNDS, pitfall B7 |
+| CHK-5 | A new `const`, `var` or `=` line assigning a decimal numeric or duration literal (`<<` and `*` forms included): confirm it is not a limit, or that it is a permitted kind in BOUNDS (a timeout at its row's value); a limit on evidence is pitfall B7, and a kind that BOUNDS does not permit, or a timeout other than its row's, needs a specification exception or a user decision ID. Not detected: `:=`, selector targets, multi-name declarations, hex, float, converted (`int64(8 << 20)`), parenthesised and inline literals, and `time.Second * 5` order | BOUNDS, pitfall B7 |
 | CHK-6 | A non-standard record discriminator key (`record_type`, `evidence_kind`, `entry_type`; `type` is not detected because typed-value maps and source keys use it) | OUT-3 |
 | CHK-7 | A hand-built status record: a `"collection_status"` literal, or `record_kind` set to `"status"` | OUT-3, OUT-4 |
 | CHK-8 | A hand-built helper record or counter: a `"collection_error"`, `"excluded_entry"` or `"evidence_partial_emitted"` literal, or `collection.ErrorRecordKind`, `collection.ExcludedRecordKind` or `collection.EvidencePartialCounter` in module code | OUT-3, OUT-4, OUT-7 |

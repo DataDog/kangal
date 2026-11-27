@@ -62,13 +62,12 @@ OUT-5, OUT-6, OUT-7 (except what pass 2 rates: a shared-provider failure
 emitted as a `collection_error` or returned again, pitfalls A5 and A6, and the
 status-record fields OUT-7 sets, with OUT-4), OUT-8, ACQ-2's
 read-only open (`O_RDONLY`, no write to the source), ACQ-3 column capture and
-read-only use of the private copy (no statement that changes its data), ACQ-4, and the four BOUNDS "Artifact
-retention" bullets (a fully decoded artifact, a failed or incomplete decode,
-a known capped reader's over-limit artifact, a decoded structure over the
-encoded record size: its keys and chunks, while a missing size check is pitfall
-A9), and the BOUNDS no-read-limit rule (a new read cap on an artifact file is
-pitfall B7; a cap in the BOUNDS list of known capped readers is a follow-up,
-not a finding).
+read-only use of the private copy (no statement that changes its data), ACQ-4, and the BOUNDS "Artifact
+retention" bullets (a fully decoded artifact, a failed or incomplete decode).
+A limit on evidence, a module record-size check or module chunking is pitfall
+B7: the output writer splits a large record with no loss (`writeRecordLines`
+in `internal/output/record_chunks.go`). An existing cap that the change does
+not touch is not a finding (BOUNDS).
 
 If there are no Go targets, state that this pass is not applicable.
 

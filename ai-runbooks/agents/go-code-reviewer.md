@@ -59,14 +59,16 @@ lines) and, in a fix review, the fix ledger.
   ([ACQ-5](../references/kangal-module-conventions.md#acq-5-subprocesses));
 - module category, registration, registry group and Darwin build tags
   ([ACQ-1](../references/kangal-module-conventions.md#acq-1-module-skeleton));
-- limits and bounded values
+- limits and values kept whole
   ([BOUNDS](../references/kangal-module-conventions.md#bounds-limits),
-  [OUT-5](../references/kangal-module-conventions.md#out-5-bounded-values));
-  never suggest a limit outside BOUNDS;
+  [OUT-5](../references/kangal-module-conventions.md#out-5-whole-values)):
+  never suggest a size, count or depth limit on evidence, a record-size check
+  or module chunking; the output writer splits a large record with no loss
+  (`writeRecordLines` in `internal/output/record_chunks.go`);
 - a module-owned cache of results that a shared service provides (SHA-1
   digests, code-signing or notarization results, bundle metadata) bypasses
-  that service (pitfalls A7, A8, B6); another module cache takes its size
-  limit from a BOUNDS row or a specification exception (pitfall B7);
+  that service (pitfalls A7, A8, B6); another module cache must read the
+  source again on a miss (BOUNDS permitted limits, pitfall B7);
 - evidence loss behind a log line (`kangal-forensic-completeness-reviewer`);
 - wording of comments, error strings and log messages (LANG).
 
@@ -214,8 +216,9 @@ cross-lane).
   known. Do not suggest estimates such as `len(x)*2`.
 - **Unbounded growth.** A queue, buffer or retry backlog that grows without a
   limit while a slow consumer (network, terminal) blocks is a resource
-  defect. In module code the limit is BOUNDS (cross-lane); outside module
-  code, rate it under the rubric.
+  defect. Fix it with back-pressure or a fixed queue size that keeps all
+  data, never by dropping data. In module code the limit is BOUNDS
+  (cross-lane); outside module code, rate it under the rubric.
 
 ## Severity Rubric
 

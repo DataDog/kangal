@@ -15,7 +15,7 @@ Before starting, read these files for up-to-date patterns:
 - `internal/registry/registry.go` — the unified `Module` interface
 - `internal/collection/` — `ModulePlan`, `Run`, and immutable `Snapshot` APIs
 - `ai-runbooks/references/kangal-collection-orchestration.md` — the orchestration contract's core, plus only the provider files its "Which files to read" table names for the resources the module's `Plan()` declares (before coding, the approved specification's `ModulePlan` shared resource requirements); read an added resource's file before using it
-- `ai-runbooks/references/kangal-module-conventions.md` — field naming, output contract, bounds policy, and acquisition patterns; take every limit from its BOUNDS table and every field name from its FIELD vocabulary
+- `ai-runbooks/references/kangal-module-conventions.md` — field naming, output contract, bounds policy, and acquisition patterns; put no limit on evidence (BOUNDS), and take every field name from its FIELD vocabulary
 - `ai-runbooks/references/kangal-common-pitfalls.md` — the review checklist and worst-offender threats; read it before coding
 - `internal/types/record.go` — `Record` struct and helpers
 - The package's own `common.go`/`shared.go` — package-local helpers; never reuse a known deviation listed in the [conventions header](../../references/kangal-module-conventions.md)
@@ -220,7 +220,6 @@ func newExampleStatus(envelope exampleEnvelope, fn func(types.Record) error) *co
 		"unparsed_count",     // items not decoded, raw bytes kept in full; not partial
 		"parse_errors",       // items not decoded, raw bytes cut or not kept; partial
 		"read_errors",        // items emitted with a read_error; partial
-		"chunks_emitted",     // OUT-6 evidence_chunk records, also in records_emitted (pitfall A9)
 	} {
 		st.Add(counter, 0)
 	}
@@ -233,7 +232,7 @@ outcome with the call that matches it (OUT-4, OUT-7):
 
 | Outcome | Call |
 |---|---|
-| A record (data, `evidence_chunk`) | `if err := st.Emit(rec); err != nil { return err }` |
+| A record (emit it whole; the output writer splits a large record, BOUNDS) | `if err := st.Emit(rec); err != nil { return err }` |
 | A counter (FIELD suffix) | `st.Add("read_errors", 1)` |
 | A whole source that fails (OUT-7) | `if err := st.SourceFailure(source, path, "open", err); err != nil { return err }` |
 | A command that fails but gave usable output | `st.SourceError("<tool>", "run: "+err.Error())`, then parse the output |
@@ -299,15 +298,15 @@ provider change; never a `map[string]any` service locator in a module.
 **These rules are critical for forensic soundness:**
 
 - **Parse ALL fields/columns dynamically.** SQLite per [ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite), plist and JSON per [ACQ-4](../../references/kangal-module-conventions.md#acq-4-plist-and-json), undecoded bytes per [OUT-6](../../references/kangal-module-conventions.md#out-6-raw-evidence). Cherry-picking a fixed subset of keys/columns/fields is a forensic-completeness violation.
-- **Never silently drop a present-but-unparseable record.** Any `continue`, `return nil`, failed type assertion, size cap, decode failure or parser bail-out that skips a record, field or artifact is a candidate silent loss. Emit a partial, raw or error record ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)) and count it in the status (`st.Add`, `st.Issue`). Logs are optional ([ACQ-9](../../references/kangal-module-conventions.md#acq-9-logging)); only the durable record counts.
+- **Never silently drop a present-but-unparseable record.** Any `continue`, `return nil`, failed type assertion, size limit, decode failure or parser bail-out that skips a record, field or artifact is a candidate silent loss. Emit a partial, raw or error record ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)) and count it in the status (`st.Add`, `st.Issue`). Logs are optional ([ACQ-9](../../references/kangal-module-conventions.md#acq-9-logging)); only the durable record counts.
 - **Surface unsupported artifact branches** (family, version, extension, block or record type, grammar construct) as durable placeholder, raw or status evidence with the reason.
 - **Emit the terminal status record** through `st.Finish` on every exit path ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record)).
 - **Faithful values** ([OUT-8](../../references/kangal-module-conventions.md#out-8-faithful-values)): decode each timestamp with its source epoch and unit into `<name>_time` plus `<name>_raw`, keep an enum's raw code in `<name>` and add `<name>_label`, and pick the most meaningful `EventTime`.
 - **Encodable values**: a promoted timestamp follows [OUT-2](../../references/kangal-module-conventions.md#out-2-event-time); a leaf inside a source container that JSON cannot carry gets a stand-in and a `<container>_values` entry ([FIELD](../../references/kangal-module-conventions.md#field-field-naming), `walkExampleValues` in step 9).
-- **Record size**: limit per [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits) and [pitfall A9](../../references/kangal-common-pitfalls.md#a-kangal-collection-contracts).
+- **No limit on evidence** ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)): read each artifact file whole, keep all subprocess output, and emit each record whole. The output writer splits a large record with no loss (`writeRecordLines` in `internal/output/record_chunks.go`: one `evidence_manifest` record and linked `evidence_chunk` records). Do not add a record-size check, a preview or your own chunking ([pitfall B7](../../references/kangal-common-pitfalls.md#b-privileged-read-and-symlink-security)).
 - **Never modify source artifacts.** SQLite is always read from a staged private copy ([ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite)).
 - **Privileged reads and artifact values**: symlinks ([pitfall B3](../../references/kangal-common-pitfalls.md#b-privileged-read-and-symlink-security)), artifact values steering privileged work (B4), and cross-module schema coupling ([pitfall C3](../../references/kangal-common-pitfalls.md#c-determinism-and-schema-stability)).
-- **Subprocesses**: mechanics per [ACQ-5](../../references/kangal-module-conventions.md#acq-5-subprocesses); per-input dedup and the per-run tool cap (BOUNDS) per [pitfall B6](../../references/kangal-common-pitfalls.md#b-privileged-read-and-symlink-security). Code signing and notarization use the shared handles.
+- **Subprocesses**: mechanics per [ACQ-5](../../references/kangal-module-conventions.md#acq-5-subprocesses); per-input dedup and a fixed worker count, with no limit on the number of runs, per [pitfall B6](../../references/kangal-common-pitfalls.md#b-privileged-read-and-symlink-security). Code signing and notarization use the shared handles.
 - **File metadata**: a walker candidate carries its complete `ObservationData()`. For a path the module opens itself, record the [ACQ-2](../../references/kangal-module-conventions.md#acq-2-reading-user-writable-paths) descriptor stat as the [file metadata object](../../references/kangal-module-conventions.md#field-field-naming) (`collection.FileObject` or `collection.FileObjectFromInfo`). A decoded plist, JSON or text artifact keeps `<field>_sha1` and `<field>_original_length` ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)); a SQLite record carries the per-staged-file keys of [ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite) instead.
 - **No behavior knobs; seams only** ([ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration)).
 
@@ -389,7 +388,7 @@ func newExampleRecord(
 - Every record carries `record_kind` ([OUT-3](../../references/kangal-module-conventions.md#out-3-record-kind)); never `record_type`, `evidence_kind`, `entry_type` or `type` as the discriminator.
 - All artifact fields go in `Data`. Kangal-defined keys follow [FIELD](../../references/kangal-module-conventions.md#field-field-naming); source keys keep their spelling and nesting under one Kangal-named key (for example `manifest`).
 - Include `source_path` or a `<thing>_path` key for traceability.
-- Values follow [OUT-8](../../references/kangal-module-conventions.md#out-8-faithful-values) and [OUT-2](../../references/kangal-module-conventions.md#out-2-event-time); a record with raw content follows A9 (step 4).
+- Values follow [OUT-8](../../references/kangal-module-conventions.md#out-8-faithful-values) and [OUT-2](../../references/kangal-module-conventions.md#out-2-event-time); a value that can fail to encode follows A9.
 
 ### 7. User Home Discovery
 
@@ -428,15 +427,15 @@ _ "github.com/DataDog/kangal/internal/modules/<category>/<package>"
 ### 9. Data Source-Specific Patterns
 
 Each decoder below returns an error to its caller, which emits the item with
-`parse_error` and the raw bytes kept per
+`parse_error` and all the raw bytes kept per
 [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)
-and OUT-6. With the raw bytes kept in full, the record has no
-`evidence_partial` and counts in `unparsed_count`; with the bytes cut, it
-has `evidence_partial: true` and counts in `parse_errors`
+and OUT-6. The record has no `evidence_partial` and counts in
+`unparsed_count`
 ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence)). On success the record keeps the decoded value under one
 Kangal-named key plus the BOUNDS file keys (`<field>_sha1`,
 `<field>_original_length`) for a plist or JSON file, or the ACQ-3 keys for each
-staged SQLite file, and the A9 size check from step 4 applies. Each source
+staged SQLite file. Emit the record whole: the output writer splits a large
+record with no loss (step 4). Each source
 format's template is its own file below; load only the formats the module
 reads.
 
@@ -528,7 +527,7 @@ Before proceeding to testing (kangal-test-module skill):
 - [ ] Source artifacts never modified; SQLite read from a staged private copy ([ACQ-3](../../references/kangal-module-conventions.md#acq-3-sqlite))
 - [ ] User-writable reads follow [ACQ-2](../../references/kangal-module-conventions.md#acq-2-reading-user-writable-paths); artifact values cannot steer privileged work (pitfalls B1, B3, B4)
 - [ ] Subprocesses follow [ACQ-5](../../references/kangal-module-conventions.md#acq-5-subprocesses) and pitfall B6
-- [ ] Every limit comes from [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits) or a declared specification exception
+- [ ] No size, count or depth limit on evidence, no record-size check and no module chunking; every other limit is a permitted kind in [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)
 - [ ] No module parses another module's emitted `Record.Data` (pitfall C3)
 - [ ] Logging follows [ACQ-9](../../references/kangal-module-conventions.md#acq-9-logging)
 - [ ] No env var, flag or config changes collection; tests use an [ACQ-8](../../references/kangal-module-conventions.md#acq-8-context-callbacks-seams-configuration) seam (pitfall C1)

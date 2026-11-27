@@ -24,12 +24,10 @@ func (m exampleModule) Stream(
 		return st.Finish(ctx, fmt.Errorf("acquire unified log handle: %w", err))
 	}
 
-	line := 0 // the routed item number; it keeps each evidence_id unique
 	summary, err := handle.Consume(ctx, func(item collection.UnifiedLogItem) error {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		line++
 		// Emit every routed item; this template filters none.
 		data := map[string]any{"record_kind": "<record_kind>"}
 		eventTime, eventTimeDesc := envelope.collectedAt, "collection_time (<reason>)" // OUT-2, OUT-8
@@ -38,7 +36,7 @@ func (m exampleModule) Stream(
 			addExampleRawLine(data, item)
 			eventTimeDesc = "collection_time (malformed log line)"
 			if item.RawEvidence().Truncated {
-				data["evidence_partial"] = true          // OUT-5: only a prefix of the line is kept
+				data["evidence_partial"] = true          // the provider line limit kept only a prefix (OUT-5)
 				st.Add("malformed_truncated_skipped", 1) // sets partial
 			} else {
 				st.Add("malformed_emitted", 1) // OUT-7: the raw line is kept in full; not partial
@@ -46,8 +44,9 @@ func (m exampleModule) Stream(
 		} else {
 			data["entry"] = item.Fields() // caller-owned copy
 		}
-		rec := newExampleRecord(envelope, "", "", eventTime, eventTimeDesc, data)
-		return emitExampleLogRecord(ctx, st, rec, item, line)
+		// Emit the record whole. The output writer splits a large record with
+		// no loss (BOUNDS): no record-size check, no own chunking.
+		return st.Emit(newExampleRecord(envelope, "", "", eventTime, eventTimeDesc, data))
 	})
 	// A provider failure arrives in summary with a nil err (OUT-7).
 	if err != nil && ctx.Err() == nil && !errors.As(err, new(*collection.SinkError)) {
@@ -59,14 +58,10 @@ func (m exampleModule) Stream(
 	return st.Finish(ctx, err)
 }
 
-const (
-	maxExampleRecordBytes = 920 << 10 // BOUNDS encoded record size
-	maxExampleChunkBytes  = 192 << 10 // BOUNDS chunk size, raw bytes
-)
-
-// addExampleRawLine keeps an item's raw line per OUT-6. item.Raw() is
-// read-only: the complete line, or its prefix up to the provider's line limit
-// when RawEvidence reports a cut, with the complete length and SHA-1.
+// addExampleRawLine keeps the raw line that the provider gives, per OUT-6.
+// item.Raw() is read-only: the complete line, or its prefix when RawEvidence
+// reports that the provider's line limit cut it, with the complete length and
+// SHA-1.
 func addExampleRawLine(data map[string]any, item collection.UnifiedLogItem) {
 	raw := item.Raw()
 	data["raw_line_base64"] = base64.StdEncoding.EncodeToString(raw)
@@ -83,64 +78,10 @@ func addExampleRawLine(data map[string]any, item collection.UnifiedLogItem) {
 	data["raw_line_original_length"] = len(raw)
 	data["raw_line_sha1"] = hex.EncodeToString(sum[:])
 }
-
-// emitExampleLogRecord emits rec whole when its JSON line fits the BOUNDS
-// record size (pitfall A9). Otherwise the parent keeps the line's length,
-// SHA-1 and evidence_id, without the decoded entry or the printable twin, and
-// raw_line_base64 follows in evidence_chunk records (OUT-6).
-func emitExampleLogRecord(
-	ctx context.Context,
-	st *collection.Status,
-	rec types.Record,
-	item collection.UnifiedLogItem,
-	line int,
-) error {
-	if encoded, err := rec.JSONLine(); err == nil && len(encoded) <= maxExampleRecordBytes {
-		return st.Emit(rec)
-	}
-	addExampleRawLine(rec.Data, item)
-	if entry, ok := rec.Data["entry"]; ok { // BOUNDS: an omitted decoded structure is marked
-		if b, err := json.Marshal(entry); err == nil {
-			rec.Data["entry_encoded_length"] = len(b)
-		}
-		rec.Data["entry_truncated"] = true
-	}
-	for _, key := range []string{"entry", "raw_line", "raw_line_base64"} {
-		delete(rec.Data, key) // the chunks carry the line
-	}
-	raw := item.Raw()
-	count := max(1, (len(raw)+maxExampleChunkBytes-1)/maxExampleChunkBytes)
-	id := fmt.Sprintf("%s-%d", rec.Data["raw_line_sha1"], line)
-	rec.Data["evidence_chunked"] = true
-	rec.Data["evidence_id"] = id
-	if err := st.Emit(rec); err != nil {
-		return err
-	}
-	for i := range count {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		chunk := rec
-		chunk.Data = map[string]any{
-			"record_kind":          "evidence_chunk",
-			"evidence_chunked":     true,
-			"evidence_id":          id,
-			"raw_line_chunk_index": i,
-			"raw_line_chunk_count": count,
-			"raw_line_base64": base64.StdEncoding.EncodeToString(
-				raw[i*maxExampleChunkBytes : min(len(raw), (i+1)*maxExampleChunkBytes)]),
-		}
-		if err := st.Emit(chunk); err != nil {
-			return err
-		}
-		st.Add("chunks_emitted", 1)
-	}
-	return nil
-}
 ```
 
-This variant also uses `crypto/sha1`, `encoding/base64`, `encoding/hex`,
-`encoding/json` and `unicode/utf8`. The provider's line limit is in
+This variant also uses `crypto/sha1`, `encoding/base64`, `encoding/hex`
+and `unicode/utf8`. The provider's line limit is in
 [Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming).
 
 When the specification excludes routed items from the module's scope, the module

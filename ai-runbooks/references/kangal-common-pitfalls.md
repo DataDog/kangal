@@ -288,12 +288,10 @@ in this runtime review reference.
   preserve its observed path/identity when retaining analyst-facing path or
   symlink metadata, and pass it to `Digest`; surface typed failures; and leave
   identity, hashing, coalescing, and cache ownership to the shared service.
-  SHA-1 over bytes already acquired for parsing, bounded raw evidence,
-  truncation accounting, or an artifact-specific pre/post comparison stays
-  local and must not trigger a duplicate service read. The whole-file SHA-1
-  of a known capped reader's over-limit artifact follows
-  [BOUNDS artifact retention](kangal-module-conventions.md#bounds-limits); a
-  defect there is not an A7 finding. Follow the orchestration contract's
+  SHA-1 over bytes already acquired for parsing, or an artifact-specific
+  pre/post comparison, stays local and must not trigger a duplicate service
+  read. A module hashes the artifact files it reads whole itself (ACQ-7).
+  Follow the orchestration contract's
   [file identity and SHA-1 enrichment](kangal-collection-orchestration/file-identity.md#file-identity-and-sha-1-enrichment).
 
 **A8 - Shared artifact enrichment bypassed** - *Major*
@@ -309,35 +307,22 @@ in this runtime review reference.
   that handle. Keep full plist parsing local only when the plist is primary
   module evidence. Do not add a fallback when a planned handle is unavailable.
 
-**A9 - Record can exceed the encoded-size limit or fail to encode** - *Major*
-- **Smell:**
-  - a record can carry raw or retained content (several capped fields, raw
-    text plus its base64, a long log line, a joined value copied onto many
-    records) with no check of its encoded size;
-  - a value that `encoding/json` rejects can reach the record: a `time.Time`
-    built from an artifact integer (`time.Unix` and its variants) with no
-    check that the year is within 0–9999, or a float that can be NaN or ±Inf
-    (SQLite `REAL`, a plist real, or a JSON number the module converts to
-    `float64`).
-- **Why:** a record over the streamed-record limit is rejected or cut
-  downstream (W3). A record that fails to encode is dropped by the writer,
-  while the status record still counts it (W4). Either way, its evidence is
-  lost without a marker, and a forged value can hide exactly the row an
-  analyst needs.
-- **Fix:**
-  - Measure the encoded JSON line against the record limit in BOUNDS
-    (`kangal-module-conventions.md`). Over the limit, chunk the content
-    (OUT-6), and count it in the status record. A9 rates only a missing or
-    wrong size check; a defect in the chunk or omission shape is OUT-6 or
-    BOUNDS, rated in `kangal-reviewer` pass 1. A bounded preview with the
-    complete length and SHA-1 (OUT-5) applies only to values BOUNDS caps;
-    artifact bytes follow the BOUNDS rules for artifacts. `plugin_records.go` shows the
-    chunking mechanism; use the OUT-6 key names rather than its
-    `chunk_index`.
-  - Apply [OUT-2](kangal-module-conventions.md#out-2-event-time) to times and
-    non-finite floats (the FIELD stand-in rule inside a source structure). A9
-    rates only a value that can make its record fail to
-    encode; any other OUT-2 defect is rated by the OUT-2 owner.
+**A9 - Record fails to encode** - *Major*
+- **Smell:** a value that `encoding/json` rejects can reach the record: a
+  `time.Time` built from an artifact integer (`time.Unix` and its variants)
+  with no check that the year is within 0–9999, or a float that can be NaN or
+  ±Inf (SQLite `REAL`, a plist real, or a JSON number the module converts to
+  `float64`).
+- **Not a smell:** a large record. The output writer splits it with no loss
+  (`writeRecordLines` in `internal/output/record_chunks.go`; BOUNDS). A
+  module record-size check or module chunking is B7.
+- **Why:** the writer drops a record that fails to encode, while the status
+  record still counts it (W4). Its evidence is lost without a marker, and a
+  forged value can hide exactly the row an analyst needs.
+- **Fix:** apply [OUT-2](kangal-module-conventions.md#out-2-event-time) to
+  times and non-finite floats (the FIELD stand-in rule inside a source
+  structure). A9 rates only a value that can make its record fail to encode;
+  any other OUT-2 defect is rated by the OUT-2 owner.
 
 ## B. Privileged-read and symlink security
 
@@ -355,11 +340,9 @@ the threats every module always defends:
 - **W2 Artifact values steering privileged work.** A path, binary or tool
   chosen from artifact content (B4, B5).
 - **W3 Resource exhaustion.** Artifact count driving unbounded memory, CPU
-  or subprocesses, or a record past the encoded-size limit (A9, B6). The size
-  of an artifact file is not W3: Kangal reads the evidence whole and the
-  output writer splits large records into linked chunk records (BOUNDS no
-  read limit). Size limits
-  apply only to data that is not evidence (BOUNDS).
+  or subprocesses (B6). File size and record size are not W3: Kangal reads the
+  evidence whole, and the output writer splits a large record with no loss
+  (BOUNDS).
 - **W4 Evidence hidden or misclassified.** Parser confusion, forged record
   boundaries, truncation without a marker, a forged value that makes its
   record fail to encode (A9), or a non-execution presented as an execution.
@@ -380,9 +363,9 @@ Rules:
 
 The approved specification records which threats apply to the artifact,
 their mitigations, and the accepted residuals. The bounds policy in
-`kangal-module-conventions.md` (BOUNDS) defines the limits used against W3.
-The BOUNDS list of known capped readers holds caps that are follow-ups. Do not
-raise them again as findings.
+`kangal-module-conventions.md` (BOUNDS) defines the permitted limits. An
+existing cap (BOUNDS) that a change does not touch is not a finding on that
+change.
 
 **B1 - No `O_NOFOLLOW` plus post-open identity check** - *Major*
 - **Smell:** `os.Open` or `os.ReadFile` on a user-writable path; a read that
@@ -437,7 +420,7 @@ raise them again as findings.
 **B6 - Unbounded attacker-driven subprocess fan-out** - *Major*
 - **Smell:** the collector spawns a code-signing or notarization subprocess
   outside the shared handle, or any other tool once per artifact with no
-  dedup or cap.
+  dedup.
 - **Why:** an attacker who plants many artifacts can force many root subprocesses.
 - **Fix:** use the shared code-signing or notarization handle. File requests
   coalesce before they acquire the collection-scoped subprocess gate, retain
@@ -445,22 +428,32 @@ raise them again as findings.
   use the same gate but do not share results because one directory identity
   cannot represent all nested content. For those tools, do not add a
   module-owned cache, queue, worker, or second semaphore. A tool no shared
-  handle covers runs at most once per distinct input identity in the run and
-  stops at its BOUNDS per-run value, counting the rest as skipped in the
-  status record.
+  handle covers runs at most once per distinct input identity in the run, on
+  a fixed worker count. Do not limit the number of runs: each run is
+  evidence (BOUNDS).
 
-**B7 - Limit outside the bounds policy** - *Major per the severity contract when an approved specification exists, or on a fix line in a fix review; otherwise Minor*
-- **Smell:** a new size, depth, count or time limit of a kind with no row in
-  the bounds policy (BOUNDS in `kangal-module-conventions.md`), or with a
-  value other than its row's, that neither a declared exception in the
-  approved specification nor a user decision ID (severity contract) approves;
-  a new read or parse cap on an artifact file (BOUNDS no read limit); or a
-  custom depth or nesting pre-parser for JSON or plist.
-- **Why:** each invented limit creates a new edge (what is cut, how it is
-  marked, counted and tested) that the next review attacks.
-- **Fix:** use the policy value, or record the exception and its reason in
-  the specification (in a fix without one, a user decision ID). Read an
-  artifact file whole and gate parsing with the real decoder's errors only.
+**B7 - Limit on evidence or outside the bounds policy** - *Major per the severity contract when an approved specification exists, or on a fix line in a fix review; otherwise Minor*
+- **Smell:**
+  - any size, count or depth limit on evidence: a read or parse cap on an
+    artifact file, a cut or preview of a value, an item, issue, run or
+    enrichment limit, or a limit on subprocess stdout or stderr;
+  - a module record-size check, or module chunking (its own
+    `evidence_chunk` or other chunk records);
+  - a depth limit used as a loop guard where a visited set works;
+  - a limit of a kind that BOUNDS does not permit, or a timeout other than
+    its row's, that neither a declared exception in the approved
+    specification nor a user decision ID (severity contract) approves;
+  - a custom depth or nesting pre-parser for JSON or plist.
+- **Not a smell:** a permitted limit (BOUNDS: internal sizes, parser safety,
+  external limits, subprocess timeouts); an existing cap that the change
+  does not touch.
+- **Why:** a limit on evidence loses evidence for no gain. The output writer
+  splits a large record with no loss (`writeRecordLines` in
+  `internal/output/record_chunks.go`). Each invented limit also adds an edge
+  (what is cut, how it is marked, counted and tested).
+- **Fix:** remove the limit. Read the artifact file whole, emit each record
+  whole, and gate parsing with the real decoder's errors only. Use a visited
+  set as the loop guard.
 
 ## C. Determinism and schema stability
 

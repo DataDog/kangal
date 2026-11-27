@@ -113,8 +113,9 @@ Module-specific live cases:
 
 - `ide_automation`: a safe `hooks.json` or `tasks.json` under a reachable home
   path; JSONC, malformed input, a matching symlink (target not read), and a file
-  over its 8 MiB limit (a known capped reader, BOUNDS: retained prefix, full
-  length and whole-file SHA-1, not parsed).
+  over 8 MiB. Its 8 MiB cap is an existing cap (BOUNDS): a change to this
+  reader removes it, and the file is then read and decoded whole. Until then,
+  check `_truncated`, `_original_length` and the whole-file `_sha1`.
 - `git_hooks`: directory, pointer-file, linked-worktree, and safe `.git`
   symlink seeds. Compare hook paths, executable state, preview, and whole-file
   SHA-1 with read-only commands. A hook read, hook-directory, submodule-walk,
@@ -156,7 +157,7 @@ Verify from the output records, not from logs (logs are optional diagnostics,
 - [ ] Home/candidate directories discovered correctly (records and status issues)
 - [ ] Artifacts found at expected paths (`source_path`)
 - [ ] Every error or skip is durable in a record or the `collection_status` counters ([OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence))
-- [ ] The count of records other than `collection_status` matches the status `records_emitted` counter (which includes `evidence_chunk` records; `chunks_emitted` is a subset)
+- [ ] The count of records other than `collection_status` matches the status `records_emitted` counter, after you join each output-writer `evidence_manifest` and its `evidence_chunk` records into one record ([large output records](../../../docs/guide/output.md#large-output-records))
 - [ ] No permission-denied errors in the root + Full Disk Access run
 - [ ] Each module has exactly one `collection_status` record, and it is the module's last record
 - [ ] `partial` is `true` only when evidence is missing, and the reason is correct: each `collection_error` is a whole source that failed, each `_errors` or `_skipped` count lost evidence, and each `_excluded` or `_count` count lost none ([OUT-4](../../references/kangal-module-conventions.md#out-4-terminal-status-record), [OUT-7](../../references/kangal-module-conventions.md#out-7-errors-as-evidence))
@@ -176,7 +177,8 @@ has one status record, as its last record:
 
 Record the record count per `record_kind` in "Data records observed". Record
 the `collection_status` `termination`, `partial`, and counters, and each
-`collection_error`, `excluded_entry`, partial, or `evidence_chunk` record kind, in
+`collection_error`, `excluded_entry`, partial, or module-written chunk record (an
+existing cap, BOUNDS) kind, in
 "Status/error records observed". The Step 3d script prints these summaries.
 
 ### 3b. Validate JSON Structure
@@ -365,11 +367,11 @@ name under the stdout-redirect rule.
 Kangal reads and decodes a plist, JSON or text artifact whole, with no read
 limit ([BOUNDS](../../references/kangal-module-conventions.md#bounds-limits)):
 for a large file, check its keys, its whole-file `_sha1` and
-`_original_length`, and the chunk records. Only a known capped reader (BOUNDS)
-leaves a file over its limit not decoded: check its `_truncated`,
-`_original_length`, `_sha1` and chunk records instead of its keys. A decoded structure omitted for record size
-is replaced by chunked file bytes: check `<container>_truncated`,
-`<container>_encoded_length` and the chunk records.
+`_original_length`. The record holds the whole decoded structure, with no
+`_truncated` key (a reader with an existing cap, BOUNDS, still emits one). When the record is large, the output writer splits it into
+one `evidence_manifest` record and linked `evidence_chunk` records: join them
+([large output records](../../../docs/guide/output.md#large-output-records))
+before you compare. A module never writes its own chunk records.
 
 #### SQLite databases
 

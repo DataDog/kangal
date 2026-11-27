@@ -39,9 +39,11 @@ decode per [ACQ-4](../references/kangal-module-conventions.md#acq-4-plist-and-js
 (discovery sources such as `dscl` in ACQ-6 are not artifacts and are exempt). Plist:
 decode the whole structure. Protobuf/binary: emit every field present, and emit
 raw evidence for anything not decoded per
-[OUT-6](../references/kangal-module-conventions.md#out-6-raw-evidence), applying
-[BOUNDS](../references/kangal-module-conventions.md#bounds-limits) and
-[OUT-5](../references/kangal-module-conventions.md#out-5-bounded-values).
+[OUT-6](../references/kangal-module-conventions.md#out-6-raw-evidence), whole, with no
+limit ([BOUNDS](../references/kangal-module-conventions.md#bounds-limits),
+[OUT-5](../references/kangal-module-conventions.md#out-5-whole-values)). The
+output writer splits a large record with no loss, so a module record-size
+check, preview or own chunking is a finding (pitfall B7).
 Hard-coded column names / paths / schema assumptions that could break
 across macOS or app versions are a completeness risk — prefer dynamic discovery.
 
@@ -74,10 +76,10 @@ diff.
 
 | # | Pattern to grep | What to look for | Why it loses evidence |
 |---|---|---|---|
-| 1 | `continue` without an emitted record or inline `_error` (a status counter adds to that, and replaces it only where the conventions prescribe a counter: a BOUNDS count limit (`_skipped`), an ACQ-6 exclusion, or an OUT-4 `_excluded` count such as an absent artifact or a routed item the specification excludes) | loop skips a record / key / row | the skipped record vanishes with no audit trail |
+| 1 | `continue` without an emitted record or inline `_error` (a status counter adds to that, and replaces it only where the conventions prescribe a counter: an ACQ-6 exclusion, or an OUT-4 `_excluded` count such as an absent artifact or a routed item the specification excludes) | loop skips a record / key / row | the skipped record vanishes with no audit trail |
 | 2 | `return nil` inside a callback / per-item / parse fn | whole artifact or batch abandoned | every later record in that artifact is lost silently |
 | 3 | `, ok :=` followed by `if !ok {` / `if ok {` … else drop | failed type assertion → record dropped | malformed-but-present evidence is discarded instead of captured raw |
-| 4 | `> max`, `Size()`, `exceeds`, `MaxSize`, `cap`, `limit` | size cap that bails on the whole artifact / field | a large or corrupt artifact yields ZERO output instead of partial + flag |
+| 4 | `> max`, `Size()`, `exceeds`, `MaxSize`, `cap`, `limit`, `JSONLine()` length check | size, count or depth limit on evidence, or a module record-size check or own chunking (BOUNDS, pitfall B7) | evidence is cut, skipped or previewed; the output writer already splits a large record with no loss |
 | 5 | hard-coded field/column names; `case 1:`/`case 4:` proto fields; enumerated `data["x"] =` | cherry-picked subset instead of dynamic capture | unknown / new fields are never emitted — not "complete parsing" |
 | 6 | skip / drop / discard with only a log and no emitted partial/raw/status evidence | a real evidence drop has no durable output trace | the drop is invisible after collection |
 | 7 | `break` inside block / record / fragment parsing | parser abandons the rest of a block / file on first oddity | tail records after a corrupt entry are never read |
@@ -181,9 +183,8 @@ These are calibration anchors — the kind and shape of finding you must produce
   a stat or read failure is an item failure: emit the file's record with an
   inline `stat_error` or `read_error` with `evidence_partial` (OUT-7); a
   decode failure keeps `parse_error` and the raw bytes in full (not
-  partial). The Preferences size cap is a known follow-up (BOUNDS known
-  capped readers): until a fix removes it, an over-limit file keeps the
-  legacy over-limit rule (BOUNDS artifact retention).
+  partial). The Preferences size cap is an existing cap (BOUNDS): a change
+  that touches this reader removes it and reads the file whole.
 - `leveldb.go:121-130 / :154-183` — CRC-mismatch `continue` and oversized-fragment
   `discard` abandon records silently or with only a log. **Principle 1, rows
   #1/#4/#7.** Fix: emit a placeholder carrying the raw payload (OUT-6) + a

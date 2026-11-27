@@ -177,7 +177,8 @@ For module docs, verify the page matches the code behavior:
   and each status counter's meaning agrees with its suffix
 - `event_time` and `event_time_desc` match the code's timestamp choice
 - every record kind the code can emit (`collection_status`, `collection_error`,
-  `excluded_entry`, partial and `evidence_chunk` records included), and its
+  `excluded_entry` and partial records included; the writer's `evidence_manifest`
+  and `evidence_chunk` records are documented once in the output guide), and its
   binary, timestamp, enum and raw values, are documented
 - example output is valid JSON, anonymized, and structurally consistent with the
   module's records

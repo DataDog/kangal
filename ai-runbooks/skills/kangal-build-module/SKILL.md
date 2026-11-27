@@ -232,7 +232,8 @@ the review checks the code against each one:
 
 1. **Threats.** Applicable [W1–W5](../../references/kangal-common-pitfalls.md#worst-offender-threats);
    accepted residuals get decision IDs.
-2. **Bounds.** Every limit from BOUNDS, or a named exception with its reason.
+2. **Bounds.** No limit on evidence; each limit is a kind BOUNDS permits, or a
+   named exception with its reason.
 3. **First scope.** The smallest v1; the rest is deferred.
 4. **Contract.** The Collection Contract slots, including record kinds, and
    the static registry groups.

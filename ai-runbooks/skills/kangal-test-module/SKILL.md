@@ -41,7 +41,7 @@ helper is used:
 | Every variant | Run helpers, `exampleCollect`, `exampleVerifyRecord`, the status contract test, tests 1 and 3 to 7 (this file), and [`templates/stand-in.md`](templates/stand-in.md) when the module decodes plist or SQLite values |
 | Zero-plan (sets `fixtureRoot`) | `exampleTempDir`, and the data-source template for each format the module reads: [SQLite](templates/sqlite.md), [plist](templates/plist.md), [JSON](templates/json.md) or [directory](templates/directory.md) |
 | Filesystem consumer | `exampleTempDir` and [`templates/filesystem-consumer.md`](templates/filesystem-consumer.md): filesystem fake, `newExampleFilesystemRun`, its happy path; the missing-handle test |
-| Unified Log consumer | [`templates/unified-log-consumer.md`](templates/unified-log-consumer.md): Unified Log fake, `newExampleUnifiedLogRun`, the malformed-item and oversized-line tests; the missing-handle test |
+| Unified Log consumer | [`templates/unified-log-consumer.md`](templates/unified-log-consumer.md): Unified Log fake, `newExampleUnifiedLogRun`, the malformed-item and large-line tests; the missing-handle test |
 
 Load only the template files the module's row names.
 
@@ -174,11 +174,12 @@ func exampleCollect(t *testing.T, m exampleModule, run *collection.Run) (data, s
 	return data, status
 }
 
-// exampleIsDataRecord excludes status, collection_error, excluded_entry and
-// evidence_chunk records (OUT-3, OUT-6, OUT-7).
+// exampleIsDataRecord excludes status, collection_error and excluded_entry
+// records (OUT-3, OUT-7). A module emits no evidence_chunk record: the output
+// writer splits a large record (BOUNDS).
 func exampleIsDataRecord(rec types.Record) bool {
 	switch rec.Data["record_kind"] {
-	case collection.StatusRecordKind, collection.ErrorRecordKind, collection.ExcludedRecordKind, "evidence_chunk":
+	case collection.StatusRecordKind, collection.ErrorRecordKind, collection.ExcludedRecordKind:
 		return false
 	}
 	return true
@@ -519,48 +520,41 @@ flush, reject its first record, and count attempts the same way.
 
 ### 7. Data Completeness (Forensic Soundness)
 
-Apply [OUT-5](../../references/kangal-module-conventions.md#out-5-bounded-values),
+Apply [OUT-5](../../references/kangal-module-conventions.md#out-5-whole-values),
 [OUT-6](../../references/kangal-module-conventions.md#out-6-raw-evidence),
 [OUT-8](../../references/kangal-module-conventions.md#out-8-faithful-values) and
 [BOUNDS](../../references/kangal-module-conventions.md#bounds-limits). Populate every
 source column or key, including NULLs and BLOBs, and add one the parser does not
 know (for SQLite, an extra column in `exampleWriteDB`'s `CREATE TABLE`); assert
 it is emitted. Also assert that `9007199254740993` round-trips exactly and that
-hashes match independently computed values. Imports: `strings`.
+hashes match independently computed values. Do not test a size limit on
+evidence: there is none. Test that a large value stays whole. Imports:
+`strings`.
 
 ```go
-// The edge of each OUT-5 value cap the module declares (maxExampleValueBytes
-// stands for it). The encoded-record-size edge sets neither evidence_partial
-// nor partial: see TestExampleStreamChunksOversizedUnifiedLogLine in
-// templates/unified-log-consumer.md.
-func TestExampleStreamBoundsValueAtLimit(t *testing.T) {
-	tests := []struct {
-		name          string
-		size          int
-		wantTruncated bool
-	}{
-		{name: "at limit", size: maxExampleValueBytes, wantTruncated: false},
-		{name: "one byte over", size: maxExampleValueBytes + 1, wantTruncated: true},
+// A value over 1 MiB is emitted whole in one record: no _truncated key, no
+// evidence_partial, no module evidence_chunk records (BOUNDS, OUT-5). The
+// output writer splits the large record with no loss.
+func TestExampleStreamKeepsLargeValueWhole(t *testing.T) {
+	long := strings.Repeat("a", 1<<20+1)
+	dir := exampleTempDir(t)
+	exampleWriteEntries(t, dir, long)
+	m := exampleModule{fixtureRoot: dir}
+	run := newExampleRun(t, m)
+	data, status := exampleCollect(t, m, run)
+	if len(data) != 1 || len(status) != 1 {
+		t.Fatalf("Stream(%d bytes) data, status records = %d, %d, want 1, 1", len(long), len(data), len(status))
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			dir := exampleTempDir(t)
-			exampleWriteEntries(t, dir, strings.Repeat("a", tt.size))
-			m := exampleModule{fixtureRoot: dir}
-			run := newExampleRun(t, m)
-			data, status := exampleCollect(t, m, run)
-			if len(data) != 1 || len(status) != 1 {
-				t.Fatalf("Stream(%d bytes) data, status records = %d, %d, want 1, 1", tt.size, len(data), len(status))
-			}
-			for _, key := range []string{"<field>_truncated", "evidence_partial"} {
-				if _, got := data[0].Data[key]; got != tt.wantTruncated {
-					t.Errorf("Stream(%d bytes) %s present = %t, want %t", tt.size, key, got, tt.wantTruncated)
-				}
-			}
-			if got := status[0].Data["partial"]; got != tt.wantTruncated {
-				t.Errorf("Stream(%d bytes) status partial = %v, want %t", tt.size, got, tt.wantTruncated)
-			}
-		})
+	if got, _ := data[0].Data["<field>"].(string); got != long {
+		t.Errorf("Stream(%d bytes) <field> = %d bytes, want the whole value", len(long), len(got))
+	}
+	for key := range data[0].Data {
+		if strings.HasSuffix(key, "_truncated") || key == "evidence_partial" || key == "evidence_chunked" {
+			t.Errorf("Stream(%d bytes) data has %s, want the value whole", len(long), key)
+		}
+	}
+	if got := status[0].Data["partial"]; got != false {
+		t.Errorf("Stream(%d bytes) status partial = %v, want false", len(long), got)
 	}
 }
 
@@ -683,9 +677,9 @@ record and status evidence:
   that still fails keeps `parse_error` and its raw bytes.
 - **[ACQ-6](../../references/kangal-module-conventions.md#acq-6-users-and-homes)**
   (`TestExampleHomeDiscovery`): the home root at `exampleTempDir(t)` and a fake
-  `dscl` runner with four modes: fixed `-plist` output, an error exit, a
-  timeout (context deadline) and output over the stdout limit. One case per
-  behavior:
+  `dscl` runner with four modes: fixed `-plist` output, large `-plist`
+  output (over 8 MiB, parsed whole), an error exit, and a timeout (context
+  deadline). One case per behavior:
   - merged sources: a directory-service home outside `/Users`, and a
     `/Users`-only home with `Username: ""` and a `home_without_account` issue;
   - a multi-valued `NFSHomeDirectory` and a `/var`/`/private/var` pair
@@ -695,7 +689,7 @@ record and status evidence:
     `/Users` (`.localized`) in `homes_excluded`;
   - a symlinked `/Users` entry, and a directory-service home that is a symlink
     or not a directory, as `source_issues` entries;
-  - each failing mode: a `collection_error` with `source: "dscl"`, the
+  - each failing mode (error exit, timeout): a `collection_error` with `source: "dscl"`, the
     error text as `<stage>: <error>` and no stdout bytes, a
     `source_errors["dscl"]` entry, and the `/Users` homes collected with
     `Username: ""` and no `home_without_account` issue;
