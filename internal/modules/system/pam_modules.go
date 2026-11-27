@@ -455,26 +455,21 @@ func (r *pamRun) policyEntry(ctx context.Context, dir *os.File, name, path strin
 	return nil
 }
 
-// readPolicy reads a regular policy file whole. The read limit is the size of
-// the lstat, so a file that grows during the read is a failure and keeps its
-// bytes. It reports the bytes that Kangal read.
+// readPolicy reads a regular policy file whole. A file whose size changed
+// after the lstat keeps all the bytes that Kangal read, with
+// changed_during_read. It reports the bytes that Kangal read.
 func (r *pamRun) readPolicy(dir *os.File, name, path string, info fs.FileInfo, data map[string]any) ([]byte, bool) {
 	if r.module.afterLstat != nil {
 		r.module.afterLstat(path)
 	}
-	raw, _, err := safefile.ReadRegularAt(dir, name, info, info.Size())
-	var truncated *safefile.TruncatedError
+	raw, _, err := safefile.ReadAllAt(dir, name, info)
 	switch {
 	case err == nil:
 		addPamBytes(data, "content", raw)
-		return raw, true
-	case errors.As(err, &truncated):
-		safefile.AddTruncatedBytes(data, "content", truncated)
-		if utf8.Valid(truncated.Raw) {
-			data["content"] = string(truncated.Raw)
+		if int64(len(raw)) != info.Size() {
+			data["changed_during_read"] = true
 		}
-		r.readFailure(data, path, err)
-		return truncated.Raw, true
+		return raw, true
 	default:
 		if errors.Is(err, safefile.ErrFileChanged) {
 			data["integrity_issues"] = []string{err.Error()}

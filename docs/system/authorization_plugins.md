@@ -272,9 +272,9 @@ signature was changed after signing, or that a sealed resource is missing or
 not valid, the status is `signed-invalid`. This is a result of the check, not
 a failed check, so `signing_failed_count` does not count it. When
 `codesign` says that the bundle has no signature, the status is
-`unsigned`. Only when the Apple anchor check failed, for example on a timeout,
-on `codesign` output that was too long or on a bundle that changed during the
-check, is the status `signing-check-failed`. Then `signing_detail` has the
+`unsigned`. Only when the Apple anchor check failed, for example on a timeout
+or on a bundle that changed during the check, is the status
+`signing-check-failed`. Then `signing_detail` has the
 error and the `codesign` output that Kangal read. This failure does not set
 `evidence_partial`. See [`data.apple_signature_status`](#dataapple_signature_status-dataapple_signature_diagnostic).
 The other statuses are **embedded signature metadata, not integrity

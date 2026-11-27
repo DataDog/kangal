@@ -2032,7 +2032,7 @@ func TestAuthPlugins_FailedAppleCheckKeepsDiagnostic(t *testing.T) {
 	writeBundle(t, thirdParty, "Changed")
 	handles := authTestHandles(collection.CodeSignResult{Signed: true, Authorities: []string{"Software Signing"}, Identifier: "com.apple.test"}, nil)
 	valid := true
-	failure := "Apple anchor verification: security tool output truncated"
+	failure := "Apple anchor verification: signal: killed"
 	diagnostic := "Changed.bundle: partial codesign output"
 	handles.CodeSign.AppleResult = collection.AppleSignatureResult{Status: "unknown", SignatureValid: &valid, Diagnostic: diagnostic, Error: failure}
 	handles.CodeSign.AppleErr = errors.New(failure)

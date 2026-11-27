@@ -125,6 +125,12 @@ func ReadRegularSame(path string, baseline fs.FileInfo, limit int64) ([]byte, os
 	return readOpened(path, limit)(OpenRegularSame(path, baseline))
 }
 
+// ReadAllSame reads all of the regular file at path, as ReadRegularSame
+// does with no limit.
+func ReadAllSame(path string, baseline fs.FileInfo) ([]byte, os.FileInfo, error) {
+	return ReadRegularSame(path, baseline, math.MaxInt64)
+}
+
 // readOpened returns a function that reads at most limit bytes of an open
 // file and closes it. When the open failed, it returns the open error. A
 // limit of math.MaxInt64 reads the whole file.
@@ -165,17 +171,4 @@ func AddUnparsedBytes(data map[string]any, field string, raw []byte, parseErr er
 	if parseErr != nil {
 		data["parse_error"] = parseErr.Error()
 	}
-}
-
-// AddTruncatedBytes keeps the bytes of a file that is larger than the read
-// limit on data (R16, R11). It writes <field>_base64, <field>_sha1 and
-// <field>_original_length for the bytes that Kangal read, as
-// AddUnparsedBytes does. It also writes <field>_file_size,
-// <field>_truncated, skip_reason and evidence_partial.
-func AddTruncatedBytes(data map[string]any, field string, te *TruncatedError) {
-	AddUnparsedBytes(data, field, te.Raw, nil)
-	data[field+"_file_size"] = te.Size
-	data[field+"_truncated"] = true
-	data["skip_reason"] = fmt.Sprintf("the file is larger than the read limit of %d bytes", te.Limit)
-	data["evidence_partial"] = true
 }

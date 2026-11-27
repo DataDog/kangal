@@ -27,9 +27,9 @@ func TestAuthPlugins_OperationalJoinsFailSigning(t *testing.T) {
 	}{
 		{"plain verdict", verdict, true},
 		{"wrapped verdict", fmt.Errorf("assessment: %w", verdict), true},
-		{"output truncated", errors.Join(verdict, errors.New("output truncated")), false},
+		{"verdict with timeout", errors.Join(verdict, errors.New("signal: killed")), false},
 		{"descriptor close", errors.Join(verdict, errors.New("close directory: I/O error")), false},
-		{"wrapped join", fmt.Errorf("assessment: %w", errors.Join(verdict, errors.New("output truncated"))), false},
+		{"wrapped join", fmt.Errorf("assessment: %w", errors.Join(verdict, errors.New("signal: killed"))), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := classifyUnsigned("/fixture/Test.bundle", tc.err); got != tc.want {

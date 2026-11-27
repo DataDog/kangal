@@ -771,9 +771,12 @@ func TestPamModulesFileReplacedBetweenLstatAndRead(t *testing.T) {
 	pamWantStatus(t, res.status, map[string]any{"policy_read_errors": 1, "partial": true, "evidence_partial_emitted": 1})
 }
 
+// A policy file that grows after the lstat is read whole: the record keeps
+// every byte with changed_during_read, and it is not partial.
 func TestPamModulesFileGrowingDuringReadKeepsItsBytes(t *testing.T) {
 	f := newPamFixture(t)
 	content := "auth required pam_a.so\n"
+	grown := content + "auth required pam_b.so\n"
 	f.policyFile("svc", content)
 	f.module.afterLstat = func(p string) {
 		file, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
@@ -788,16 +791,18 @@ func TestPamModulesFileGrowingDuringReadKeepsItsBytes(t *testing.T) {
 	}
 	res := f.collect()
 	d := res.file(t, "svc").Data
-	if d["content_truncated"] != true || d["evidence_partial"] != true || d["content_original_length"] != len(content) || d["content_sha1"] != pamTestSum([]byte(content)) {
-		t.Errorf("content_truncated/evidence_partial/length/sha1 = %v/%v/%v/%v", d["content_truncated"], d["evidence_partial"], d["content_original_length"], d["content_sha1"])
+	if d["changed_during_read"] != true || d["evidence_partial"] != nil || d["content_original_length"] != len(grown) || d["content_sha1"] != pamTestSum([]byte(grown)) || d["content"] != grown {
+		t.Errorf("changed_during_read/evidence_partial/length/sha1/content = %v/%v/%v/%v/%q", d["changed_during_read"], d["evidence_partial"], d["content_original_length"], d["content_sha1"], d["content"])
 	}
-	if d["content"] != content {
-		t.Errorf("content = %q, want the text that Kangal read %q", d["content"], content)
+	for _, key := range []string{"content_truncated", "content_file_size", "skip_reason"} {
+		if _, ok := d[key]; ok {
+			t.Errorf("%s present, want absent", key)
+		}
 	}
-	if len(res.rules) != 1 || d["rule_count"] != 1 {
-		t.Errorf("rules = %d, want the one line that Kangal read", len(res.rules))
+	if len(res.rules) != 2 || d["rule_count"] != 2 {
+		t.Errorf("rules = %d, want both lines", len(res.rules))
 	}
-	pamWantStatus(t, res.status, map[string]any{"policy_read_errors": 1, "partial": true})
+	pamWantStatus(t, res.status, map[string]any{"policy_read_errors": 0, "partial": false})
 }
 
 func TestPamModulesEnrichmentFailuresAreNotPartial(t *testing.T) {
@@ -1143,8 +1148,8 @@ func TestPamModulesPlatformSignedNeedsAppleAnchor(t *testing.T) {
 			return collection.AppleSignatureResult{Status: "unknown", Error: "fixture verify timeout"}, errors.New("fixture verify timeout")
 		}, nil, false, "unknown", nil, 1},
 		// A failed check keeps the codesign output that Kangal read.
-		{"verification output truncated", func(string) (collection.AppleSignatureResult, error) {
-			return collection.AppleSignatureResult{Status: "unknown", Diagnostic: "partial codesign output", SignatureValid: &valid, Error: "fixture output truncated"}, errors.New("fixture output truncated")
+		{"verification failed after output", func(string) (collection.AppleSignatureResult, error) {
+			return collection.AppleSignatureResult{Status: "unknown", Diagnostic: "partial codesign output", SignatureValid: &valid, Error: "fixture verify killed"}, errors.New("fixture verify killed")
 		}, nil, false, "unknown", "partial codesign output", 1},
 	}
 	for _, test := range tests {

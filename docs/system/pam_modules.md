@@ -4,7 +4,7 @@
 **Evidence type**: text policy files + Mach-O module files + code signing<br>
 **Default paths**: `/private/etc/pam.d/`, `/private/etc/pam.conf`, `/private/var/db/ManagedConfigurationFiles/com.apple.pam/etc/pam.d/`, `/private/var/db/ManagedConfigurationFiles/com.apple.pam/etc/pam.conf`, `/usr/local/etc/pam.d/`, `/usr/local/etc/pam.conf`, `/usr/share/pam.d/`, `/usr/lib/pam/`, `/usr/local/lib/pam/`<br>
 **Source code**: `internal/modules/system/pam_modules.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -230,31 +230,19 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Policy file bytes
 
-The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and their length. These keys are on regular files only. If the file grew while Kangal read it, the keys hold the bytes that Kangal read: `content` (when these bytes are valid UTF-8), `content_base64`, `content_sha1` and `content_original_length`. The record then also has [`content_truncated`](#datacontent_truncated) and [`content_file_size`](#datacontent_file_size), and it is partial.
+The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and their length. These keys are on regular files only. Kangal reads each policy file whole. If the size of the file changed after the `lstat`, the keys hold all the bytes that Kangal read, and the record has [`changed_during_read`](#datachanged_during_read).
 
-### `data.content_truncated`
-
-**Source:** Read result
-
-`true` when the file grew after the `lstat` or during the read. The content keys hold only the bytes that Kangal read. The record has `evidence_partial: true` and `skip_reason`. The key is absent on a file that Kangal read whole.
-
-### `data.content_file_size`
+### `data.changed_during_read`
 
 **Source:** Read result
 
-On a record with `content_truncated: true`. The size of the file in bytes when Kangal stopped the read. The value is the larger of the size from the `fstat` of the open file and the number of bytes that Kangal read. It is a lower limit: the file can be larger, because the file grew during the read and Kangal stopped the read at the limit. Compare it with `content_original_length` to know the minimum number of bytes that Kangal did not read. It is a read-limit diagnostic beside the [file metadata object](../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
+`true` when the number of bytes that Kangal read is not the size from the `lstat` before the read: the file changed after the `lstat`. The content keys hold all the bytes that Kangal read. This does not set `evidence_partial`, and it is not an issue. The key is absent when the sizes are the same.
 
 ### `data.rule_count`
 
 **Source:** Parser
 
 The number of logical lines of the file that have a `pam_rule` record. It is present when Kangal read bytes of the file.
-
-### `data.skip_reason`
-
-**Source:** Read result
-
-On a `pam_policy_file` record whose bytes Kangal read only in part. The value is `the file is larger than the read limit of <N> bytes`. `<N>` is the size from the `lstat` before the read. The file grew after the `lstat` or during the read. The record keeps the bytes that Kangal read, with `content_truncated`, `content_file_size` and `evidence_partial`, and has an issue of kind `read`.
 
 ### `data.read_error`
 
@@ -442,7 +430,7 @@ An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `sourc
 
 **Source:** `codesign --verify -R=anchor apple` through the shared code-signing service
 
-The result of the Apple anchor check for a module with a platform leaf name. `platform_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or invalid) or `unsigned`. When the check failed, for example on a timeout, on `codesign` output that was too long, or on a file that changed during the check, the status is `unknown`. `platform_signature_diagnostic` is the `codesign` output for a result other than `apple`, and also the output that Kangal read before a failed check. It is present only when `codesign` gave output. `platform_signature_error` is present only when the check failed, and has the error. A failed check does not set `partial` or `evidence_partial`, and the `collection_status` record has an issue of kind `enrichment`. The keys are present only for a module with a platform leaf name. They are absent for a leaf name that is not a platform name, because Kangal does not run the check.
+The result of the Apple anchor check for a module with a platform leaf name. `platform_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or invalid) or `unsigned`. When the check failed, for example on a timeout or on a file that changed during the check, the status is `unknown`. `platform_signature_diagnostic` is the `codesign` output for a result other than `apple`, and also the output that Kangal read before a failed check. It is present only when `codesign` gave output. `platform_signature_error` is present only when the check failed, and has the error. A failed check does not set `partial` or `evidence_partial`, and the `collection_status` record has an issue of kind `enrichment`. The keys are present only for a module with a platform leaf name. They are absent for a leaf name that is not a platform name, because Kangal does not run the check.
 
 ### `data.policy_roots_count`
 
