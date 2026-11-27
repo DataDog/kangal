@@ -72,8 +72,8 @@ var (
 // Live sources are current state, so their event_time is the collection time;
 // display-history records use the source plist's mtime and device_log_event
 // records use the log entry's own timestamp. Each source fails independently: a
-// failing source emits a collection_error record and the others still run. Each
-// device is emitted as one whole record; the output writer splits large records.
+// failing source emits a collection_error record and the others still run. The
+// module emits each record whole; the output writer splits a large record.
 // One trailing collection_status record summarizes the run; a canceled run also
 // returns a wrapped context error.
 const connectedDevicesModuleName = "connected_devices"
@@ -307,8 +307,8 @@ func (m connectedDevicesModule) Stream(ctx context.Context, run *collection.Run,
 		audioFilteredByScope: map[string]int{},
 		st:                   st,
 	}
-	// The Status counts every record the sink accepts, chunk records
-	// included, and the records with evidence_partial: true.
+	// The Status counts every record the sink accepts and the records with
+	// evidence_partial: true.
 	fn := st.Emit
 	deviceLog, err := run.UnifiedLog(connectedDevicesModuleName)
 	if err != nil {
