@@ -23,7 +23,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -75,17 +74,6 @@ const (
 	// commondirErr rather than using a truncated path.
 	maxCommondirBytes = 4096
 )
-
-// Buffers for io.CopyBuffer into SHA-1 (reused via sync.Pool to reduce per-hook heap churn).
-// Pointers to slices are pooled (not slices) so Put does not allocate (staticcheck SA6002).
-// Put does not modify the slice; pooled buffers stay at their original 256 KiB capacity only
-// because callers use buf purely as CopyBuffer scratch and never reslice or grow it.
-var hashBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 256*1024)
-		return &b
-	},
-}
 
 // gitHooksModule has no state; behavior is fixed (no runtime configuration).
 type gitHooksModule struct{}
@@ -3701,7 +3689,7 @@ func buildHookFileMap(displayPath string, cf hookComputedFields, opts hookReadOp
 	return out
 }
 
-// hookFileToMap reads one hook: full-file SHA-1 and full body in one pass via TeeReader, passwd cache lookups.
+// hookFileToMap reads one hook: full body and its SHA-1 in one read, passwd cache lookups.
 // The returned bool is the execute bit observed on the open fd (fdExec); callers use it for the emitted
 // executable field and the hooks_executable_count tally so both agree with the opened file, not a pre-open stat.
 func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map[string]any, bool, time.Time, error) {
@@ -3751,25 +3739,21 @@ func hookFileToMap(ctx context.Context, hookPath string, opts hookReadOpts) (map
 	fdExec := fi.Mode().Perm()&0o111 != 0
 	logicalTime := logicalHookTimeFromInfo(fi)
 
-	bufp := hashBufPool.Get().(*[]byte)
-	buf := *bufp
-	defer hashBufPool.Put(bufp)
-
-	h := sha1.New()
-	// The whole file is hashed and captured in one pass via TeeReader. The sha1 covers the whole file,
-	// so it is matchable against external hashes (threat intel, sha1sum). The captured body feeds the
-	// is_binary heuristic and, for a text hook, the full content_preview and shebang.
+	// The whole file is read once. The sha1 covers the whole file, so it is matchable against
+	// external hashes (threat intel, sha1sum). The body feeds the is_binary heuristic and, for a
+	// text hook, the full content_preview and shebang.
 	var body bytes.Buffer
 	body.Grow(int(fi.Size()))
-	if _, err := io.CopyBuffer(h, io.TeeReader(f, &body), buf); err != nil {
+	if _, err := body.ReadFrom(f); err != nil {
 		return nil, fdExec, logicalTime, fmt.Errorf("git_hooks: read hook %q: %w", hookPath, err)
 	}
 
 	bodyBytes := body.Bytes()
+	digest := sha1.Sum(bodyBytes)
 	cf := hookComputedFields{
 		fi:             fi,
 		entryInfo:      lfi,
-		digest:         hex.EncodeToString(h.Sum(nil)),
+		digest:         hex.EncodeToString(digest[:]),
 		isBinary:       bufferLooksBinary(bodyBytes),
 		symlinkTarget:  symlinkTarget,
 		symlinkReadErr: symlinkReadErr,

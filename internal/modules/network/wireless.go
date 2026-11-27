@@ -675,13 +675,12 @@ func (wirelessModule) sourceFailure(path string, cause error, st *collection.Sta
 func (wirelessModule) unparsedSource(source string, cause error, raw []byte, collectedAt, eventTime time.Time, eventDesc string, stats *wirelessStats, st *collection.Status) error {
 	log.Debug().Err(cause).Str("source", source).Int("bytes", len(raw)).Msg("wireless_devices: source did not decode; emitted raw bytes")
 
-	hash := rawSHA1(raw)
 	data := map[string]any{
 		"record_kind":  "unparsed_source",
 		"source":       source,
 		"parse_error":  cause.Error(),
 		"raw_length":   len(raw),
-		"raw_sha1":     hash,
+		"raw_sha1":     rawSHA1(raw),
 		"raw_encoding": "base64",
 		"raw_b64":      base64.StdEncoding.EncodeToString(raw),
 	}

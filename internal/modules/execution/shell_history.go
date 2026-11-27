@@ -1018,12 +1018,12 @@ func newShellHistoryCommandRecord(home shellHistoryHome, shell, sourceType, path
 	if entry.anomaly != "" {
 		data["parse_anomaly"] = entry.anomaly
 	}
-	if entry.droppedTimestampCount > 0 {
+	if len(entry.droppedTimestamps) > 0 {
 		dropped := make([]string, len(entry.droppedTimestamps))
 		for i, timestamp := range entry.droppedTimestamps {
 			dropped[i] = timestamp.Format(time.RFC3339Nano)
 		}
-		data["dropped_timestamp_count"] = entry.droppedTimestampCount
+		data["dropped_timestamp_count"] = len(entry.droppedTimestamps)
 		data["dropped_timestamps"] = dropped
 		data["dropped_timestamps_raw"] = entry.droppedTimestampsRaw
 	}
@@ -1231,22 +1231,21 @@ func mergeShellHistoryHomes(candidates []shellHistoryHome) []shellHistoryHome {
 }
 
 type shellHistoryEntry struct {
-	command               string
-	rawEntry              string
-	rawSource             []byte
-	rawTimestamp          string
-	lineNumber            int
-	entryIndex            int
-	timestamp             time.Time
-	hasTimestamp          bool
-	elapsedSeconds        int64
-	hasElapsed            bool
-	multiline             bool
-	anomaly               string
-	nonUTF8               bool
-	droppedTimestamps     []time.Time
-	droppedTimestampsRaw  []string
-	droppedTimestampCount int
+	command              string
+	rawEntry             string
+	rawSource            []byte
+	rawTimestamp         string
+	lineNumber           int
+	entryIndex           int
+	timestamp            time.Time
+	hasTimestamp         bool
+	elapsedSeconds       int64
+	hasElapsed           bool
+	multiline            bool
+	anomaly              string
+	nonUTF8              bool
+	droppedTimestamps    []time.Time
+	droppedTimestampsRaw []string
 }
 
 type shellHistoryParseResult struct {
@@ -1372,7 +1371,6 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 		currentTimestampLine := line
 		var dropped []time.Time
 		var droppedRaw []string
-		droppedCount := 0
 
 		// Consecutive timestamp lines have no command between them. Bash applies
 		// the last one to the next entry. Keep every dropped timestamp line.
@@ -1386,10 +1384,9 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 				break
 			}
 			_, _ = cursor.next()
-			droppedCount++
 			dropped = append(dropped, currentTimestamp)
 			droppedRaw = append(droppedRaw, currentRawTimestamp)
-			if droppedCount%1024 == 0 {
+			if len(dropped)%1024 == 0 {
 				if err := ctx.Err(); err != nil {
 					return result, err
 				}
@@ -1401,16 +1398,15 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 
 		if _, ok := cursor.peek(); !ok {
 			entry := shellHistoryEntry{
-				rawEntry:              currentRawTimestamp,
-				rawSource:             currentTimestampLine.text,
-				rawTimestamp:          currentRawTimestamp,
-				lineNumber:            currentTimestampLine.num,
-				timestamp:             currentTimestamp,
-				hasTimestamp:          true,
-				anomaly:               shellHistoryAnomalyTrailingTimestamp,
-				droppedTimestamps:     dropped,
-				droppedTimestampsRaw:  droppedRaw,
-				droppedTimestampCount: droppedCount,
+				rawEntry:             currentRawTimestamp,
+				rawSource:            currentTimestampLine.text,
+				rawTimestamp:         currentRawTimestamp,
+				lineNumber:           currentTimestampLine.num,
+				timestamp:            currentTimestamp,
+				hasTimestamp:         true,
+				anomaly:              shellHistoryAnomalyTrailingTimestamp,
+				droppedTimestamps:    dropped,
+				droppedTimestampsRaw: droppedRaw,
 			}
 			if err := result.accept(entry, visit); err != nil {
 				return result, err
@@ -1440,20 +1436,19 @@ func parseShellHistoryBashContext(ctx context.Context, data []byte, visit shellH
 		raw := data[commandStart.start:commandEnd.end]
 		text := string(raw)
 		entry := shellHistoryEntry{
-			command:               text,
-			rawEntry:              text,
-			rawSource:             raw,
-			rawTimestamp:          currentRawTimestamp,
-			lineNumber:            commandStart.num,
-			timestamp:             currentTimestamp,
-			hasTimestamp:          true,
-			multiline:             multiline,
-			nonUTF8:               !utf8.Valid(raw),
-			droppedTimestamps:     dropped,
-			droppedTimestampsRaw:  droppedRaw,
-			droppedTimestampCount: droppedCount,
+			command:              text,
+			rawEntry:             text,
+			rawSource:            raw,
+			rawTimestamp:         currentRawTimestamp,
+			lineNumber:           commandStart.num,
+			timestamp:            currentTimestamp,
+			hasTimestamp:         true,
+			multiline:            multiline,
+			nonUTF8:              !utf8.Valid(raw),
+			droppedTimestamps:    dropped,
+			droppedTimestampsRaw: droppedRaw,
 		}
-		if droppedCount > 0 {
+		if len(dropped) > 0 {
 			entry.anomaly = shellHistoryAnomalyAmbiguousTimestamp
 		}
 		if err := result.accept(entry, visit); err != nil {
