@@ -7,6 +7,7 @@ package system
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,21 +24,32 @@ type partialFileReadError struct {
 	originalLength int64
 }
 
-func (e *partialFileReadError) Error() string         { return e.cause.Error() }
-func (e *partialFileReadError) Unwrap() error         { return e.cause }
-func (e *partialFileReadError) retainedBytes() []byte { return e.raw }
+func (e *partialFileReadError) Error() string { return e.cause.Error() }
+func (e *partialFileReadError) Unwrap() error { return e.cause }
+
+// addReadFailurePrefix keeps on data the bytes of a read that failed after
+// some bytes (OUT-7): <field>_base64, <field>_prefix_sha1,
+// <field>_original_length and <field>_truncated, through
+// addPlistReadEvidence. Other errors keep no bytes.
+func addReadFailurePrefix(data map[string]any, field string, err error) {
+	var partial *partialFileReadError
+	if errors.As(err, &partial) && len(partial.raw) > 0 {
+		addPlistReadEvidence(data, field, nil, err)
+	}
+}
 
 // readRegularFile follows symlinks for the plist and ZDOTDIR readers.
 // It makes sure that the opened target is a regular file before reading bytes.
-// A read error keeps partial bytes separate from the full-file return value.
-func readRegularFile(path string, maxBytes int) ([]byte, error) {
-	content, _, err := readRegularFileInfo(path, maxBytes)
+// It reads the whole file. A read error keeps partial bytes separate from the
+// full-file return value.
+func readRegularFile(path string) ([]byte, error) {
+	content, _, err := readRegularFileInfo(path)
 	return content, err
 }
 
 // readRegularFileInfo is readRegularFile that also returns the fstat of the
 // opened descriptor, so that a caller can compare it with an earlier lstat.
-func readRegularFileInfo(path string, maxBytes int) ([]byte, os.FileInfo, error) {
+func readRegularFileInfo(path string) ([]byte, os.FileInfo, error) {
 	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
@@ -51,13 +63,9 @@ func readRegularFileInfo(path string, maxBytes int) ([]byte, os.FileInfo, error)
 	if !info.Mode().IsRegular() {
 		return nil, info, fmt.Errorf("read %s: target is not a regular file", path)
 	}
-	// Read one more byte to find a file that grows after Stat.
-	content, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)+1))
+	content, err := io.ReadAll(file)
 	if err != nil {
-		return nil, info, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content[:min(len(content), maxBytes)], originalLength: info.Size()}
-	}
-	if len(content) > maxBytes {
-		return nil, info, &partialFileReadError{cause: fmt.Errorf("read %s: %w (%d bytes)", path, errFileTooLarge, maxBytes), raw: content[:maxBytes], originalLength: info.Size()}
+		return nil, info, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content, originalLength: info.Size()}
 	}
 	return content, info, nil
 }

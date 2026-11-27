@@ -753,7 +753,7 @@ func TestDsclCommandOutcomes(t *testing.T) {
 		{name: "execution failure", exit: "23", reason: "dscl_exec_failed", cause: "exit status 23"},
 		{name: "execution failure with stderr", stderr: "DS Error: -14136 (eDSRecordNotFound)\n", exit: "23", reason: "dscl_exec_failed", cause: `exit status 23; stderr: "DS Error: -14136 (eDSRecordNotFound)"`},
 		{name: "failed partial stdout", output: string(partial), exit: "23", reason: "dscl_exec_failed", cause: "exit status 23"},
-		{name: "long stderr", stderr: strings.Repeat("E", 600), exit: "23", reason: "dscl_exec_failed", cause: `exit status 23; stderr: "` + strings.Repeat("E", 512) + `" [truncated after 512 bytes]`},
+		{name: "long stderr", stderr: strings.Repeat("E", 100000), exit: "23", reason: "dscl_exec_failed", cause: `exit status 23; stderr: "` + strings.Repeat("E", 100000) + `"`},
 		{name: "non-UTF-8 stderr", stderr: "DS\xff\xfe", exit: "23", reason: "dscl_exec_failed", cause: "exit status 23; stderr_base64: RFP//g=="},
 		{name: "dscl deadline", exit: "0", deadline: true, reason: "dscl_deadline_exceeded", cause: context.DeadlineExceeded.Error()},
 		// A done run context is a cancellation, never a dscl failure.
@@ -1636,7 +1636,7 @@ func TestLaunchItemsStatusCounters(t *testing.T) {
 	}
 	want := map[string]any{
 		"directories_count": 2, "directories_excluded": 1, "items_emitted": 2,
-		"plist_errors": 0, "plist_unparsed_count": 1, "plist_truncated_skipped": 0,
+		"plist_errors": 0, "plist_unparsed_count": 1,
 		"partial": true, "termination": "completed",
 	}
 	for key, value := range want {

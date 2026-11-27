@@ -4,7 +4,7 @@
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -24,7 +24,7 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One source plist, including a failed read or malformed relaunch array. A plist that does not decode keeps all of its bytes in `data.plist_raw_base64`. A plist larger than 4 MiB keeps its first 4 MiB there. A record that lost evidence has `data.evidence_partial`.
+One source plist, including a failed read or malformed relaunch array. Kangal reads each plist whole, at any size. A plist that does not decode keeps all of its bytes in `data.plist_raw_base64`. A record that lost evidence has `data.evidence_partial`.
 
 ### `entry`
 
@@ -119,9 +119,9 @@ The failed source: `dscl` (the directory service), `/Users` (the listing of `/Us
 
 **Source:** Kangal derivation
 
-The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a ByHost directory, the stage is `list`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a ByHost directory, the stage is `list`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
 
-The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
 ### `data.source_type`
 
@@ -157,31 +157,25 @@ Array member count. Always on file records. Zero also covers a missing key or a 
 
 **Source:** ByHost login-window plist or its collection result
 
-Stat, integrity, size, read, decode, or array-type diagnostic. Only on failure.
+Stat, integrity, read, decode, or array-type diagnostic. Only on failure.
 
 ### `data.plist_raw_base64`
 
 **Source:** ByHost login-window plist bytes
 
-All bytes of a plist that does not decode, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A plist larger than the read limit of 4 MiB also has this field: it then holds the first 4 MiB of the plist, which Kangal does not decode. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
+All bytes of a plist that does not decode, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
 
-### `data.plist_raw_sha1`, `data.plist_raw_original_length`, `data.plist_raw_file_size` and `data.plist_raw_truncated`
-
-**Source:** Kangal derivation
-
-Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`. It is a read-limit diagnostic beside the [file metadata object](../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
-
-### `data.skip_reason`
+### `data.plist_raw_sha1`, `data.plist_raw_original_length` and `data.plist_raw_truncated`
 
 **Source:** Kangal derivation
 
-Why Kangal kept only a prefix of the plist. It gives the read limit of 4 MiB. Only on a `file` record of a plist larger than the read limit. A read that stops after some bytes also sets `plist_raw_truncated`, but it does not set `skip_reason`: `plist_error` then gives the read error.
+Only on a `file` record of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`, and `plist_error` gives the read error.
 
 ### `data.evidence_partial`
 
 **Source:** Kangal derivation
 
-`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, a plist above the size limit, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
+`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
 
 ### `data.integrity_issues`
 

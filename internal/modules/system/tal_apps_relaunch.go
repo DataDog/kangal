@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,13 +35,12 @@ const (
 	talCategory   = "system"
 	talTool       = "kangal"
 
-	talByHostDir     = "Library/Preferences/ByHost"
-	talGlobPattern   = "com.apple.loginwindow.*.plist"
-	talKey           = "TALAppsToRelaunchAtLogin"
-	talSourceType    = "byhost_loginwindow_prefs"
-	talKindFile      = "file"
-	talKindEntry     = "entry"
-	talMaxPlistBytes = 4 * 1024 * 1024
+	talByHostDir   = "Library/Preferences/ByHost"
+	talGlobPattern = "com.apple.loginwindow.*.plist"
+	talKey         = "TALAppsToRelaunchAtLogin"
+	talSourceType  = "byhost_loginwindow_prefs"
+	talKindFile    = "file"
+	talKindEntry   = "entry"
 
 	// Entry dict keys inside the TALAppsToRelaunchAtLogin array. These are the
 	// real key names macOS writes, as seen in raw `defaults -currentHost read
@@ -228,15 +228,15 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 	// ~/Library/Preferences/ByHost, and Kangal reads them as root. The read
 	// goes through safefile, as btm_login_items does: it does not follow a
 	// symbolic link, it does not open a FIFO, a device or a socket, and it
-	// reads at most one byte more than the limit. safefile checks that the
+	// reads the whole file. safefile checks that the
 	// entry is the entry of the Lstat above before it reads a byte, so the
 	// metadata and the content come from one file. A symbolic link or another file type gives integrity_issues
 	// and plist_error on the file record, and no entry records.
 	read := talPlistRead{integrityIssues: []string{"opened_file_mismatch"}, err: fmt.Errorf("plist %s changed after lstat; content not read: %w", plistPath, linkChanged)}
 	if linkChanged == nil {
-		read = classifyTALRead(plistPath, fi, safefile.ReadRegularSame)
+		read = classifyTALRead(plistPath, fi, readTALPlist)
 	}
-	raw, truncated, integrityIssues, parseErr := read.raw, read.truncated, read.integrityIssues, read.err
+	raw, integrityIssues, parseErr := read.raw, read.integrityIssues, read.err
 	if parseErr != nil {
 		log.Debug().Err(parseErr).Str("path", plistPath).Str("username", username).Msg("tal_apps_relaunch: plist content not read in full")
 	}
@@ -250,11 +250,11 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 	}
 
 	// Hash the source plist when Kangal read all of its bytes. The
-	// integrity-gated (symlink/non-regular) paths never read bytes, and an
-	// oversize plist or a failed read keeps only a prefix, so sha1 is absent there; toMap
+	// integrity-gated (symlink/non-regular) paths never read bytes, and a
+	// failed read keeps only a prefix, so sha1 is absent there; toMap
 	// emits sha1 only when meta.SHA1 is set. A plist that does not decode
 	// also returns its bytes.
-	if raw != nil && truncated == nil && !read.readFailed {
+	if raw != nil && !read.readFailed {
 		meta.SHA1 = sha1Sum(raw)
 	}
 
@@ -319,8 +319,6 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 	if parseErr != nil {
 		fileData["plist_error"] = parseErr.Error()
 		switch {
-		case truncated != nil:
-			safefile.AddTruncatedBytes(fileData, "plist_raw", truncated)
 		case read.readFailed:
 			addTALReadFailurePrefix(fileData, raw)
 		case parsed == nil && raw != nil:
@@ -498,15 +496,19 @@ func newTALRecord(collectedAt, eventTime time.Time, eventDesc, sourcePath, hostn
 // error (R16).
 type talPlistRead struct {
 	raw             []byte
-	truncated       *safefile.TruncatedError
 	integrityIssues []string
 	err             error
 	readFailed      bool
 }
 
-// talReadFunc reads at most limit bytes of the plist at path. baseline is
-// the Lstat of the caller. Production uses safefile.ReadRegularSame.
-type talReadFunc = func(path string, baseline os.FileInfo, limit int64) ([]byte, os.FileInfo, error)
+// talReadFunc reads the whole plist at path. baseline is the Lstat of the
+// caller. Production uses readTALPlist.
+type talReadFunc = func(path string, baseline os.FileInfo) ([]byte, os.FileInfo, error)
+
+// readTALPlist reads the whole plist at path with safefile.ReadRegularSame.
+func readTALPlist(path string, baseline os.FileInfo) ([]byte, os.FileInfo, error) {
+	return safefile.ReadRegularSame(path, baseline, math.MaxInt64)
+}
 
 // classifyTALRead reads the plist at path with read and applies the
 // integrity gate (R18). fi is the Lstat baseline of the caller. read checks
@@ -517,10 +519,8 @@ type talReadFunc = func(path string, baseline os.FileInfo, limit int64) ([]byte,
 // (safefile.ErrLinkChanged), or a file that is not the file of fi, also
 // after a failed read. Then no byte is kept.
 func classifyTALRead(path string, fi os.FileInfo, read talReadFunc) talPlistRead {
-	raw, opened, readErr := read(path, fi, talMaxPlistBytes)
+	raw, opened, readErr := read(path, fi)
 	var notRegular *safefile.NotRegularError
-	var truncated *safefile.TruncatedError
-	errors.As(readErr, &truncated)
 	isLink := errors.As(readErr, &notRegular) && notRegular.IsSymlink() || errors.Is(readErr, syscall.ELOOP)
 	replaced := errors.Is(readErr, safefile.ErrFileChanged) || errors.Is(readErr, safefile.ErrLinkChanged) ||
 		opened != nil && !safefile.SameFile(fi, opened) || readErr == nil && opened == nil
@@ -533,10 +533,6 @@ func classifyTALRead(path string, fi os.FileInfo, read talReadFunc) talPlistRead
 		return talPlistRead{integrityIssues: []string{"opened_file_mismatch"}, err: fmt.Errorf("plist %s became a symbolic link after lstat; content not read", path)}
 	case errors.As(readErr, &notRegular):
 		return talPlistRead{integrityIssues: []string{"non_regular_file"}, err: fmt.Errorf("plist %s is not a regular file; content not read", path)}
-	case truncated != nil:
-		// The record keeps the bytes read up to the limit (never drop
-		// data), and marks the missing tail (R11).
-		return talPlistRead{raw: raw, truncated: truncated, err: truncated}
 	case readErr != nil:
 		return talPlistRead{raw: raw, err: fmt.Errorf("read %s: %w", path, readErr), readFailed: true}
 	}

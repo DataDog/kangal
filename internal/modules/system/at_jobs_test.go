@@ -79,10 +79,7 @@ func TestIsAtJobSpoolFilenameRejectsNonSpoolEntries(t *testing.T) {
 
 func TestParseAtJobBodyFixture(t *testing.T) {
 	content := readFixture(t, "a0001a019bdcd2")
-	got, err := parseAtJobBody(content)
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody(content)
 	if got.UID != "501" {
 		t.Errorf("UID = %q, want 501", got.UID)
 	}
@@ -111,10 +108,9 @@ func TestParseAtJobBodyFixture(t *testing.T) {
 
 func TestParseAtJobBodyCases(t *testing.T) {
 	cases := []struct {
-		name    string
-		body    string
-		check   func(t *testing.T, got atBody)
-		wantErr bool
+		name  string
+		body  string
+		check func(t *testing.T, got atBody)
 	}{
 		{
 			name: "quoted env exports",
@@ -146,29 +142,17 @@ func TestParseAtJobBodyCases(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseAtJobBody([]byte(tc.body))
-			if tc.wantErr {
-				if err == nil {
-					t.Fatal("expected error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("parseAtJobBody: %v", err)
-			}
-			tc.check(t, got)
+			tc.check(t, parseAtJobBody([]byte(tc.body)))
 		})
 	}
 }
 
-func TestParseAtJobBodyScannerError(t *testing.T) {
-	content := []byte(strings.Repeat("x", maxAtJobFileBytes+1))
-	_, err := parseAtJobBody(content)
-	if err == nil {
-		t.Fatal("expected scanner error for oversized line")
-	}
-	if !strings.Contains(err.Error(), "scanning at job body") {
-		t.Fatalf("error = %q, want scanning context", err.Error())
+// A job body line larger than 4 MiB is parsed whole.
+func TestParseAtJobBodyLargeLine(t *testing.T) {
+	line := strings.Repeat("x", 4<<20+1)
+	got := parseAtJobBody([]byte("#!/bin/sh\n# atrun uid=501 gid=20\n" + line + "\n"))
+	if got.Command != line {
+		t.Fatalf("Command length = %d, want %d", len(got.Command), len(line))
 	}
 }
 
@@ -1365,17 +1349,6 @@ func TestUnescapeAppleAtShellValue(t *testing.T) {
 	}
 }
 
-func TestCapCommandOutput(t *testing.T) {
-	out, truncated := capCommandOutput("abcdef", 3)
-	if out != "abc" || !truncated {
-		t.Fatalf("capCommandOutput() = (%q, %v), want (%q, %v)", out, truncated, "abc", true)
-	}
-	out, truncated = capCommandOutput("abc", 3)
-	if out != "abc" || truncated {
-		t.Fatalf("capCommandOutput() = (%q, %v), want (%q, %v)", out, truncated, "abc", false)
-	}
-}
-
 func TestParseAtJobBodyUserPhaseExportsAreCommands(t *testing.T) {
 	body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
 		`export SSH_CLIENT=203.0.113.1\ 49152\ 22` + "\n" +
@@ -1386,10 +1359,7 @@ func TestParseAtJobBodyUserPhaseExportsAreCommands(t *testing.T) {
 		"export MALICIOUS=1\n" +
 		"MALICIOUS=1; export MALICIOUS\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if got.EnvExports["SSH_CLIENT"] != "203.0.113.1 49152 22" {
 		t.Errorf("SSH_CLIENT = %q, want preamble export", got.EnvExports["SSH_CLIENT"])
 	}
@@ -1420,10 +1390,7 @@ func TestParseAtJobBodyAppleExportEnv(t *testing.T) {
 		"}\n" +
 		"unset OLDPWD\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if got.EnvExports["SSH_CONNECTION"] != "203.0.113.1 49152 198.51.100.2 22" {
 		t.Errorf("SSH_CONNECTION = %q", got.EnvExports["SSH_CONNECTION"])
 	}
@@ -1445,10 +1412,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"}\n" +
 			"unset OLDPWD\n" +
 			"/usr/bin/logger -t task done\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if got.Umask != "22" {
 			t.Errorf("Umask = %q, want 22", got.Umask)
 		}
@@ -1462,10 +1426,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /tmp || {\n exit 1\n}\n" +
 			"OLDPWD=/some/path; export OLDPWD\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if len(got.Commands) != 1 || got.Command != "/usr/bin/true" {
 			t.Fatalf("Commands = %#v, Command = %q", got.Commands, got.Command)
 		}
@@ -1476,10 +1437,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /tmp || {\n exit 1\n}\n" +
 			"umask 077\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if got.Umask != "22" {
 			t.Errorf("Umask = %q, want preamble 22", got.Umask)
 		}
@@ -1493,10 +1451,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /Users/jsmith || {\n exit 1\n}\n" +
 			"cd /tmp || exit 1\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		want := []string{"cd /tmp || exit 1", "/usr/bin/true"}
 		if len(got.Commands) != len(want) {
 			t.Fatalf("Commands = %#v, want %#v", got.Commands, want)
@@ -1513,10 +1468,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /tmp || {\n exit 1\n}\n" +
 			"# atrun uid=999 gid=999\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if got.UID != "501" || got.GID != "20" {
 			t.Errorf("UID/GID = %s/%s, want 501/20", got.UID, got.GID)
 		}
@@ -1533,10 +1485,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			" exit 1\n" +
 			"}\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		want := []string{" suspicious_wrapper_line", "/usr/bin/true"}
 		if len(got.Commands) != len(want) {
 			t.Fatalf("Commands = %#v, want %#v", got.Commands, want)
@@ -1549,23 +1498,19 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 	})
 }
 
-func TestReadAtJobFileNoFollowPreservesOpenIssuesOnReadError(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "oversize")
-	writeBytes(t, path, bytes.Repeat([]byte("x"), maxAtOutputSpoolBytes+1))
+// A file larger than the old 4 MiB limit is read whole.
+func TestReadAtJobFileNoFollowReadsWholeFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large")
+	content := bytes.Repeat([]byte("x"), 4<<20+1)
+	writeBytes(t, path, content)
 	fi, err := os.Lstat(path)
 	if err != nil {
 		t.Fatalf("lstat: %v", err)
 	}
-	_, issues, err := readAtJobFileNoFollow(path, fi, maxAtOutputSpoolBytes)
-	if err == nil {
-		t.Fatal("expected read error for oversized file")
+	got, issues, err := readAtJobFileNoFollow(path, fi)
+	if err != nil || len(issues) != 0 || !bytes.Equal(got, content) {
+		t.Fatalf("readAtJobFileNoFollow() = %d bytes, %v, %v, want all %d bytes", len(got), issues, err, len(content))
 	}
-	if !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("error = %v", err)
-	}
-	// openIssues is returned alongside the size error (empty when lstat/fstat match).
-	_ = issues
 }
 
 func TestAtAppendIntegrityIssuesOutputSpool(t *testing.T) {
@@ -2453,10 +2398,11 @@ func TestAtJobsSymlinkCanonicalSourcePath(t *testing.T) {
 	}
 }
 
-func TestAtJobsOutputSpoolTruncatedContent(t *testing.T) {
+// A large output spool file is kept whole, with its full-file SHA-1.
+func TestAtJobsOutputSpoolLargeContentKeptWhole(t *testing.T) {
 	dir := t.TempDir()
 	spoolDir := filepath.Join(dir, "spool")
-	large := strings.Repeat("x", maxAtOutputSpoolBytes+1024)
+	large := strings.Repeat("x", 256<<10+1024)
 	writeFile(t, filepath.Join(spoolDir, "a0001a019bdcd2"), large)
 
 	m := newTestAtJobsModuleWithTargets(nil, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
@@ -2478,21 +2424,13 @@ func TestAtJobsOutputSpoolTruncatedContent(t *testing.T) {
 	if spool == nil {
 		t.Fatal("missing output spool record")
 	}
-	if spool.Data["content_truncated"] != true {
-		t.Errorf("content_truncated = %v, want true", spool.Data["content_truncated"])
+	for _, key := range []string{"content_truncated", "sha1_truncated_content", "read_error", "evidence_partial"} {
+		if _, ok := spool.Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, spool.Data[key])
+		}
 	}
-	if _, ok := spool.Data["read_error"]; ok {
-		t.Fatalf("read_error should not be set for truncation: %v", spool.Data["read_error"])
-	}
-	if _, ok := spool.Data["sha1"]; ok {
-		t.Fatal("full-file sha1 must not be set for truncated output spool content")
-	}
-	if _, ok := spool.Data["sha1_truncated_content"].(string); !ok {
-		t.Fatal("sha1_truncated_content missing")
-	}
-	raw, _ := spool.Data["content_raw"].(string)
-	if len(raw) != maxAtOutputSpoolBytes {
-		t.Fatalf("content_raw len = %d, want %d", len(raw), maxAtOutputSpoolBytes)
+	if spool.Data["content_raw"] != large || spool.Data["sha1"] != sha1Sum([]byte(large)) {
+		t.Fatal("content_raw or sha1 is not of the whole file")
 	}
 }
 
@@ -2501,10 +2439,7 @@ func TestParseAtJobBodyMultilineExport(t *testing.T) {
 		`export VAR=alpha"` + "\n" +
 		`"beta` + "\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if got.EnvExports["VAR"] != "alpha\nbeta" {
 		t.Errorf("VAR = %q, want alpha\\nbeta", got.EnvExports["VAR"])
 	}
@@ -2521,10 +2456,7 @@ func TestParseAtJobBodyMultilineCdWrapper(t *testing.T) {
 		" exit 1\n" +
 		"}\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if len(got.Commands) != 1 || got.Command != "/usr/bin/true" {
 		t.Fatalf("Commands = %#v, want only /usr/bin/true", got.Commands)
 	}

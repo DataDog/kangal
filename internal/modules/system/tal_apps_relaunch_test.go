@@ -379,60 +379,45 @@ func TestTALAppsRelaunchMalformedPlist(t *testing.T) {
 	}
 }
 
-func TestTALAppsRelaunchOversizedPlist(t *testing.T) {
+// A plist larger than the old 4 MiB limit is read whole: a plist that does
+// not decode keeps all of its bytes, is not partial, and data.file has the
+// SHA-1 of the file.
+func TestTALAppsRelaunchLargePlistReadWhole(t *testing.T) {
 	home := t.TempDir()
 	dir := filepath.Join(home, "Library", "Preferences", "ByHost")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "com.apple.loginwindow."+talUUID+".plist")
-	f, err := os.Create(path)
-	if err != nil {
+	content := bytes.Repeat([]byte("x"), 4<<20+1)
+	copy(content, "bplist00 large")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
-	}
-	// Truncate to talMaxPlistBytes+1 to trigger the size pre-check without
-	// writing real data (sparse file — no disk I/O beyond metadata).
-	head := []byte("bplist00 oversize prefix")
-	if _, err := f.Write(head); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Truncate(talMaxPlistBytes + 1); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close oversized plist: %v", err)
 	}
 	setTALHomes(t, home)
 
 	recs, status := collectTALWithStatus(t)
-	// Should emit exactly one file record with plist_error set; no entry records.
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 file record, got %d", len(recs))
 	}
 	data := recs[0].Data
 	if data["plist_error"] == nil {
-		t.Error("expected plist_error set for oversized plist")
+		t.Error("expected plist_error set for a plist that does not decode")
 	}
-	if data["entry_count"] != 0 {
-		t.Errorf("entry_count = %v, want 0", data["entry_count"])
+	if data["plist_raw_base64"] != base64.StdEncoding.EncodeToString(content) {
+		t.Fatal("plist_raw_base64 is not the whole file")
 	}
-	// The record keeps the bytes read up to the limit (never drop data), as
-	// btm_login_items does, and marks the missing tail (R11).
-	encoded, _ := data["plist_raw_base64"].(string)
-	prefix, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(prefix) != talMaxPlistBytes || !bytes.HasPrefix(prefix, head) {
-		t.Fatalf("plist_raw_base64 = %d bytes (%v), want the first %d bytes of the file", len(prefix), err, talMaxPlistBytes)
+	for _, key := range []string{"plist_raw_truncated", "plist_raw_file_size", "evidence_partial", "skip_reason"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, data[key])
+		}
 	}
-	if data["plist_raw_truncated"] != true || data["plist_raw_file_size"] != int64(talMaxPlistBytes+1) || data["evidence_partial"] != true {
-		t.Errorf("record = %v, want plist_raw_truncated, plist_raw_file_size %d and evidence_partial", data, talMaxPlistBytes+1)
+	if file, _ := data["file"].(map[string]any); file["sha1"] != sha1Sum(content) {
+		t.Errorf("file.sha1 = %v, want the whole-file SHA-1", file["sha1"])
 	}
-	if status.Data["partial"] != true || status.Data["plist_errors"] != 1 || status.Data["plist_unparsed_count"] != 0 {
-		t.Errorf("status = %v, want partial, plist_errors 1 and plist_unparsed_count 0", status.Data)
+	if status.Data["partial"] != false || status.Data["plist_unparsed_count"] != 1 {
+		t.Errorf("status = %v, want partial false and plist_unparsed_count 1", status.Data)
 	}
-	// The record keeps a prefix, so data.file has no SHA-1 of the file.
-	assertNoSHA1(t, recs[0])
 }
 
 // TestTALAppsRelaunchSymlinkNotFollowed verifies that a ByHost path which is a
@@ -582,42 +567,13 @@ func TestTALAppsRelaunchIntegrityAnomaliesEmit(t *testing.T) {
 		assertNoSHA1(t, recs[0])
 	})
 
-	t.Run("oversize", func(t *testing.T) {
-		home := t.TempDir()
-		dir := filepath.Join(home, "Library", "Preferences", "ByHost")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(dir, "com.apple.loginwindow."+talUUID+".plist")
-		f, err := os.Create(path)
-		if err != nil {
-			t.Fatalf("Create: %v", err)
-		}
-		if err := f.Truncate(talMaxPlistBytes + 1); err != nil {
-			f.Close()
-			t.Fatalf("Truncate: %v", err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		setTALHomes(t, home)
-
-		recs := collectTAL(t)
-		if len(recs) != 1 {
-			t.Fatalf("expected 1 oversize anomaly record, got %d", len(recs))
-		}
-		if recs[0].Data["plist_error"] == nil {
-			t.Fatal("expected plist_error set for oversized plist")
-		}
-		assertNoSHA1(t, recs[0])
-	})
 }
 
 // TestTALAppsRelaunchLstatFailureEmitsPlaceholder verifies that when a path is
 // returned by filepath.Glob but os.Lstat on it then fails (TOCTOU/permission/IO
 // anomaly), the module does NOT silently skip: it emits exactly one file record
 // carrying a non-empty plist_error and zero entry records, folding the anomaly
-// into the same family as the symlink/non-regular/oversize read-failure paths.
+// into the same family as the symlink and non-regular read-failure paths.
 //
 // The lstat failure is forced by stripping the execute (search) bit from the
 // ByHost directory: glob can still list the entry name (needs only read), but
@@ -1120,7 +1076,7 @@ func TestClassifyTALReadSymlinkAfterLstatIsMismatch(t *testing.T) {
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
 	}
-	got := classifyTALRead(path, fi, safefile.ReadRegularSame)
+	got := classifyTALRead(path, fi, readTALPlist)
 	if !slices.Equal(got.integrityIssues, []string{"opened_file_mismatch"}) || got.err == nil || got.raw != nil {
 		t.Fatalf("classifyTALRead() = %+v, want opened_file_mismatch with no bytes", got)
 	}
@@ -1141,7 +1097,7 @@ func TestClassifyTALReadRemovedAfterLstatIsMismatch(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	got := classifyTALRead(path, fi, safefile.ReadRegularSame)
+	got := classifyTALRead(path, fi, readTALPlist)
 	if !slices.Equal(got.integrityIssues, []string{"opened_file_mismatch"}) || got.err == nil || got.raw != nil || got.readFailed {
 		t.Fatalf("classifyTALRead() = %+v, want opened_file_mismatch with no bytes", got)
 	}
@@ -1159,7 +1115,7 @@ func TestClassifyTALReadKeepsPrefixOnReadError(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefix := []byte("bplist")
-	got := classifyTALRead(path, fi, func(string, os.FileInfo, int64) ([]byte, os.FileInfo, error) {
+	got := classifyTALRead(path, fi, func(string, os.FileInfo) ([]byte, os.FileInfo, error) {
 		return prefix, fi, &os.PathError{Op: "read", Path: path, Err: syscall.EIO}
 	})
 	if !got.readFailed || !bytes.Equal(got.raw, prefix) || !errors.Is(got.err, syscall.EIO) {
@@ -1192,7 +1148,7 @@ func TestClassifyTALReadReplacedSymlinkIsMismatch(t *testing.T) {
 	if err := os.Symlink("second", path); err != nil {
 		t.Fatal(err)
 	}
-	got := classifyTALRead(path, fi, safefile.ReadRegularSame)
+	got := classifyTALRead(path, fi, readTALPlist)
 	if !slices.Equal(got.integrityIssues, []string{"opened_file_mismatch"}) || got.raw != nil {
 		t.Fatalf("classifyTALRead() = %+v, want opened_file_mismatch", got)
 	}
@@ -1219,10 +1175,10 @@ func TestClassifyTALReadMismatchOnFailedRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, read := range map[string]talReadFunc{
-		"read error on another file": func(string, os.FileInfo, int64) ([]byte, os.FileInfo, error) {
+		"read error on another file": func(string, os.FileInfo) ([]byte, os.FileInfo, error) {
 			return []byte("bplist"), otherFi, &os.PathError{Op: "read", Path: path, Err: syscall.EIO}
 		},
-		"link changed": func(string, os.FileInfo, int64) ([]byte, os.FileInfo, error) {
+		"link changed": func(string, os.FileInfo) ([]byte, os.FileInfo, error) {
 			return nil, nil, &os.PathError{Op: "readlink", Path: path, Err: safefile.ErrLinkChanged}
 		},
 	} {

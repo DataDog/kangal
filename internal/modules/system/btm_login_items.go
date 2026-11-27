@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -187,17 +188,6 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		eventTime, eventDesc := meta.eventTime()
 
 		var notRead *btmStoreNotReadError
-		var oversize *btmStoreOversizeError
-		if errors.As(readErr, &oversize) {
-			// The store is above the BOUNDS limit: the file record keeps the
-			// prefix that Kangal read (never drop data), and evidence_partial
-			// marks the missing tail (R11).
-			log.Debug().Err(readErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: store above read limit; emitting file record with prefix")
-			if err := emit(buildBTMOversizeStoreRecord(target, meta, eventTime, eventDesc, oversize)); err != nil {
-				return err
-			}
-			continue
-		}
 		if errors.As(readErr, &notRead) {
 			// The store is not read by design (R18): the file record keeps
 			// the Lstat metadata. Except for a symbolic link,
@@ -547,21 +537,6 @@ func buildBTMUnreadStoreRecord(target btmLoginItemTarget, meta fileMetadata, eve
 	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
 }
 
-// buildBTMOversizeStoreRecord returns the file record of a store above the
-// BOUNDS limit. The record keeps the prefix that Kangal read, so
-// evidence_partial is true.
-func buildBTMOversizeStoreRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, oversize *btmStoreOversizeError) types.Record {
-	fields := map[string]any{
-		"skip_reason":           oversize.Error(),
-		"evidence_partial":      true,
-		"raw_btm_truncated":     true,
-		"raw_btm_original_size": oversize.OriginalSize,
-		"raw_btm_prefix_sha1":   sha1Sum(oversize.Prefix),
-		"raw_btm_prefix_base64": base64.StdEncoding.EncodeToString(oversize.Prefix),
-	}
-	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
-}
-
 // buildBTMFileRecord returns a file record for the store of target with the
 // target fields, the Lstat metadata and fields.
 func buildBTMFileRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, fields map[string]any) types.Record {
@@ -770,19 +745,6 @@ func (e *btmStoreNotReadError) Error() string { return e.Reason }
 // isSymlink reports whether the store is a symbolic link.
 func (e *btmStoreNotReadError) isSymlink() bool { return e.Issue == "symbolic_link" }
 
-// btmStoreOversizeError reports a store above the BOUNDS limit. Prefix holds
-// the first maxPlistFileBytes bytes. OriginalSize is the largest of the
-// Lstat size, the Fstat size and the number of bytes read.
-type btmStoreOversizeError struct {
-	Path         string
-	Prefix       []byte
-	OriginalSize int64
-}
-
-func (e *btmStoreOversizeError) Error() string {
-	return fmt.Sprintf("store %s is %d bytes, above the read limit of %d bytes; the record keeps the first %d bytes", e.Path, e.OriginalSize, maxPlistFileBytes, len(e.Prefix))
-}
-
 // readBTMStoreWithMetadata returns the metadata of the store at path and
 // its content (see readBTMStore). lstat is the Lstat baseline of the
 // caller. For a symbolic link, the metadata keeps the link target or the
@@ -807,13 +769,11 @@ func readBTMStoreWithMetadata(path string, lstat os.FileInfo) (fileMetadata, []b
 // caller. A per-user store is user-writable and Kangal reads it as root, so
 // the read applies R18 through safefile, as tal_apps_relaunch does: it does
 // not follow a symbolic link, it does not open a FIFO or a device, and it
-// reads at most one byte more than the limit. safefile.ReadRegularSame
+// reads the whole file. safefile.ReadRegularSame
 // checks that the entry is the file of the caller's Lstat baseline before
 // it reads a byte, so a prefix kept after a read error comes from that
 // file. A store that Kangal does not read by design returns
-// *btmStoreNotReadError. A store above the BOUNDS limit returns
-// *btmStoreOversizeError with a prefix of the limit size. Other errors are
-// read failures. A read failure after some bytes returns
+// *btmStoreNotReadError. Other errors are read failures. A read failure after some bytes returns
 // *btmStoreReadError, which keeps these bytes.
 func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 	switch {
@@ -822,7 +782,7 @@ func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 	case !lstat.Mode().IsRegular():
 		return nil, &btmStoreNotReadError{Issue: "non_regular_file", Reason: fmt.Sprintf("store %s is not a regular file; content not read", path)}
 	}
-	raw, fi, err := safefile.ReadRegularSame(path, lstat, maxPlistFileBytes)
+	raw, fi, err := safefile.ReadRegularSame(path, lstat, math.MaxInt64)
 	return checkBTMStoreRead(path, lstat, raw, fi, err)
 }
 
@@ -845,8 +805,6 @@ func (e *btmStoreReadError) Unwrap() error { return e.Err }
 // file is kept.
 func checkBTMStoreRead(path string, lstat os.FileInfo, raw []byte, fi os.FileInfo, err error) ([]byte, error) {
 	var notRegular *safefile.NotRegularError
-	var truncated *safefile.TruncatedError
-	errors.As(err, &truncated)
 	switch {
 	case errors.As(err, &notRegular) && notRegular.IsSymlink(), errors.Is(err, unix.ELOOP):
 		return nil, &btmStoreNotReadError{Issue: "opened_file_mismatch", Reason: fmt.Sprintf("store %s became a symbolic link after lstat; content not read", path)}
@@ -855,17 +813,10 @@ func checkBTMStoreRead(path string, lstat os.FileInfo, raw []byte, fi os.FileInf
 		return nil, &btmStoreNotReadError{Issue: "opened_file_mismatch", Reason: fmt.Sprintf("store %s changed between lstat and open; content not read", path)}
 	case errors.As(err, &notRegular):
 		return nil, &btmStoreNotReadError{Issue: "non_regular_file", Reason: fmt.Sprintf("store %s is not a regular file after lstat; content not read", path)}
-	case truncated != nil:
-		return nil, &btmStoreOversizeError{Path: path, Prefix: truncated.Raw, OriginalSize: max(lstat.Size(), truncated.Size)}
 	case err != nil && len(raw) > 0:
 		return nil, &btmStoreReadError{Prefix: raw, Err: err}
 	case err != nil:
 		return nil, err
-	}
-	// The Lstat and Fstat sizes also find a file that changed size between
-	// the calls.
-	if size := max(lstat.Size(), fi.Size(), int64(len(raw))); size > maxPlistFileBytes {
-		return nil, &btmStoreOversizeError{Path: path, Prefix: raw, OriginalSize: size}
 	}
 	return raw, nil
 }
@@ -1489,12 +1440,15 @@ func loadBTMGeneratedUIDMap(ctx context.Context) (map[string]string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, dsclTimeout)
 	defer cancel()
 
-	out, err := exec.CommandContext(callCtx, "dscl", ".", "-list", "/Users", "GeneratedUID").Output()
+	cmd := exec.CommandContext(callCtx, "dscl", ".", "-list", "/Users", "GeneratedUID")
+	// A buffer keeps all of stderr, as in the home discovery dscl call.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
 		log.Debug().Err(err).Msg("btm_login_items: dscl GeneratedUID enumeration failed")
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w; %s", err, dsclStderrDetail(exitErr.Stderr))
+		if stderr.Len() > 0 {
+			return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w; %s", err, dsclStderrDetail(stderr.Bytes()))
 		}
 		return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w", err)
 	}

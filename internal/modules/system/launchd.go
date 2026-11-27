@@ -77,7 +77,7 @@ func (m launchdModule) Stream(ctx context.Context, run *collection.Run, fn func(
 // collect emits the launch item records through st and writes the counters
 // to st.
 func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *collection.Status) error {
-	for _, counter := range []string{"directories_count", "directories_excluded", "items_emitted", "plist_errors", "plist_unparsed_count", "plist_truncated_skipped", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
+	for _, counter := range []string{"directories_count", "directories_excluded", "items_emitted", "plist_errors", "plist_unparsed_count", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	if err := ctx.Err(); err != nil {
@@ -191,10 +191,10 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 
 // launchdCountRecord writes one emitted launch item record to the status.
 // A plist that does not decode but whose bytes the record keeps loses no
-// evidence: it counts in plist_unparsed_count (R4). A record with
-// evidence_partial lost part of its plist: a cut plist counts in
-// plist_truncated_skipped and adds a file_truncated issue, and a plist that
-// could not be read counts in plist_errors and adds a plist issue.
+// evidence: it counts in plist_unparsed_count (R4). This includes a decoded
+// plist that JSON cannot encode (parse_error). A record with
+// evidence_partial lost part of its plist: a plist that could not be read
+// whole counts in plist_errors and adds a plist issue.
 func launchdCountRecord(st *collection.Status, rec types.Record) {
 	st.Add("items_emitted", 1)
 	text, _ := rec.Data["plist_error"].(string)
@@ -202,13 +202,10 @@ func launchdCountRecord(st *collection.Status, rec types.Record) {
 		text, _ = rec.Data["parse_error"].(string)
 	}
 	switch {
-	case rec.Data["evidence_partial"] == true && rec.Data["plist_raw_truncated"] == true:
-		st.Add("plist_truncated_skipped", 1)
-		st.Issue(collection.Issue{Kind: "file_truncated", Path: rec.SourcePath, Error: text, Account: rec.Username})
 	case rec.Data["evidence_partial"] == true:
 		st.Add("plist_errors", 1)
 		st.Issue(collection.Issue{Kind: "plist", Path: rec.SourcePath, Error: text, Account: rec.Username})
-	case rec.Data["plist_error"] != nil:
+	case text != "":
 		st.Add("plist_unparsed_count", 1)
 	}
 }
@@ -505,7 +502,7 @@ func emitLaunchdRecord(
 		Data:          data,
 	}
 
-	keepPlistBytesForLargeValue(&rec, plistRaw)
+	keepPlistBytesForUnencodableValue(&rec, plistRaw)
 	return fn(rec)
 }
 
@@ -1194,7 +1191,12 @@ func dsclUsersDetailed(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	// the plain -list form omits NFSHomeDirectory for records that do not
 	// publish it as a listable attribute, which silently dropped every
 	// account and fell back to filesystem enumeration.
-	out, err := homeDiscoveryCommand(callCtx, "/usr/bin/dscl", "-plist", ".", "-readall", "/Users", "RecordName", "UniqueID", "NFSHomeDirectory").Output()
+	cmd := homeDiscoveryCommand(callCtx, "/usr/bin/dscl", "-plist", ".", "-readall", "/Users", "RecordName", "UniqueID", "NFSHomeDirectory")
+	// A Kangal buffer keeps all of stderr: with a nil Stderr, Output
+	// keeps only a prefix and a suffix in the ExitError.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
 		log.Debug().Err(err).Msg("system: dscl enumeration failed")
 		if ctx.Err() != nil {
@@ -1211,29 +1213,21 @@ func dsclUsersDetailed(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 			err = errors.Join(err, cause)
 		}
 		// The directory-service error code is on stderr.
-		if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) {
-			if stderr := bytes.TrimSpace(exitErr.Stderr); len(stderr) > 0 {
-				err = fmt.Errorf("%w; %s", err, dsclStderrDetail(stderr))
-			}
+		if detail := bytes.TrimSpace(stderr.Bytes()); len(detail) > 0 {
+			err = fmt.Errorf("%w; %s", err, dsclStderrDetail(detail))
 		}
 		return nil, []dsclDiscoveryIssue{{Reason: reason, ParseError: err.Error()}}
 	}
 	return parseDsclUsers(out)
 }
 
-// dsclStderrDetail is dscl's stderr for the error text: at most 512 bytes,
-// kept verbatim (quoted, or base64 when not valid UTF-8), with a marker
-// when cut (OUT-7).
+// dsclStderrDetail is all of dscl's stderr for the error text, kept
+// verbatim: quoted, or base64 when not valid UTF-8 (OUT-7).
 func dsclStderrDetail(stderr []byte) string {
-	const maxPreview = 512
-	preview, marker := stderr, ""
-	if len(preview) > maxPreview {
-		preview, marker = preview[:maxPreview], fmt.Sprintf(" [truncated after %d bytes]", maxPreview)
+	if !utf8.Valid(stderr) {
+		return "stderr_base64: " + base64.StdEncoding.EncodeToString(stderr)
 	}
-	if !utf8.Valid(preview) {
-		return "stderr_base64: " + base64.StdEncoding.EncodeToString(preview) + marker
-	}
-	return fmt.Sprintf("stderr: %q", preview) + marker
+	return fmt.Sprintf("stderr: %q", stderr)
 }
 
 // parseDsclUsers decodes the record array emitted by

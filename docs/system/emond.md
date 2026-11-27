@@ -4,7 +4,7 @@
 **Evidence type**: Directory enumeration + plist (rule files) + client markers<br>
 **Default paths**: `/etc/emond.d/rules`, `/private/var/db/emondClients`<br>
 **Source code**: `internal/modules/system/emond.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -20,7 +20,7 @@ Kangal collects entries below the rule and client directories, including nested 
 
 ### `file`
 
-One entry under a rule or client directory. `source_type` is `rule_file` or `client_marker`. A directory below the depth limit of 16 levels also has a file record, with `skip_reason` and `evidence_partial: true`.
+One entry under a rule or client directory. `source_type` is `rule_file` or `client_marker`.
 
 ### `collection_error`
 
@@ -34,14 +34,14 @@ One configured directory that is a symbolic link. Kangal does not follow it by d
 
 The last record of each run uses the standard fields of the [status record](../output/status-record.md). The counters show which sources the run checked, so an empty result with `partial: false` is a clean result.
 
-This module adds: `rules_dirs`, `clients_dirs`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `rule_files_emitted`, `client_markers_emitted`, `symlinks_count`, `read_errors`, `depth_limit_skipped`, `error_records_emitted` and `plist_unparsed_count`. The [field reference](#field-reference) describes each field.
+This module adds: `rules_dirs`, `clients_dirs`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `rule_files_emitted`, `client_markers_emitted`, `symlinks_count`, `read_errors`, `error_records_emitted` and `plist_unparsed_count`. The [field reference](#field-reference) describes each field.
 
-The module adds three issue kinds to `source_issues`. `read` is an entry that Kangal could not stat or read. `file_truncated` is a file larger than the 4 MiB read cap. `max_depth` is a directory below the depth limit. Each one sets `partial`.
+The module adds one issue kind to `source_issues`: `read`, an entry that Kangal could not stat or read. It sets `partial`.
 
 ## Data formatting
 
-- **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (capped at 256 KiB with `truncated: true` when exceeded). `<date>` values are emitted as RFC3339Nano UTC strings.
-- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set: symlinks, non-regular files, or read failures. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. When a file exceeds the read cap, `content_truncated: true` is set and the hash/content cover only the captured prefix.
+- **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (the whole blob). `<date>` values are emitted as RFC3339Nano UTC strings.
+- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set: symlinks, non-regular files, or read failures. A read that fails after some bytes keeps them in the `content_*` prefix fields. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. Kangal reads each file whole.
 - **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 Forensic considerations:
@@ -50,7 +50,7 @@ Forensic considerations:
 - Review rule and client records together. These records do not show whether the daemon ran the actions.
 - File `event_time` is the rule/marker creation time (birth time) when available, else the modification time. Use it to put the persistence mechanism on the incident timeline.
 - Use the file counts and all errors to check coverage. `dirs_scanned_count > 0` alone does not show an empty configuration.
-- Binary plist rules and non-UTF-8 content are preserved faithfully as base64; oversized files are captured up to a 4 MiB cap with `content_truncated: true`.
+- Binary plist rules and non-UTF-8 content are preserved faithfully as base64; Kangal reads every file whole, also a large file.
 
 ## Field reference
 
@@ -131,7 +131,13 @@ Captured file content when valid UTF-8 (XML plist rules, text). The complete rul
 
 **Source:** Rule/marker file bytes.
 
-Base64 of the file content, emitted instead of `content_raw` when the bytes are not valid UTF-8 (binary plists). Accompanied by `content_binary: true`.
+Base64 of the file content, emitted instead of `content_raw` when the bytes are not valid UTF-8 (binary plists). Accompanied by `content_binary: true`. When the read fails after some bytes, it holds those bytes.
+
+### `data.content_prefix_sha1`, `data.content_original_length`, `data.content_truncated`
+
+**Source:** Rule/marker file bytes and collection result
+
+Included only when the read fails after some bytes. `content_base64` holds the bytes that Kangal read before the error, and `content_prefix_sha1` is their SHA-1. `content_original_length` is the file size from `fstat`. `content_truncated` is `true`. The record also has `evidence_partial: true`.
 
 ### `data.content_binary`
 
@@ -143,19 +149,13 @@ Base64 of the file content, emitted instead of `content_raw` when the bytes are 
 
 **Source:** Derived — SHA1 of the captured content.
 
-Integrity hash of the file content. Covers only the captured prefix when `content_truncated` is set.
+Integrity hash of the whole file content.
 
 ### `data.content_size`
 
 **Source:** Captured file content
 
 Number of captured content bytes.
-
-### `data.content_truncated`
-
-**Source:** Derived.
-
-`true` when the file exceeded the 4 MiB read cap; hash and content cover only the captured prefix. The record then also has `evidence_partial: true`, and the status has a `file_truncated` issue.
 
 ### `data.plist`
 
@@ -191,17 +191,11 @@ Kangal includes this field only when signals exist. List of integrity signals, e
 
 Reason Kangal did not read the content (symbolic link, non-regular file, or I/O error). Kangal still emits the record with the available metadata, so it never loses the path. An I/O error or a failed stat also sets `evidence_partial: true` and adds a `read` issue. A symbolic link or a non-regular file has metadata only by design, so its record has no `evidence_partial`.
 
-### `data.skip_reason`
-
-**Source:** Derived.
-
-Why Kangal did not read a directory below the depth limit of 16 levels. Only the file record of such a directory has this field. The record also has `evidence_partial: true`.
-
 ### `data.evidence_partial`
 
 **Source:** Derived.
 
-`true` on a record whose evidence is incomplete. This is an entry that Kangal could not stat or read, a file larger than the read cap, or a directory below the depth limit. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a record whose evidence is incomplete. This is an entry that Kangal could not stat or read. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.rules_dirs`
 
@@ -238,12 +232,6 @@ Number of subdirectory descent attempts. A failure after descent can give a `col
 **Source:** Derived — counters (status record).
 
 Number of configured directories that are symbolic links. Each one has an `excluded_entry` record. A value above 0 does not set `partial`.
-
-### `data.depth_limit_skipped`
-
-**Source:** Derived — counters (status record).
-
-Number of directories below the depth limit of 16 levels. Kangal does not read them. Each one has a file record with `skip_reason` and `evidence_partial: true`, and a `max_depth` issue. A value above 0 sets `partial`.
 
 ### `data.rule_files_emitted`
 
@@ -315,13 +303,7 @@ SHA-1 of the full decoded blob.
 
 **Source:** Rule file, client entry or Kangal derivation
 
-Full blob, or the first 256 KiB when truncated.
-
-### `data.plist.<binary_value>.truncated`
-
-**Source:** Rule file, client entry or Kangal derivation
-
-Only true when the blob exceeds 256 KiB.
+The whole blob.
 
 ### `data`
 
@@ -436,7 +418,6 @@ The file example shows selected fields. Live-test notes for the file example are
         "client_markers_emitted": 0,
         "symlinks_count": 0,
         "read_errors": 0,
-        "depth_limit_skipped": 0,
         "error_records_emitted": 0,
         "plist_unparsed_count": 0
     }

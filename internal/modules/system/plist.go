@@ -17,8 +17,6 @@ import (
 	"howett.net/plist"
 )
 
-const maxPlistFileBytes = 8 << 20 // BOUNDS
-
 func decodePlist(path string) (map[string]any, []byte, error) {
 	parsed, raw, _, err := decodePlistOpened(path)
 	return parsed, raw, err
@@ -27,7 +25,7 @@ func decodePlist(path string) (map[string]any, []byte, error) {
 // decodePlistOpened is decodePlist that also returns the fstat of the file
 // that it read (nil when the open or the fstat fails).
 func decodePlistOpened(path string) (map[string]any, []byte, os.FileInfo, error) {
-	raw, opened, err := readRegularFileInfo(path, maxPlistFileBytes)
+	raw, opened, err := readRegularFileInfo(path)
 	if err != nil {
 		return nil, nil, opened, err
 	}
@@ -107,29 +105,18 @@ func addPlistReadEvidence(data map[string]any, field string, raw []byte, readErr
 	}
 }
 
-// keepPlistBytesForLargeValue keeps the file bytes when the decoded plist is large.
-func keepPlistBytesForLargeValue(record *types.Record, raw []byte) {
+// keepPlistBytesForUnencodableValue keeps the file bytes when JSON cannot
+// encode the decoded plist, for example a NaN real: plist becomes null,
+// parse_error keeps the encoder error and plist_raw_base64 keeps the whole
+// file (OUT-7).
+func keepPlistBytesForUnencodableValue(record *types.Record, raw []byte) {
 	data := record.Data
 	if data["plist"] == nil {
 		return
 	}
-	const maxPlistValueBytes = 920 << 10 // BOUNDS
-	encoded, err := record.JSONLine()
-	if err != nil || len(encoded)+1 > maxPlistValueBytes {
-		var value bytes.Buffer
-		encoder := json.NewEncoder(&value)
-		encoder.SetEscapeHTML(false)
-		valueErr := encoder.Encode(data["plist"])
+	if _, err := json.Marshal(data["plist"]); err != nil {
 		data["plist"] = nil
-		data["plist_truncated"] = true
-		if err == nil {
-			if valueErr == nil {
-				data["plist_encoded_length"] = value.Len() - 1
-			}
-		} else {
-			data["parse_error"] = err.Error()
-			data["evidence_partial"] = true
-		}
+		data["parse_error"] = err.Error()
 		data["plist_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
 	}
 }

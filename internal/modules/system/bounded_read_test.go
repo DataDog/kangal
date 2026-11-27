@@ -9,8 +9,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 	"os"
@@ -21,29 +21,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestRegularFileReadBounds(t *testing.T) {
-	for _, size := range []int{0, 7, 8, 9} {
-		t.Run(string(rune('0'+size)), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "source")
-			content := bytes.Repeat([]byte("x"), size)
-			if err := os.WriteFile(path, content, 0o600); err != nil {
-				t.Fatal(err)
+// readRegularFile reads a file of any size whole, also through a symbolic
+// link.
+func TestRegularFileReadsWholeFile(t *testing.T) {
+	for _, size := range []int{0, 9, 8<<20 + 1} {
+		path := filepath.Join(t.TempDir(), "source")
+		content := bytes.Repeat([]byte("x"), size)
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := path + ".link"
+		if err := os.Symlink("source", link); err != nil {
+			t.Fatal(err)
+		}
+		for _, source := range []string{path, link} {
+			if got, err := readRegularFile(source); err != nil || !bytes.Equal(got, content) {
+				t.Fatalf("read %d bytes = %d bytes, %v; want all bytes", size, len(got), err)
 			}
-			link := path + ".link"
-			if err := os.Symlink("source", link); err != nil {
-				t.Fatal(err)
-			}
-			for _, source := range []string{path, link} {
-				got, err := readRegularFile(source, 8)
-				if size > 8 {
-					if !errors.Is(err, errFileTooLarge) || got != nil {
-						t.Fatalf("over-limit read = %q, %v", got, err)
-					}
-				} else if err != nil || !bytes.Equal(got, content) {
-					t.Fatalf("read = %q, %v; want %q", got, err, content)
-				}
-			}
-		})
+		}
 	}
 }
 
@@ -59,7 +54,7 @@ func TestRegularFileReadRejectsSpecialTargets(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, source := range []string{target, link} {
-			if got, err := readRegularFile(source, 8); err == nil || got != nil {
+			if got, err := readRegularFile(source); err == nil || got != nil {
 				t.Fatalf("special target %s: got %q, %v", source, got, err)
 			}
 		}
@@ -98,64 +93,90 @@ func TestZDotDirReadKeepsRegularSymlinks(t *testing.T) {
 	}
 }
 
-func TestPlistReadLimit(t *testing.T) {
+// A plist larger than the old 8 MiB limit decodes.
+func TestPlistReadsLargeFileWhole(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "large.plist")
-	content := []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>value</key><string>` + strings.Repeat("a", 8<<20) + `</string></dict></plist>`)
+	value := strings.Repeat("a", 8<<20)
+	content := []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>value</key><string>` + value + `</string></dict></plist>`)
 	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	parsed, raw, err := decodePlist(path)
-	if err == nil || parsed != nil || len(raw) != 0 {
-		t.Fatalf("oversized plist: error=%v parsed=%t raw bytes=%d; want read failure without a partial-file hash input", err, parsed != nil, len(raw))
+	if err != nil || parsed["value"] != value || !bytes.Equal(raw, content) {
+		t.Fatalf("large plist: error=%v parsed=%t raw bytes=%d; want the decoded plist and all bytes", err, parsed != nil, len(raw))
 	}
 }
 
 func TestZDotDirReadFailures(t *testing.T) {
-	for _, kind := range []string{"device", "oversized"} {
-		t.Run(kind, func(t *testing.T) {
-			home := t.TempDir()
-			path := filepath.Join(home, ".zshenv")
-			target := "/dev/null" // Finite device: safe even before the fix.
-			if kind == "oversized" {
-				target = filepath.Join(home, "large")
-				if err := os.WriteFile(target, bytes.Repeat([]byte("x"), maxZDotDirResolveBytes+1), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.Symlink(target, path); err != nil {
-				t.Fatal(err)
-			}
-			walk, recs := newShellStartupTestWalk()
-			if got, _, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != home {
-				t.Fatalf("home = %q, err = %v, want %q", got, err, home)
-			}
-			if len(*recs) != 1 {
-				t.Fatalf("error records = %v, want one", *recs)
-			}
-			if text, _ := (*recs)[0].Data["error"].(string); (*recs)[0].Data["source"] != path || !strings.HasPrefix(text, "zdotdir_lookup: ") {
-				t.Fatalf("error records = %v, want one zdotdir_lookup failure for %s", *recs, path)
-			}
-		})
-	}
-}
-
-func TestOversizedPlistKeepsPrefix(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "large.plist")
-	content := bytes.Repeat([]byte("a"), (8<<20)+1)
-	if err := os.WriteFile(path, content, 0o600); err != nil {
+	home := t.TempDir()
+	path := filepath.Join(home, ".zshenv")
+	// A finite device: the read refuses a target that is not a regular file.
+	if err := os.Symlink("/dev/null", path); err != nil {
 		t.Fatal(err)
 	}
-	_, raw, err := decodePlist(path)
-	if raw != nil {
-		t.Fatal("prefix must not use full-file byte return")
+	walk, recs := newShellStartupTestWalk()
+	if got, _, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != home {
+		t.Fatalf("home = %q, err = %v, want %q", got, err, home)
 	}
-	retained, ok := err.(interface{ retainedBytes() []byte })
-	if !ok || !bytes.Equal(retained.retainedBytes(), content[:8<<20]) {
-		t.Fatal("oversized plist lost its bounded prefix")
+	if len(*recs) != 1 {
+		t.Fatalf("error records = %v, want one", *recs)
+	}
+	if text, _ := (*recs)[0].Data["error"].(string); (*recs)[0].Data["source"] != path || !strings.HasPrefix(text, "zdotdir_lookup: ") {
+		t.Fatalf("error records = %v, want one zdotdir_lookup failure for %s", *recs, path)
 	}
 }
 
-func TestPlistEvidenceRetainsReadFailures(t *testing.T) {
+// A ZDOTDIR assignment after more than 512 KiB of padding is found: the
+// lookup reads the whole .zshenv.
+func TestZDotDirFoundAfterPadding(t *testing.T) {
+	home := t.TempDir()
+	want := filepath.Join(home, "hidden")
+	padding := strings.Repeat("# pad\n", (512<<10)/6+1)
+	if err := os.WriteFile(filepath.Join(home, ".zshenv"), []byte(padding+"ZDOTDIR='"+want+"'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	walk, recs := newShellStartupTestWalk()
+	if got, _, err := walk.resolveZDotDir(t.Context(), home); err != nil || got != want || len(*recs) != 0 {
+		t.Fatalf("directory = %q, err = %v, error records = %v; want %q", got, err, *recs, want)
+	}
+}
+
+// A read that fails after some bytes keeps them as a prefix, with
+// evidence_partial.
+func TestPlistReadEvidenceKeepsPrefixOfFailedRead(t *testing.T) {
+	prefix := []byte("partial plist bytes")
+	readErr := &partialFileReadError{cause: errors.New("read: input/output error"), raw: prefix, originalLength: 100}
+	data := map[string]any{}
+	addPlistReadEvidence(data, "raw", nil, readErr)
+	if data["raw_base64"] != base64.StdEncoding.EncodeToString(prefix) || data["raw_prefix_sha1"] != sha1Sum(prefix) ||
+		data["raw_original_length"] != int64(100) || data["raw_truncated"] != true || data["evidence_partial"] != true || data["raw_sha1"] != nil {
+		t.Fatalf("prefix evidence = %v", data)
+	}
+}
+
+// addReadFailurePrefix keeps the bytes of a read that failed after some
+// bytes, and keeps nothing for other errors (OUT-7).
+func TestAddReadFailurePrefix(t *testing.T) {
+	prefix := []byte("dotfile bytes before EIO")
+	data := map[string]any{}
+	readErr := fmt.Errorf("preference plist read failed: %w", &partialFileReadError{cause: errors.New("read: input/output error"), raw: prefix, originalLength: 64})
+	addReadFailurePrefix(data, "content", readErr)
+	if data["content_base64"] != base64.StdEncoding.EncodeToString(prefix) || data["content_prefix_sha1"] != sha1Sum(prefix) ||
+		data["content_original_length"] != int64(64) || data["content_truncated"] != true {
+		t.Fatalf("prefix evidence = %v", data)
+	}
+	for _, err := range []error{errors.New("open: permission denied"), &partialFileReadError{cause: errors.New("read: EIO")}} {
+		empty := map[string]any{}
+		addReadFailurePrefix(empty, "content", err)
+		if len(empty) != 0 {
+			t.Errorf("addReadFailurePrefix(%v) = %v, want no keys", err, empty)
+		}
+	}
+}
+
+// A plist that does not decode keeps all of its bytes, also when it is
+// larger than the old 8 MiB limit: a neutral count, not partial (R4).
+func TestPlistEvidenceRetainsUndecodedFiles(t *testing.T) {
 	for _, size := range []int{100000, (8 << 20) + 1} {
 		content := bytes.Repeat([]byte("x"), size)
 		path := filepath.Join(t.TempDir(), "bad.plist")
@@ -168,22 +189,11 @@ func TestPlistEvidenceRetainsReadFailures(t *testing.T) {
 		}
 		data := map[string]any{}
 		addPlistReadEvidence(data, "raw", raw, err)
-		kept, decodeErr := base64.StdEncoding.DecodeString(data["raw_base64"].(string))
-		if decodeErr != nil {
-			t.Fatal(decodeErr)
+		if data["raw_sha1"] != sha1Sum(content) || data["raw_original_length"] != size || data["raw_truncated"] != nil || data["evidence_partial"] != true {
+			t.Fatalf("invalid full-file metadata: length=%v", data["raw_original_length"])
 		}
-		if !bytes.Equal(kept, content[:min(size, 8<<20)]) {
-			t.Fatal("lost retained bytes")
-		}
-		if data["evidence_partial"] != true {
-			t.Fatal("missing partial marker")
-		}
-		if size > 8<<20 {
-			if data["raw_sha1"] != nil || data["raw_prefix_sha1"] != sha1Sum(kept) || data["raw_original_length"] != int64(size) || data["raw_truncated"] != true {
-				t.Fatalf("invalid prefix metadata: length=%v", data["raw_original_length"])
-			}
-		} else if data["raw_sha1"] != sha1Sum(content) || data["raw_truncated"] != nil {
-			t.Fatal("invalid full-file metadata")
+		if data["raw_base64"] != base64.StdEncoding.EncodeToString(content) {
+			t.Fatal("lost bytes")
 		}
 		stats := &dyldEnvironmentStats{}
 		var evidence types.Record
@@ -195,11 +205,8 @@ func TestPlistEvidenceRetainsReadFailures(t *testing.T) {
 		if evidence.Data["raw_base64"] != data["raw_base64"] || evidence.Data["record_kind"] != "plist_error" || stats.plistErrorRecords != 1 {
 			t.Fatal("DYLD lost bytes in the plist_error record")
 		}
-		// All bytes kept: a neutral count (R4). A prefix only: a partial
-		// record and a read issue (R2).
-		prefixOnly := size > 8<<20
-		if got := evidence.Data["evidence_partial"] == true; got != prefixOnly {
-			t.Fatalf("plist_error evidence_partial = %v, want %v", evidence.Data["evidence_partial"], prefixOnly)
+		if evidence.Data["evidence_partial"] != nil {
+			t.Fatalf("plist_error evidence_partial = %v, want absent", evidence.Data["evidence_partial"])
 		}
 		if e := st.Finish(t.Context(), nil); e != nil {
 			t.Fatal(e)
@@ -208,11 +215,7 @@ func TestPlistEvidenceRetainsReadFailures(t *testing.T) {
 		if evidence.Data["raw_base64"] != nil {
 			t.Fatal("DYLD status holds raw bytes")
 		}
-		if prefixOnly {
-			if len(issues) != 1 || issues[0]["kind"] != "read" || stats.plistReadErrors != 1 {
-				t.Fatalf("DYLD status issues = %v plist read errors = %d, want one read issue and 1", issues, stats.plistReadErrors)
-			}
-		} else if len(issues) != 0 || stats.plistUnparsed != 1 {
+		if len(issues) != 0 || stats.plistUnparsed != 1 {
 			t.Fatalf("DYLD status issues = %v unparsed plists = %d, want none and 1", issues, stats.plistUnparsed)
 		}
 		daemon := &atDaemonStatus{}
@@ -223,27 +226,48 @@ func TestPlistEvidenceRetainsReadFailures(t *testing.T) {
 	}
 }
 
-func TestLargePlistRecordKeepsOriginalBytes(t *testing.T) {
-	raw := []byte("original plist bytes")
+// A large decoded plist stays in the record whole.
+func TestLargePlistRecordKeepsDecodedValue(t *testing.T) {
 	value := map[string]any{"large": strings.Repeat("<&>", 920<<10)}
 	record := types.Record{Data: map[string]any{"plist": value}}
-	var encoded bytes.Buffer
-	encoder := json.NewEncoder(&encoded)
-	encoder.SetEscapeHTML(false)
-	err := encoder.Encode(value)
-	if err != nil {
-		t.Fatal(err)
+	keepPlistBytesForUnencodableValue(&record, []byte("original plist bytes"))
+	if record.Data["plist"] == nil {
+		t.Fatal("large decoded plist was replaced")
 	}
-	keepPlistBytesForLargeValue(&record, raw)
-	if record.Data["plist"] != nil || record.Data["plist_truncated"] != true || record.Data["plist_encoded_length"] != encoded.Len()-1 {
-		t.Fatal("large decoded plist was not replaced")
-	}
-	if record.Data["plist_raw_base64"] != base64.StdEncoding.EncodeToString(raw) || record.Data["evidence_partial"] != nil {
-		t.Fatal("full bytes lost or marked partial")
+	for _, key := range []string{"plist_truncated", "plist_encoded_length", "plist_raw_base64", "parse_error", "evidence_partial"} {
+		if _, ok := record.Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, record.Data[key])
+		}
 	}
 }
 
-func TestLaunchdOversizedPlistRetainsPrefix(t *testing.T) {
+// A decoded plist with a NaN real cannot be JSON: plist becomes null, and
+// the record keeps the whole file and the encoder error, not partial.
+func TestNaNPlistRecordKeepsOriginalBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nan.plist")
+	content := []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>value</key><real>nan</real></dict></plist>`)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parsed, raw, err := decodePlist(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := types.Record{Data: map[string]any{"plist": parsed}}
+	if _, err := record.JSONLine(); err == nil {
+		t.Fatal("fixture encodes as JSON; want a NaN that does not")
+	}
+	keepPlistBytesForUnencodableValue(&record, raw)
+	if record.Data["plist"] != nil || record.Data["plist_raw_base64"] != base64.StdEncoding.EncodeToString(content) || record.Data["parse_error"] == nil || record.Data["evidence_partial"] != nil {
+		t.Fatalf("NaN plist record = %v", record.Data)
+	}
+	if _, err := record.JSONLine(); err != nil {
+		t.Fatalf("record does not encode: %v", err)
+	}
+}
+
+// A launchd plist larger than the old 8 MiB limit keeps all of its bytes.
+func TestLaunchdLargePlistKeptWhole(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "large.plist")
 	raw := bytes.Repeat([]byte("x"), (8<<20)+1)
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
@@ -256,8 +280,8 @@ func TestLaunchdOversizedPlistRetainsPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Data["plist_raw_prefix_sha1"] != sha1Sum(raw[:8<<20]) || got.Data["plist_raw_sha1"] != nil || got.Data["evidence_partial"] != true {
-		t.Fatal("launchd lost prefix metadata")
+	if got.Data["plist_raw_sha1"] != sha1Sum(raw) || got.Data["plist_raw_prefix_sha1"] != nil || got.Data["plist_raw_truncated"] != nil {
+		t.Fatalf("launchd record = sha1 %v prefix %v truncated %v, want the whole-file SHA-1", got.Data["plist_raw_sha1"], got.Data["plist_raw_prefix_sha1"], got.Data["plist_raw_truncated"])
 	}
 }
 

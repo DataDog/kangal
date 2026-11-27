@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -555,34 +554,26 @@ func TestEmondUnreadableDirIsCollectionError(t *testing.T) {
 	}
 }
 
-// A directory below the depth limit is left out by a limit: an issue and
-// depth_limit_skipped, no collection_error, and the status is partial (U6).
-func TestEmondDepthLimitIsSkipped(t *testing.T) {
+// A rule file deeper than the old 16-level limit is collected: the walk does
+// not follow symbolic links, so it needs no depth limit.
+func TestEmondDeepRuleFileCollected(t *testing.T) {
 	rulesDir := t.TempDir()
 	deep := rulesDir
-	for range maxEmondWalkDepth + 1 {
+	for range 17 {
 		deep = filepath.Join(deep, "d")
 	}
 	if err := os.MkdirAll(deep, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	path := writeEmondPlist(t, deep, "r.plist", []any{map[string]any{"name": "r"}})
 	setEmondDirs(t, rulesDir, t.TempDir())
 
 	status, others := splitEmondRecords(t, collectEmond(t))
-	// The skipped directory has its own item record (R11).
-	if len(others) != 1 {
-		t.Fatalf("records = %v, want one record for the skipped directory", others)
+	if len(others) != 1 || others[0].Data["path"] != path || others[0].Data["evidence_partial"] != nil {
+		t.Fatalf("records = %v, want one complete record for %s", others, path)
 	}
-	rec := others[0]
-	if rec.Data["path"] != deep || rec.Data["record_kind"] != emondKindFile || rec.Data["evidence_partial"] != true || !strings.Contains(fmt.Sprint(rec.Data["skip_reason"]), "max recursion depth") {
-		t.Errorf("skipped directory record = %#v, want path %s, skip_reason and evidence_partial", rec.Data, deep)
-	}
-	issues, _ := status.Data["source_issues"].([]map[string]any)
-	if status.Data["depth_limit_skipped"] != 1 || len(issues) != 1 || issues[0]["kind"] != "max_depth" || issues[0]["path"] != deep {
-		t.Errorf("depth_limit_skipped = %v source_issues = %v, want 1 and one max_depth issue for %s", status.Data["depth_limit_skipped"], issues, deep)
-	}
-	if status.Data["partial"] != true || status.Data["termination"] != collection.TerminationCompleted {
-		t.Errorf("termination = %v partial = %v, want completed and partial", status.Data["termination"], status.Data["partial"])
+	if _, ok := status.Data["depth_limit_skipped"]; ok || status.Data["partial"] != false {
+		t.Errorf("status = %v, want no depth_limit_skipped and partial false", status.Data)
 	}
 }
 
@@ -614,26 +605,26 @@ func TestEmondUnreadableFileIsAnItemError(t *testing.T) {
 	}
 }
 
-// A file larger than the read limit keeps a prefix: the record says
-// evidence_partial and the status gets a file_truncated issue (R5).
-func TestEmondTruncatedFileIsPartial(t *testing.T) {
+// A file larger than the old 4 MiB limit is kept whole, with its file
+// SHA-1, and the run is not partial.
+func TestEmondLargeFileKeptWhole(t *testing.T) {
 	rulesDir := t.TempDir()
 	path := filepath.Join(rulesDir, "big.plist")
-	if err := os.WriteFile(path, bytes.Repeat([]byte("a"), maxEmondFileBytes+1), 0o644); err != nil {
+	content := bytes.Repeat([]byte("a"), 4<<20+1)
+	if err := os.WriteFile(path, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	setEmondDirs(t, rulesDir, t.TempDir())
 
 	status, files := splitEmondRecords(t, collectEmond(t))
-	if len(files) != 1 || files[0].Data["content_truncated"] != true || files[0].Data["evidence_partial"] != true {
-		t.Fatalf("records = %d, want one file record with content_truncated and evidence_partial", len(files))
+	if len(files) != 1 || files[0].Data["content_raw"] != string(content) || files[0].Data["content_truncated"] != nil {
+		t.Fatalf("records = %d, want one file record with all of the content", len(files))
 	}
-	if file, _ := files[0].Data["file"].(map[string]any); file["sha1"] != nil {
-		t.Errorf("file.sha1 = %v, want none for a prefix hash", file["sha1"])
+	if file, _ := files[0].Data["file"].(map[string]any); file["sha1"] != sha1Sum(content) {
+		t.Errorf("file.sha1 = %v, want the whole-file SHA-1", file["sha1"])
 	}
-	issues, _ := status.Data["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "file_truncated" || issues[0]["path"] != path || status.Data["partial"] != true {
-		t.Errorf("source_issues = %v partial = %v, want one file_truncated issue and partial", issues, status.Data["partial"])
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false", status.Data["partial"])
 	}
 }
 

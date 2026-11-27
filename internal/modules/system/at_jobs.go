@@ -6,6 +6,7 @@
 package system
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -34,13 +35,9 @@ const (
 	atModuleName           = "at_jobs"
 	atCategory             = "system"
 	atCommandTimeout       = 5 * time.Second
-	atCommandStderrCap     = 4 * 1024
-	atCommandStdoutCap     = 256 * 1024
 	atAtrunLabel           = "system/com.apple.atrun"
 	atAtrunPlistPath       = "/System/Library/LaunchDaemons/com.apple.atrun.plist"
 	atOverridePlistPath    = "/Library/LaunchDaemons/com.apple.atrun.plist"
-	maxAtJobFileBytes      = 4 * 1024 * 1024
-	maxAtOutputSpoolBytes  = 256 * 1024
 	atFilenameCanonicalLen = 14 // queue + 5 hex job id + 8 hex schedule (Apple at.c/atrun.c)
 )
 
@@ -187,10 +184,6 @@ func emitAtqOutcome(ctx context.Context, st *collection.Status, atqRes *atqResul
 	if atqRes == nil || !atqRes.Attempted {
 		return nil
 	}
-	if len(atqRes.Raw) > atCommandStdoutCap {
-		st.Issue(collection.Issue{Kind: "output_truncated", Path: cmp.Or(atqRes.Invocation, "atq"),
-			Error: fmt.Sprintf("atq output is larger than %d bytes; the atrun_daemon record keeps the first %d bytes", atCommandStdoutCap, atCommandStdoutCap)})
-	}
 	if atqRes.Err == "" || collection.CancelledFailure(ctx, errors.New(atqRes.Err)) {
 		return nil
 	}
@@ -287,7 +280,6 @@ type atBody struct {
 	Shell       string
 	Command     string
 	Commands    []string
-	Err         string
 }
 
 type atqLine struct {
@@ -313,7 +305,8 @@ type atFileEntry struct {
 	FileInfo          os.FileInfo
 	Content           []byte
 	ReadError         string
-	ReadFailed        bool // the read failed; a symbolic link is not a failure
+	readErr           error // the failed content read, when ReadFailed
+	ReadFailed        bool  // the read failed; a symbolic link is not a failure
 	IsSymlink         bool
 	LinkCount         uint64
 	ExecutionEligible bool
@@ -374,12 +367,13 @@ func streamAtACL(ctx context.Context, st *collection.Status, files []string, col
 			data["read_error"] = "access control file is a symbolic link; content not read"
 			atAppendIntegrityIssues(data, []string{"symbolic_link"})
 		} else {
-			content, openIssues, err := readAtJobFileNoFollow(path, fi, maxAtJobFileBytes)
+			content, openIssues, err := readAtJobFileNoFollow(path, fi)
 			atAppendIntegrityIssues(data, openIssues)
 			if err != nil {
 				log.Debug().Err(err).Str("path", path).Msg("at_jobs: access control file content unreadable; emitting partial record")
 				data["read_error"] = err.Error()
 				data["evidence_partial"] = true
+				addReadFailurePrefix(data, "content", err)
 				atAddReadError(st, path, err)
 			} else {
 				data["content_raw"] = string(content)
@@ -465,11 +459,12 @@ func emitJobSpoolControlFile(ctx context.Context, st *collection.Status, path st
 		data["read_error"] = "job spool control file is a symbolic link; content not read"
 		atAppendIntegrityIssues(data, []string{"symbolic_link"})
 	} else {
-		content, openIssues, readErr := readAtJobFileNoFollow(path, fi, maxAtJobFileBytes)
+		content, openIssues, readErr := readAtJobFileNoFollow(path, fi)
 		atAppendIntegrityIssues(data, openIssues)
 		if readErr != nil {
 			data["read_error"] = readErr.Error()
 			data["evidence_partial"] = true
+			addReadFailurePrefix(data, "content", readErr)
 			atAddReadError(st, path, readErr)
 		} else {
 			data["content_raw"] = string(content)
@@ -569,7 +564,7 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, st *collection.Status, t
 			log.Debug().Str("path", path).Str("target", meta.Symlink).Msg("at_jobs: symlink spool entry; emitting partial integrity record")
 			return nil
 		}
-		content, openIssues, err := readAtJobFileNoFollow(path, fi, maxAtJobFileBytes)
+		content, openIssues, err := readAtJobFileNoFollow(path, fi)
 		if len(openIssues) > 0 {
 			entry.IntegrityIssues = append(entry.IntegrityIssues, openIssues...)
 			entry.ExecutionEligible = false
@@ -578,6 +573,7 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, st *collection.Status, t
 			log.Debug().Err(err).Str("path", path).Msg("at_jobs: job file content unreadable; emitting partial record")
 			entry.ReadError = err.Error()
 			entry.ReadFailed = true
+			entry.readErr = err
 			atAddReadError(st, path, err)
 			entries[dedupeKey] = entry
 			spoolIngested++
@@ -585,10 +581,7 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, st *collection.Status, t
 		}
 		entry.Content = content
 		entry.ContentMatchesStat = len(openIssues) == 0
-		body, parseErr := parseAtJobBody(content)
-		if parseErr != nil {
-			body.Err = fmt.Errorf("%s: %w", path, parseErr).Error()
-		}
+		body := parseAtJobBody(content)
 		entry.Body = body
 		entry.IntegrityIssues = append(entry.IntegrityIssues, atBodyIntegrityIssues(body, fi)...)
 		if len(entry.IntegrityIssues) > 0 {
@@ -884,7 +877,7 @@ func parseAtJobBodyPreambleLine(out *atBody, trimmed string) bool {
 	return false
 }
 
-func parseAtJobBody(content []byte) (atBody, error) {
+func parseAtJobBody(content []byte) atBody {
 	out := atBody{
 		ContentRaw: string(content),
 	}
@@ -892,9 +885,6 @@ func parseAtJobBody(content []byte) (atBody, error) {
 	phase := atBodyPhasePreamble
 	sawCdBlock := false
 	for _, line := range mergeAppleAtJobBodyLines(content) {
-		if len(line) > maxAtJobFileBytes {
-			return out, fmt.Errorf("scanning at job body: line exceeds %d bytes", maxAtJobFileBytes)
-		}
 		trimmed := strings.TrimSpace(line)
 
 		switch phase {
@@ -949,7 +939,7 @@ func parseAtJobBody(content []byte) (atBody, error) {
 		out.Commands = commands
 		out.Command = strings.TrimSpace(commands[len(commands)-1])
 	}
-	return out, nil
+	return out
 }
 
 // mergeAppleAtJobBodyLines joins Apple at.c physical-line continuations (" newline ")
@@ -1515,11 +1505,7 @@ func addAtqCommandStatusFields(data map[string]any, commandDisabled bool, atqRes
 		data["atq_unparsed_lines"] = len(atqRes.UnparsedLines)
 	}
 	if strings.TrimSpace(atqRes.Raw) != "" {
-		capped, truncated := capCommandOutput(atqRes.Raw, atCommandStdoutCap)
-		data["atq_output_raw"] = capped
-		if truncated {
-			data["atq_output_truncated"] = true
-		}
+		data["atq_output_raw"] = atqRes.Raw
 	}
 }
 
@@ -1532,9 +1518,6 @@ func buildAtDaemonRecord(daemon *atDaemonStatus, collectedAt time.Time, plistPat
 	}
 	addAtDaemonStatus(data, daemon)
 	addAtqCommandStatusFields(data, commandDisabled, atqRes)
-	if data["atq_output_truncated"] == true {
-		data["evidence_partial"] = true
-	}
 
 	return types.Record{
 		Module:        atModuleName,
@@ -1578,6 +1561,7 @@ func buildAtJobRecord(entry *atFileEntry, daemon *atDaemonStatus, collectedAt ti
 		data["read_error"] = entry.ReadError
 		if entry.ReadFailed {
 			data["evidence_partial"] = true
+			addReadFailurePrefix(data, "content", entry.readErr)
 		}
 	} else {
 		data["content_raw"] = entry.Body.ContentRaw
@@ -1732,9 +1716,6 @@ func atBodyFields(data map[string]any, body atBody) {
 	if len(body.Commands) > 0 {
 		data["commands"] = body.Commands
 	}
-	if body.Err != "" {
-		data["body_parse_error"] = body.Err
-	}
 }
 
 func atqFields(data map[string]any, line atqLine) {
@@ -1800,18 +1781,7 @@ func (m atJobsModule) enrichWithAtC(ctx context.Context, st *collection.Status, 
 	}
 	path := cmp.Or(inv, "at -c "+jobRef)
 	if atcOut != "" {
-		capped, truncated := capCommandOutput(atcOut, atCommandStdoutCap)
-		rec.Data["at_c_output"] = capped
-		if truncated {
-			rec.Data["at_c_output_truncated"] = true
-			text := fmt.Sprintf("at -c output is larger than %d bytes; the record keeps the first %d bytes", atCommandStdoutCap, atCommandStdoutCap)
-			if spoolRead {
-				st.Issue(collection.Issue{Kind: atCEnrichmentIssueKind, Path: path, Error: text})
-			} else {
-				rec.Data["evidence_partial"] = true
-				st.Issue(collection.Issue{Kind: "output_truncated", Path: path, Error: text})
-			}
-		}
+		rec.Data["at_c_output"] = atcOut
 	}
 	if err != nil {
 		rec.Data["at_c_command_error"] = err.Error()
@@ -1832,13 +1802,6 @@ func (m atJobsModule) enrichWithAtC(ctx context.Context, st *collection.Status, 
 		st.Add("at_c_command_errors", 1)
 		st.Issue(collection.Issue{Kind: "at_c", Path: path, Error: err.Error()})
 	}
-}
-
-func capCommandOutput(output string, max int) (string, bool) {
-	if max <= 0 || len(output) <= max {
-		return output, false
-	}
-	return output[:max], true
 }
 
 // unescapeAppleAtShellValue reverses Apple at.c's export-value escaping.
@@ -1930,9 +1893,11 @@ func atJobSpoolDedupeKey(path string, fi os.FileInfo) string {
 	return canonicalPath(path)
 }
 
-var errFileTooLarge = errors.New("file exceeds size cap")
-
-func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo, maxBytes int) ([]byte, []string, error) {
+// readAtJobFileNoFollow reads the whole regular file at path with
+// O_NOFOLLOW. It returns the integrity issues of the lstat and fstat
+// comparison (atOpenedFileIntegrityIssues). A read that fails after some
+// bytes returns a *partialFileReadError that keeps them.
+func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo) ([]byte, []string, error) {
 	lstatSnap, ok := atFileStatSnapshotFrom(lstatInfo)
 	if !ok {
 		return nil, nil, fmt.Errorf("missing lstat metadata for %s", path)
@@ -1960,48 +1925,11 @@ func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo, maxBytes int) ([]
 	}
 	openIssues := atOpenedFileIntegrityIssues(lstatSnap, openedSnap)
 
-	content, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	content, err := io.ReadAll(f)
 	if err != nil {
-		return nil, openIssues, fmt.Errorf("read %s: %w", path, err)
-	}
-	if len(content) > maxBytes {
-		return nil, openIssues, fmt.Errorf("%w (cap: %d bytes)", errFileTooLarge, maxBytes)
+		return nil, openIssues, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content, originalLength: fstatInfo.Size()}
 	}
 	return content, openIssues, nil
-}
-
-func readAtOutputSpoolFileNoFollow(path string, lstatInfo os.FileInfo, maxBytes int) (content []byte, truncated bool, openIssues []string, err error) {
-	content, openIssues, err = readAtJobFileNoFollow(path, lstatInfo, maxBytes)
-	if err == nil {
-		return content, false, openIssues, nil
-	}
-	if !errors.Is(err, errFileTooLarge) {
-		return nil, false, openIssues, err
-	}
-	lstatSnap, ok := atFileStatSnapshotFrom(lstatInfo)
-	if !ok {
-		return nil, false, openIssues, fmt.Errorf("missing lstat metadata for %s", path)
-	}
-	fd, openErr := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if openErr != nil {
-		return nil, false, openIssues, openErr
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	fstatInfo, statErr := f.Stat()
-	if statErr != nil {
-		return nil, false, openIssues, statErr
-	}
-	openedSnap, ok := atFileStatSnapshotFrom(fstatInfo)
-	if !ok {
-		return nil, false, openIssues, fmt.Errorf("missing fstat metadata for %s", path)
-	}
-	openIssues = atOpenedFileIntegrityIssues(lstatSnap, openedSnap)
-	content, readErr := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
-	if readErr != nil {
-		return nil, false, openIssues, readErr
-	}
-	return content, true, openIssues, nil
 }
 
 func atAppendIntegrityIssues(data map[string]any, issues []string) {
@@ -2128,24 +2056,18 @@ func streamAtOutputSpool(ctx context.Context, st *collection.Status, dirs []stri
 				data["read_error"] = "output spool entry is a symbolic link; content not read"
 				atAppendIntegrityIssues(data, []string{"symbolic_link"})
 			} else {
-				content, truncated, openIssues, readErr := readAtOutputSpoolFileNoFollow(path, fi, maxAtOutputSpoolBytes)
+				content, openIssues, readErr := readAtJobFileNoFollow(path, fi)
 				atAppendIntegrityIssues(data, openIssues)
 				if readErr != nil {
 					data["read_error"] = readErr.Error()
 					data["evidence_partial"] = true
+					addReadFailurePrefix(data, "content", readErr)
 					atAddReadError(st, path, readErr)
 				} else {
 					data["content_raw"] = string(content)
-					if truncated {
-						data["content_truncated"] = true
-						data["evidence_partial"] = true
-						st.Issue(collection.Issue{Kind: "file_truncated", Path: path, Error: fmt.Sprintf("output spool file is larger than %d bytes; the record keeps the first %d bytes", maxAtOutputSpoolBytes, maxAtOutputSpoolBytes)})
-						data["sha1_truncated_content"] = sha1Sum(content)
-					} else {
-						data["sha1"] = sha1Sum(content)
-						if len(openIssues) == 0 {
-							setFileObjectSHA1(data, "file", data["sha1"].(string))
-						}
+					data["sha1"] = sha1Sum(content)
+					if len(openIssues) == 0 {
+						setFileObjectSHA1(data, "file", data["sha1"].(string))
 					}
 				}
 			}
@@ -2237,20 +2159,8 @@ func defaultAtqRunner(ctx context.Context) (string, string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, atCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(callCtx, "atq", "-v")
-	stdout, err := cmd.Output()
-	invocation := "atq -v"
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			stderr := string(ee.Stderr)
-			if len(stderr) > atCommandStderrCap {
-				stderr = stderr[:atCommandStderrCap]
-			}
-			return string(stdout), invocation, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr))
-		}
-		return string(stdout), invocation, err
-	}
-	return string(stdout), invocation, nil
+	stdout, err := runAtCommand(cmd)
+	return stdout, "atq -v", err
 }
 
 func defaultAtcRunner(ctx context.Context, jobID string) (string, string, error) {
@@ -2258,17 +2168,22 @@ func defaultAtcRunner(ctx context.Context, jobID string) (string, string, error)
 	defer cancel()
 	invocation := "at -c " + jobID
 	cmd := exec.CommandContext(callCtx, "at", "-c", jobID)
-	stdout, err := cmd.Output()
-	if err != nil {
+	stdout, err := runAtCommand(cmd)
+	return stdout, invocation, err
+}
+
+// runAtCommand runs cmd and returns all of its stdout. When cmd exits with
+// an error, the error keeps all of its stderr.
+func runAtCommand(cmd *exec.Cmd) (string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			stderr := string(ee.Stderr)
-			if len(stderr) > atCommandStderrCap {
-				stderr = stderr[:atCommandStderrCap]
-			}
-			return string(stdout), invocation, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr))
+			return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 		}
-		return string(stdout), invocation, err
+		return stdout.String(), err
 	}
-	return string(stdout), invocation, nil
+	return stdout.String(), nil
 }

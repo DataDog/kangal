@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -38,7 +38,7 @@ A store that Kangal does not read by design also produces a `file` record. The r
 - A file that is not regular, for example a FIFO or a device. `integrity_issues` is `non_regular_file`, and the record has `evidence_partial: true`.
 - A file that changed between `Lstat` and open. `integrity_issues` is `opened_file_mismatch`, and the record has `evidence_partial: true`. A store that becomes a symbolic link, a FIFO or another file after the `Lstat` is also in this group, because the `file` metadata is of the earlier file. A symbolic link that another symbolic link replaces, also while Kangal reads the link target, is in this group too. Then `file` has no `symlink_target`.
 
-A store larger than 8 MiB also produces a `file` record. Kangal reads only the first 8 MiB and does not decode them. The record has `skip_reason`, `raw_btm_truncated: true`, `raw_btm_original_size`, `raw_btm_prefix_sha1`, `raw_btm_prefix_base64` and `evidence_partial: true`.
+Kangal reads each store whole, at any size.
 
 Kangal opens a store with `O_NOFOLLOW` and `O_NONBLOCK`, and it checks the open file with `Fstat`. Before Kangal reads a byte, the path must still be the file of the first `Lstat`. Thus the bytes that a `collection_error` record keeps after a read error come from that file. A per-user store is writable by its user, and Kangal reads it as root. `tal_apps_relaunch` reads its plists in the same way.
 
@@ -150,7 +150,7 @@ Derived: `item`, `container`, `file`, `unresolved_reference`, `collection_error`
 
 **file conditions**
 
-Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no `file` record. A store that Kangal does not read by design has a `file` record with `read_error`. A store larger than 8 MiB has a `file` record with `skip_reason` and the first 8 MiB.
+Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no `file` record. A store that Kangal does not read by design has a `file` record with `read_error`.
 
 **unresolved_reference conditions**
 
@@ -173,9 +173,9 @@ The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the st
 - `decode`: Kangal cannot decode the output.
 - `list GeneratedUID`: the GeneratedUID list failed.
 
- For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+ For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
 
-The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
 ### `data.source_type`
 
@@ -685,37 +685,25 @@ Why Kangal did not read the store content. See [`file`](#file) for the causes. O
 
 **Source:** Kangal derivation
 
-`true` on a `file` record with `skip_reason`, or with `read_error` for a store that is not a symbolic link. Kangal did not read all of the store content, so the status is `partial`. The status counts these records in `evidence_partial_emitted`.
-
-### `data.skip_reason`
-
-**Source:** Kangal derivation
-
-Why Kangal kept only a prefix of the store. It gives the store size and the read limit of 8 MiB. Only on `file` records of a store larger than 8 MiB.
+`true` on a `file` record with `read_error` for a store that is not a symbolic link. Kangal did not read all of the store content, so the status is `partial`. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.raw_btm_truncated`
 
 **Source:** Kangal derivation
 
-`true` when the record keeps only the first 8 MiB of the store. Same condition as `skip_reason`.
-
-### `data.raw_btm_original_size`
-
-**Source:** Filesystem metadata
-
-Size of the store in bytes: the largest of the `Lstat` size, the `Fstat` size and the bytes read. A store that grows during the read can be larger. Same condition as `skip_reason`.
+`true` when a read stops after some bytes: the record keeps only these bytes. Only on `collection_error` records of stage `read`.
 
 ### `data.raw_btm_prefix_sha1`
 
 **Source:** Kangal derivation
 
-SHA-1 of the first 8 MiB of the store. It is not the SHA-1 of the full file. Same condition as `skip_reason`.
+SHA-1 of the bytes that Kangal read before the read error. It is not the SHA-1 of the full file. Same condition as `raw_btm_truncated`.
 
 ### `data.raw_btm_prefix_base64`
 
 **Source:** BTM archive
 
-The first 8 MiB of the store in base64. Kangal does not decode these bytes. Same condition as `skip_reason`.
+The bytes that Kangal read before the read error, in base64. Kangal does not decode these bytes. Same condition as `raw_btm_truncated`.
 
 ### `data.raw_btm_sha1`
 

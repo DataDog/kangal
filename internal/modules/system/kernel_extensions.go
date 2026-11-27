@@ -1092,7 +1092,7 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 		ToolVersion:   types.Version,
 		Data:          data,
 	}
-	keepPlistBytesForLargeValue(&rec, plistRaw)
+	keepPlistBytesForUnencodableValue(&rec, plistRaw)
 	return true, fn(rec)
 }
 

@@ -4,7 +4,7 @@
 **Evidence type**: at job spool + output spool + at.allow/deny + `atq` + `com.apple.atrun` launchd state<br>
 **Default paths**: `/private/var/at/jobs`, `/var/at/jobs`, `/usr/lib/cron/jobs`, `/private/var/at/spool`, `/var/at/spool`, `/usr/lib/cron/spool`, `/private/var/at/at.deny`, `/usr/lib/cron/at.allow`, `/usr/lib/cron/at.deny`<br>
 **Source code**: `internal/modules/system/at_jobs.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -32,7 +32,7 @@ One job spool entry or an unmatched queue entry. For malformed filenames, Kangal
 
 ### `atrun_daemon`
 
-One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` command result (`atq_command_*`, `atq_invoked_at`, `atq_jobs_parsed`, `atq_unparsed_lines`, `atq_output_raw`, `atq_output_truncated`). Kangal writes it after the file stages. An error or a cancellation before that point stops the record.
+One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` command result (`atq_command_*`, `atq_invoked_at`, `atq_jobs_parsed`, `atq_unparsed_lines`, `atq_output_raw`). Kangal writes it after the file stages. An error or a cancellation before that point stops the record.
 
 ### `collection_error`
 
@@ -62,10 +62,8 @@ This module adds:
 `source_errors` has one entry for each failed source. The key is the path, `atq` or `launchctl`. `source_issues` can have these kinds:
 
 - `read`: Kangal found the file but could not read its content. The item record has `read_error`.
-- `file_truncated`: the output spool record keeps only the first 256 KiB. The record has `evidence_partial: true`.
-- `output_truncated`: the `atq` output or the `at -c` output of a job with no spool file content keeps only the first 256 KiB. The record has `evidence_partial: true`.
 - `at_c`: `at -c` failed for a job with no spool file content in the record. The job record has `at_c_command_error`.
-- `enrichment`: `at -c` failed, or its output is cut, for a job whose spool file content is in the record. The record keeps the spool file content, so no evidence is missing.
+- `enrichment`: `at -c` failed for a job whose spool file content is in the record. The record keeps the spool file content, so no evidence is missing.
 
 ## Data formatting
 
@@ -74,7 +72,7 @@ This module adds:
 - **Execution state:** derived from mode bits and decoded schedule (`queued`, `queued_due`, `processed`, `processed_pending_unlink`, `not_executable`).
 - **Reconciliation:** `seen_in_file` / `seen_in_atq` with fingerprint `queue|job_id` or POSIX `job_id|decimal` when queue is absent.
 - **Command enrichment:** `atq -v` once per run and `at -c` per job reference; failures captured without aborting collection. `at_c_job_ref` is the exact argument passed to `at -c` (usually the spool filename).
-- **Output spool truncation:** oversized files keep a capped prefix; use `sha1_truncated_content`, not `sha1`, when `content_truncated=true`.
+- **Whole reads:** Kangal reads job, control and output spool files whole. It keeps all of the `atq` and `at -c` stdout, and all of their stderr in the error text.
 - **`.SEQ` control file:** best-effort `seq_value_hex` / `seq_value_decimal` / `seq_parse_error`.
 
 ## Field reference
@@ -125,7 +123,7 @@ Job file basename. Included only on file-backed jobs.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Command-only jobs and `atrun_daemon` records do not have this field. `sha1` in the object is the same value as `data.sha1`, only when Kangal read the whole file and the opened file matched the `lstat`. A truncated output spool file has no `sha1` in the object.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Command-only jobs and `atrun_daemon` records do not have this field. `sha1` in the object is the same value as `data.sha1`, only when the opened file matched the `lstat`.
 
 ### `data.policy`
 
@@ -149,43 +147,43 @@ Access-control usernames parsed from full newline-terminated entries. Null when 
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Content read with no error. Not included on read error. Output spool files can contain only a prefix; read `content_truncated`.
+All content, read with no error. Not included on read error.
 
 ### `data.sha1`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-SHA-1 of content read with no error. Not included on read error or for a truncated output-spool prefix.
+SHA-1 of all content, read with no error. Not included on read error.
 
 ### `data.read_error`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Read failure, link refusal, or integrity failure. Content fields are not included on failure.
+Read failure, link refusal, or integrity failure. Content fields are included on failure only when the read fails after some bytes (see `content_base64`).
+
+### `data.content_base64`
+
+**Source:** Job, control, or output spool artifact
+
+The bytes that Kangal read before a read error, in base64. Included only when the read fails after some bytes.
+
+### `data.content_prefix_sha1`, `data.content_original_length`, `data.content_truncated`
+
+**Source:** Job, control, or output spool artifact and collection result
+
+Included only when the read fails after some bytes. `content_base64` holds the bytes that Kangal read before the error, and `content_prefix_sha1` is their SHA-1. `content_original_length` is the file size from `fstat`. `content_truncated` is `true`. The record also has `evidence_partial: true`.
 
 ### `data.evidence_partial`
 
 **Source:** Collection result
 
-`true` when the record misses evidence. The content read failed, or the record keeps only a prefix of the output spool content or of the command output. Other causes are an `at -c` failure for a job with no spool file content, and an atrun plist that Kangal did not read. Other records do not include this field. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
+`true` when the record misses evidence. One cause is a failed content read. Other causes are an `at -c` failure for a job with no spool file content, and an atrun plist that Kangal did not read. Other records do not include this field. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
 **Source:** Job, control, or output spool artifact and collection result
 
 Included for detected link, owner, or opened-file mismatches. It is not an exhaustive integrity assessment.
-
-### `data.content_truncated`
-
-**Source:** Job, control, or output spool artifact and collection result
-
-Output spool only, included when true. Content is a capped prefix.
-
-### `data.sha1_truncated_content`
-
-**Source:** Job, control, or output spool artifact and collection result
-
-Output spool only: SHA-1 of the captured prefix, not the full file.
 
 ### `data.seq_value_hex`
 
@@ -337,12 +335,6 @@ Job-body shell. This field is absent when it is empty or unreadable.
 
 Parsed job command. This field is absent when it is empty or unreadable.
 
-### `data.body_parse_error`
-
-**Source:** Job shell-wrapper body
-
-Job-body parse failure, when available.
-
 ### `data.mail_on_empty_output`
 
 **Source:** Job shell-wrapper body
@@ -461,7 +453,7 @@ Queue-command invocation time. `atrun_daemon` only; not included when unavailabl
 
 **Source:** `atq` output or command result
 
-Captured non-empty queue-command output. `atrun_daemon` only; read `atq_output_truncated`.
+All non-empty queue-command output. `atrun_daemon` only.
 
 ### `data.atq_jobs_parsed`
 
@@ -474,12 +466,6 @@ Positive parsed-job count. `atrun_daemon` only; not included at zero.
 **Source:** `atq` output or command result
 
 Positive unparsed-line count. `atrun_daemon` only; not included at zero.
-
-### `data.atq_output_truncated`
-
-**Source:** `atq` output or command result
-
-`atrun_daemon` only; included when capped stdout is not full.
 
 ### `data.at_c_source`
 
@@ -503,7 +489,7 @@ Job-body command, when available.
 
 **Source:** `at -c` command result
 
-Captured job-body command output. Can contain full commands and environment values; read `at_c_output_truncated`.
+All job-body command output. Can contain full commands and environment values.
 
 ### `data.at_c_command_error`
 
@@ -522,12 +508,6 @@ Positive enrichment job number, when available.
 **Source:** `at -c` command result
 
 True when the file record fails the selected checks. Not included when false.
-
-### `data.at_c_output_truncated`
-
-**Source:** `at -c` command result
-
-True when command output is a captured prefix. Not included when false.
 
 ### `data.at_daemon`
 
@@ -619,15 +599,15 @@ Fallback override plist read error. This field is absent when it is empty.
 
 Present when the fallback read or parse fails. `path` identifies the file.
 `parse_error` gives the error, and `evidence_partial` is `true`.
-When the read fails or keeps only a prefix, the `atrun_daemon` record and
+When the read fails, the `atrun_daemon` record and
 each `job` record set `data.evidence_partial` to `true`. The status
 `source_errors` also has an entry under the plist path. When the plist does not
 decode but the container keeps all its bytes, the status counts it in
 `atrun_plist_unparsed_count`.
 
-The container keeps bytes in `plist_raw_base64`, up to 8 MiB.
+The container keeps bytes in `plist_raw_base64`: all bytes, or the bytes read before a read error.
 `plist_raw_original_length` gives the full byte count or the initial `Fstat` size.
-A finished read has `plist_raw_sha1`. A partial read has
+A finished read has `plist_raw_sha1`. A read that failed after some bytes has
 `plist_raw_prefix_sha1` and `plist_raw_truncated: true` instead.
 The prefix hash is not a full-file hash. A concurrent change can make the initial size stale.
 Devices and FIFOs have no bytes that Kangal kept.

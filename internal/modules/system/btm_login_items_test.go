@@ -1265,35 +1265,23 @@ func TestBTMLoginItemsFIFOStoreNotRead(t *testing.T) {
 	assertBTMUnreadStoreRecord(t, recs, path, "non_regular_file")
 }
 
-// A per-user store above the BOUNDS limit keeps a prefix of the limit size
-// on its file record (never drop data), with evidence_partial (R11).
-func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
+// A large per-user store is read whole: a store that does not decode keeps
+// all of its bytes on its file record, with no prefix and no truncation.
+func TestBTMLoginItemsLargeStoreReadWhole(t *testing.T) {
 	home := t.TempDir()
 	path := btmFixturePath(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	head := []byte("bplist00 oversize store prefix")
-	if _, err := f.Write(head); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Truncate(maxPlistFileBytes + 1); err != nil {
-		t.Fatal(err)
-	}
-	// The byte after the limit must not reach the record.
-	if _, err := f.WriteAt([]byte{0xff}, maxPlistFileBytes); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
+	content := bytes.Repeat([]byte{'x'}, 8<<20+1)
+	copy(content, "bplist00 large store")
+	content[len(content)-1] = 0xff
+	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, status := collectBTMWithTimeout(t)
+	recs, _ := collectBTMWithTimeout(t)
 	if len(recs) != 1 {
 		t.Fatalf("records = %#v, want one file record", recs)
 	}
@@ -1301,39 +1289,13 @@ func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
 	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {
 		t.Fatalf("record = %#v, want a file record for %s", data, path)
 	}
-	if data["evidence_partial"] != true {
-		t.Errorf("evidence_partial = %#v, want true", data["evidence_partial"])
+	if data["raw_btm_base64"] != base64.StdEncoding.EncodeToString(content) || data["raw_btm_sha1"] != sha1Sum(content) {
+		t.Fatal("raw_btm_base64 or raw_btm_sha1 is not of the whole store")
 	}
-	if text, _ := data["skip_reason"].(string); text == "" {
-		t.Errorf("skip_reason = %#v, want the reason", data["skip_reason"])
-	}
-	if data["raw_btm_truncated"] != true {
-		t.Errorf("raw_btm_truncated = %#v, want true", data["raw_btm_truncated"])
-	}
-	if data["raw_btm_original_size"] != int64(maxPlistFileBytes+1) {
-		t.Errorf("raw_btm_original_size = %#v, want %d", data["raw_btm_original_size"], maxPlistFileBytes+1)
-	}
-	encoded, _ := data["raw_btm_prefix_base64"].(string)
-	prefix, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		t.Fatalf("decode raw_btm_prefix_base64: %v", err)
-	}
-	if len(prefix) != maxPlistFileBytes {
-		t.Fatalf("prefix length = %d, want %d", len(prefix), maxPlistFileBytes)
-	}
-	if !bytes.HasPrefix(prefix, head) {
-		t.Errorf("prefix does not start with the store bytes")
-	}
-	if data["raw_btm_prefix_sha1"] != sha1Sum(prefix) {
-		t.Errorf("raw_btm_prefix_sha1 = %#v, want the SHA-1 of the prefix", data["raw_btm_prefix_sha1"])
-	}
-	for _, key := range []string{"raw_btm_base64", "raw_btm_sha1", "parse_error", "integrity_issues", "read_error"} {
+	for _, key := range []string{"raw_btm_truncated", "raw_btm_prefix_base64", "raw_btm_original_size", "skip_reason", "evidence_partial"} {
 		if _, ok := data[key]; ok {
 			t.Errorf("%s = present, want absent", key)
 		}
-	}
-	if status.Data["partial"] != true {
-		t.Errorf("status partial = %#v, want true", status.Data["partial"])
 	}
 }
 
@@ -1531,18 +1493,15 @@ func TestReadBTMStoreChangeAfterLstat(t *testing.T) {
 			t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
 		}
 	})
-	t.Run("growth past the limit", func(t *testing.T) {
+	t.Run("growth after lstat", func(t *testing.T) {
 		path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
-		if err := os.WriteFile(path, bytes.Repeat([]byte{'a'}, maxPlistFileBytes+1), 0o600); err != nil {
+		grown := bytes.Repeat([]byte{'a'}, 8<<20+1)
+		if err := os.WriteFile(path, grown, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := readBTMStore(path, baseline)
-		var oversize *btmStoreOversizeError
-		if !errors.As(err, &oversize) {
-			t.Fatalf("readBTMStore() error = %v, want *btmStoreOversizeError", err)
-		}
-		if len(oversize.Prefix) != maxPlistFileBytes || oversize.OriginalSize <= maxPlistFileBytes {
-			t.Fatalf("prefix = %d bytes, original size = %d", len(oversize.Prefix), oversize.OriginalSize)
+		raw, err := readBTMStore(path, baseline)
+		if err != nil || !bytes.Equal(raw, grown) {
+			t.Fatalf("readBTMStore() = %d bytes, %v, want all %d bytes", len(raw), err, len(grown))
 		}
 	})
 }

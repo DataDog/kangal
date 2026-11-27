@@ -4,7 +4,7 @@
 **Evidence type**: launchd plist + filesystem + codesign/notarization<br>
 **Default paths**: `/System/Library/LaunchDaemons`, `/System/Library/LaunchAgents`, `/Library/LaunchDaemons`, `/Library/LaunchAgents`, `~/Library/LaunchAgents`<br>
 **Source code**: `internal/modules/system/launchd.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -57,9 +57,8 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `directories_count`: the scan directories, system and per-user.
 - `directories_excluded`: scan directories that do not exist. Each one is also an `excluded_entry` record.
 - `items_emitted`: item records.
-- `plist_errors`: item records with `evidence_partial` because Kangal cannot read the plist. Each one is also a `plist` issue in `source_issues`.
-- `plist_unparsed_count`: item records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so no evidence is missing. This counter does not set `partial`.
-- `plist_truncated_skipped`: item records with `evidence_partial` for a plist that is cut at 8 MiB. Each one is also a `file_truncated` issue in `source_issues`.
+- `plist_errors`: item records with `evidence_partial` because Kangal cannot read the whole plist. Each one is also a `plist` issue in `source_issues`.
+- `plist_unparsed_count`: item records for a plist that does not decode, or whose decoded value JSON cannot encode (`parse_error`). The record keeps all bytes of the plist in `plist_raw_base64`, so no evidence is missing. This counter does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 - `data_vaults_excluded` and `protected_by_macos_excluded`: homes and scan directories that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
@@ -67,7 +66,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 
 ## Data formatting
 
-File times use RFC3339Nano UTC. The decoder keeps all source plist keys. On parse failure, `plist_raw_base64` contains the full bytes, if non-empty bytes were read. There is no raw-plist truncation field.[^implementation]
+File times use RFC3339Nano UTC. The decoder keeps all source plist keys. On parse failure, `plist_raw_base64` contains the full bytes, if non-empty bytes were read.[^implementation]
 
 The collector:
 
@@ -87,12 +86,13 @@ The collector:
 Tags use paths and labels. They do not prove publisher identity or trust. A matching Apple path or label prevents binary enrichment. An unreadable directory or a plist with a failed `Lstat` call has no item record. It has a `collection_error` record. File times and current status do not prove past execution.[^implementation]
 
 Kangal reads only regular plist files and follows symlinks that point to regular files.
-It keeps at most 8 MiB. Kangal does not parse a larger plist.
+It reads each plist whole, at any size.
 Devices and FIFOs cause a read error without a content read.
 
-Failed reads keep the available prefix. Failed parses keep all bytes read.
-When the decoded plist makes the record too large, Kangal sets `plist` to `null`
-and keeps the file bytes instead. Large records use
+A read that stops after some bytes keeps these bytes as a prefix. A failed parse keeps all bytes read.
+When JSON cannot encode the decoded plist (for example a NaN real), Kangal sets `plist` to `null`,
+keeps the whole file in `plist_raw_base64` and the encoder error in `parse_error`.
+No evidence is missing, so the record has no `evidence_partial`. The output writer splits a large record into
 [linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
@@ -137,9 +137,9 @@ The failed source: `dscl` (the directory service), `/Users` (the listing of `/Us
 
 **Source:** Derived
 
-The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a scan directory, the stage is `list`. For a plist, the stage is `lstat`. For an override source, the stage is `list`, `stat`, `read` or `decode`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a scan directory, the stage is `list`. For a plist, the stage is `lstat`. For an override source, the stage is `list`, `stat`, `read` or `decode`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
 
-The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
 ### `data.label`
 
@@ -423,8 +423,8 @@ Parse errors appear on the item as `plist_error`. Cancellation, service errors, 
 
 **Source:** Plist file read
 
-File bytes in base64, present on a failed read, a failed parse or a record above the size limit.
-A partial read keeps at most 8 MiB.
+File bytes in base64, present on a failed read, a failed parse or a decoded plist that JSON cannot encode.
+A read that stops after some bytes keeps these bytes. Otherwise the field holds the whole file.
 
 ### `data.plist_raw_sha1`
 
@@ -446,9 +446,9 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 ### `data.plist_raw_truncated`
 
-**Source:** Bounded plist read
+**Source:** Plist read that stops after some bytes
 
-`true` when the bytes are only a prefix of the file.
+`true` when the bytes are only a prefix of the file, because the read failed after these bytes.
 
 ### `data.evidence_partial`
 
@@ -457,23 +457,11 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 `true` when Kangal cannot read the full plist. Absent when the plist does not decode but `plist_raw_base64` keeps all of its bytes.
 Splitting a full record into chunks does not set this field.
 
-### `data.plist_truncated`
-
-**Source:** Encoded record size check
-
-`true` when Kangal omits the decoded plist and keeps its file bytes instead.
-
-### `data.plist_encoded_length`
-
-**Source:** JSON encoding of the decoded plist
-
-Byte count of the decoded plist field that Kangal omitted for size.
-
 ### `data.parse_error`
 
 **Source:** JSON encoding of the record
 
-Error text when Kangal cannot encode the record with the decoded plist.
+Error text when JSON cannot encode the decoded plist, for example a NaN real. Then `plist` is `null` and `plist_raw_base64` holds the whole file.
 
 Source: [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 
@@ -590,7 +578,6 @@ This example shows the record structure. Live-test notes for this example are no
     "items_emitted": 951,
     "plist_errors": 0,
     "plist_unparsed_count": 0,
-    "plist_truncated_skipped": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,
     "data_vaults_excluded": 0,
