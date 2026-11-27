@@ -51,8 +51,11 @@ on a host where the Unified Log store takes longer to scan.
 Read each NDJSON line once, bounded by the provider's 8 MiB line limit
 (`unifiedLogMaxLineBytes`, a provider limit with no [BOUNDS](../kangal-module-conventions.md#bounds-limits)
 row; BOUNDS lists it as a known capped reader). Decode its one
-value once with `json.Decoder.UseNumber` into an object. A second `Decode` on
-the same line must return `io.EOF`. A `null` or non-object value, a second
+value into an object with `encoding/json/v2` and `json.DefaultOptionsV1()`,
+with numbers kept as `json.Number`. This decode accepts exactly one value. On
+an error or a `null` value, decode the line again with
+`json.Decoder.UseNumber`. That path gives the malformed-line error texts, and a
+second `Decode` on the same line must return `io.EOF`. A `null` or non-object value, a second
 value or malformed trailing bytes make the line a malformed item ([ACQ-4](../kangal-module-conventions.md#acq-4-plist-and-json)'s
 object rule, applied per line). Create one immutable `UnifiedLogItem` that refers to
 the decoded fields and bounded raw line. Fan that item to fixed-capacity queues.

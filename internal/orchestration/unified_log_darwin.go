@@ -10,6 +10,8 @@ import (
 	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -966,15 +968,43 @@ func newUnifiedLogItem(line unifiedLogLine) (collection.UnifiedLogItem, map[stri
 		return item, nil, err
 	}
 
-	decoder := json.NewDecoder(bytes.NewReader(line.raw))
+	var fields map[string]any
+	if err := jsonv2.Unmarshal(line.raw, &fields, unifiedLogJSONOptions); err != nil || fields == nil {
+		return decodeUnifiedLogItemV1(line.raw)
+	}
+	return unifiedLogEntryItem(line.raw, fields)
+}
+
+// unifiedLogJSONOptions decode one NDJSON line as the v1 decoder with
+// UseNumber does: v1 semantics, and every number kept as its json.Number text.
+// It is the fast path of newUnifiedLogItem. The decoded fields are the same as
+// decodeUnifiedLogItemV1 gives; only the error texts differ, so an error goes
+// to decodeUnifiedLogItemV1.
+var unifiedLogJSONOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.WithUnmarshalers(
+	jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, v *any) error {
+		if *v != nil || dec.PeekKind() != jsontext.KindNumber {
+			return errors.ErrUnsupported
+		}
+		value, err := dec.ReadValue()
+		if err == nil {
+			*v = json.Number(value)
+		}
+		return err
+	}),
+))
+
+// decodeUnifiedLogItemV1 decodes one NDJSON line with the v1 decoder. Its
+// error texts are the parse_error values of malformed items.
+func decodeUnifiedLogItemV1(raw []byte) (collection.UnifiedLogItem, map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var fields map[string]any
 	if err := decoder.Decode(&fields); err != nil {
-		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, line.raw, err.Error(), collection.UnifiedLogRawEvidence{})
+		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error(), collection.UnifiedLogRawEvidence{})
 		return item, nil, itemErr
 	}
 	if fields == nil {
-		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, line.raw, "decoded JSON value is null, want object", collection.UnifiedLogRawEvidence{})
+		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, "decoded JSON value is null, want object", collection.UnifiedLogRawEvidence{})
 		return item, nil, itemErr
 	}
 	var extra any
@@ -982,15 +1012,18 @@ func newUnifiedLogItem(line unifiedLogLine) (collection.UnifiedLogItem, map[stri
 		if err == nil {
 			err = errors.New("multiple JSON values on one NDJSON line")
 		}
-		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, line.raw, err.Error(), collection.UnifiedLogRawEvidence{})
+		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error(), collection.UnifiedLogRawEvidence{})
 		return item, nil, itemErr
 	}
+	return unifiedLogEntryItem(raw, fields)
+}
 
+func unifiedLogEntryItem(raw []byte, fields map[string]any) (collection.UnifiedLogItem, map[string]any, error) {
 	kind := collection.UnifiedLogItemEntry
 	if unifiedLogTrailer(fields) {
 		kind = collection.UnifiedLogItemTrailer
 	}
-	item, err := collection.NewUnifiedLogItem(kind, fields, line.raw, "", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(kind, fields, raw, "", collection.UnifiedLogRawEvidence{})
 	return item, fields, err
 }
 
