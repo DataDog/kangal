@@ -876,7 +876,9 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 			issue.Raw, issue.RawTotalLength, issue.RawSHA256 = raw[:n], int64(n), hex.EncodeToString(sum[:])
 		}
 	}
-	rawComplete := rereadErr == nil && int64(len(issue.Raw)) == issue.RawTotalLength
+	// Only a failed reread cuts the raw bytes: every other issue keeps all
+	// of them.
+	rawComplete := rereadErr == nil
 	switch {
 	case issue.RecordKind == "unsupported_page":
 		c.stats.unsupported++
@@ -908,8 +910,6 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 		data["raw_b64"] = base64.StdEncoding.EncodeToString(issue.Raw)
 	}
 	if !rawComplete {
-		// Only a failed reread cuts the raw bytes: every other issue keeps
-		// all of them.
 		data["evidence_partial"] = true
 		c.st.Issue(collection.Issue{
 			Kind: issue.RecordKind + "_raw_truncated",
