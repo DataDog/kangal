@@ -1582,7 +1582,7 @@ func putPSNumericIdentity(data map[string]any, core processCore) {
 		data["saved_gid"] = core.savedGID
 	}
 	for field, raw := range core.unparsedFields {
-		data[field+"_raw"] = raw
+		putProcessText(data, field+"_raw", raw)
 	}
 }
 
@@ -1598,13 +1598,13 @@ func newProcessRecord(
 	commandAssociation descriptorAssociation,
 ) types.Record {
 	data := map[string]any{
-		"record_kind":        processKindProcess,
-		"process_id":         core.pid,
-		"real_username":      core.realUsername,
-		"effective_username": core.effectiveUsername,
-		"process_status_raw": core.statusRaw,
-		"elapsed_time":       core.etime,
+		"record_kind": processKindProcess,
+		"process_id":  core.pid,
 	}
+	putProcessText(data, "real_username", core.realUsername)
+	putProcessText(data, "effective_username", core.effectiveUsername)
+	putProcessText(data, "process_status_raw", core.statusRaw)
+	putProcessText(data, "elapsed_time", core.etime)
 	if commandMatched {
 		putProcessText(data, "command", command)
 	}
@@ -1624,7 +1624,7 @@ func newProcessRecord(
 		data["process_start_time"] = eventTime.Format(time.RFC3339Nano)
 		eventDesc = processEventTimeProcess
 		if core.startTimeAmbiguous {
-			data["process_start_time_raw"] = core.lstartRaw
+			putProcessText(data, "process_start_time_raw", core.lstartRaw)
 			data["process_start_time_ambiguous"] = true
 			eventDesc = "kernel process start time (ambiguous local wall time; one possible instant emitted)"
 		}
@@ -1632,7 +1632,7 @@ func newProcessRecord(
 		eventTime = state.snapshotStart
 		eventDesc = "kernel process start time (unparseable lstart; using snapshot start time)"
 		if core.lstartRaw != "" {
-			data["process_start_time_raw"] = core.lstartRaw
+			putProcessText(data, "process_start_time_raw", core.lstartRaw)
 		}
 	}
 	return types.Record{
@@ -1659,16 +1659,16 @@ func putLSOFObservation(state *processRunState, data map[string]any, observation
 	data["lsof_observation_index"] = observation.index
 	data["file_descriptors_observed_at"] = state.snapshotStart.Format(time.RFC3339Nano)
 	if observation.identity.command != "" {
-		data["lsof_command"] = observation.identity.command
+		putProcessText(data, "lsof_command", observation.identity.command)
 	}
 	if observation.identity.login != "" {
-		data["lsof_login"] = observation.identity.login
+		putProcessText(data, "lsof_login", observation.identity.login)
 	}
 	if observation.identity.uid != "" {
-		data["lsof_uid"] = observation.identity.uid
+		putProcessText(data, "lsof_uid", observation.identity.uid)
 	}
 	if observation.cwd != "" {
-		data["working_directory"] = observation.cwd
+		putProcessText(data, "working_directory", observation.cwd)
 	}
 	if observation.association.state == processAssociationMismatch {
 		data["uid_mismatch"] = true
@@ -1702,28 +1702,20 @@ func newDescriptorOwner(state *processRunState, observation lsofProcessObservati
 // newDescriptorData builds the lossless descriptor object embedded in an
 // owner or process record (or, on overflow, in a linked chunk record).
 func newDescriptorData(fd lsofFD) map[string]any {
-	data := map[string]any{
-		"fd":        fd.fd,
-		"file_type": fd.fileType,
-		"name":      fd.name,
-	}
-	if fd.access != "" {
-		data["access"] = fd.access
-	}
-	if fd.protocol != "" {
-		data["protocol"] = fd.protocol
-	}
-	if fd.size != "" {
-		data["size"] = fd.size
-	}
-	if fd.offset != "" {
-		data["offset"] = fd.offset
-	}
-	if fd.inode != "" {
-		data["inode"] = fd.inode
-	}
-	if fd.device != "" {
-		data["device"] = fd.device
+	data := map[string]any{"fd": fd.fd}
+	putProcessText(data, "file_type", fd.fileType)
+	putProcessText(data, "name", fd.name)
+	for _, field := range []struct{ key, value string }{
+		{"access", fd.access},
+		{"protocol", fd.protocol},
+		{"size", fd.size},
+		{"offset", fd.offset},
+		{"inode", fd.inode},
+		{"device", fd.device},
+	} {
+		if field.value != "" {
+			putProcessText(data, field.key, field.value)
+		}
 	}
 	return data
 }
@@ -1998,6 +1990,9 @@ func addProcessStatus(st *collection.Status, state *processRunState) {
 	} {
 		if stderr.text != "" {
 			st.Set(stderr.key, stderr.text)
+			if !utf8.ValidString(stderr.text) {
+				st.Set(stderr.key+"_base64", base64.StdEncoding.EncodeToString([]byte(stderr.text)))
+			}
 		}
 	}
 	for _, line := range strings.Split(stats.lsofStderr, "\n") {
@@ -2035,10 +2030,10 @@ func newMinimalProcessRecord(state *processRunState, pid int, evidence minimalPr
 	if evidence.effectiveUIDOK {
 		data["ps_args_effective_uid"] = evidence.effectiveUID
 	} else if evidence.effectiveUIDRaw != "" {
-		data["ps_args_effective_uid_raw"] = evidence.effectiveUIDRaw
+		putProcessText(data, "ps_args_effective_uid_raw", evidence.effectiveUIDRaw)
 	}
 	if evidence.lstartRaw != "" {
-		data["ps_args_start_time_raw"] = evidence.lstartRaw
+		putProcessText(data, "ps_args_start_time_raw", evidence.lstartRaw)
 	}
 	return types.Record{
 		Module:        processModuleName,

@@ -71,9 +71,9 @@ A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` o
   repeated process fields, truncated, or split within one descriptor object.
 - A diagnostic `raw` value is the full source line or token. Kangal does not
   truncate it.
-- JSON output changes bytes that are not valid UTF-8 to U+FFFD. When `raw`,
-  `command`, or `ps_comm` has such bytes, the record also has
-  `<field>_base64` with the exact bytes.
+- JSON output changes bytes that are not valid UTF-8 to U+FFFD. Every text
+  field from `ps` or `lsof` output or stderr that has such bytes also gets
+  [`<field>_base64`](#datafield_base64) with the exact bytes.
 
 **Collection and coverage**
 
@@ -332,23 +332,11 @@ Elapsed time in ps format
 
 Source-reported command identity, preserved verbatim; may be a path or a name and is not a verified executable path
 
-### `data.ps_comm_base64`
-
-**Source:** `ps comm`
-
-Base64 of the exact `ps_comm` bytes. Present only when `ps_comm` is not valid UTF-8.
-
 ### `data.command`
 
 **Source:** `ps args`
 
 Full rendered command line; may contain sensitive data
-
-### `data.command_base64`
-
-**Source:** `ps args`
-
-Base64 of the exact `command` bytes. Present only when `command` is not valid UTF-8.
 
 ### `data.command_association_state`
 
@@ -633,11 +621,16 @@ Where required, data fields keep the full raw token or line.
 
 The full malformed source line or token. It keeps the evidence, so the diagnostic counts in `parse_unparsed_count`. On a `*_truncated_tail` diagnostic, it is the unterminated tail of a failed tool, and the diagnostic counts in `parse_errors`.
 
-### `data.raw_base64`
+### `data.<field>_base64`
 
-**Source:** Source token or line
+**Source:** `ps` or `lsof` output or stderr
 
-Base64 of the exact `raw` bytes. Present only when `raw` is not valid UTF-8.
+Base64 of the exact bytes of a text field that is not valid UTF-8. Kangal writes it only for such a value, next to the text field. It applies to:
+
+- Process and owner records: `command`, `ps_comm`, `real_username`, `effective_username`, `process_status_raw`, `elapsed_time`, `process_start_time_raw`, `<field>_raw`, `ps_args_effective_uid_raw`, `ps_args_start_time_raw`, `lsof_command`, `lsof_login`, `lsof_uid`, and `working_directory`.
+- Each `file_descriptors` object, also in chunk records: `name`, `file_type`, `access`, `protocol`, `size`, `offset`, `inode`, and `device`.
+- `parser_diagnostic` records: `raw`.
+- The status record: `lsof_stderr`, `ps_stderr`, and `ps_args_stderr`.
 
 ### `data.evidence_partial`
 

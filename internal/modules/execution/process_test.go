@@ -3106,22 +3106,11 @@ func TestProcess_InvalidUTF8KeepsExactBytes(t *testing.T) {
 		lsofRunner:         runnerFrom(""),
 	}
 	byKind := collectAll(t, m)
-	wantBase64 := func(data map[string]any, key, want string) {
-		t.Helper()
-		if data[key] != want {
-			t.Errorf("%s = %q, want %q", key, data[key], want)
-		}
-		got, _ := data[key+"_base64"].(string)
-		raw, err := base64.StdEncoding.DecodeString(got)
-		if err != nil || string(raw) != want {
-			t.Errorf("%s_base64 = %q, want the exact bytes %q", key, got, want)
-		}
-	}
 	found := false
 	for _, e := range byKind[processKindDiagnostic] {
 		if e.Data["class"] == "ps_line_too_short" {
 			found = true
-			wantBase64(e.Data, "raw", badLine)
+			wantBase64(t, e.Data, "raw", badLine)
 		}
 	}
 	if !found {
@@ -3131,8 +3120,59 @@ func TestProcess_InvalidUTF8KeepsExactBytes(t *testing.T) {
 	if len(procs) != 1 {
 		t.Fatalf("want 1 process record, got %d", len(procs))
 	}
-	wantBase64(procs[0].Data, "command", badArgs)
-	wantBase64(procs[0].Data, "ps_comm", badComm)
+	wantBase64(t, procs[0].Data, "command", badArgs)
+	wantBase64(t, procs[0].Data, "ps_comm", badComm)
+}
+
+// wantBase64 checks that data keeps want under key and its exact bytes under
+// key + "_base64".
+func wantBase64(t *testing.T, data map[string]any, key, want string) {
+	t.Helper()
+	if data[key] != want {
+		t.Errorf("%s = %q, want %q", key, data[key], want)
+	}
+	got, _ := data[key+"_base64"].(string)
+	raw, err := base64.StdEncoding.DecodeString(got)
+	if err != nil || string(raw) != want {
+		t.Errorf("%s_base64 = %q, want the exact bytes %q", key, got, want)
+	}
+}
+
+// TestProcess_LSOFInvalidUTF8KeepsExactBytes checks the same rule for lsof
+// text: owner fields, the cwd, a descriptor name, and lsof stderr.
+func TestProcess_LSOFInvalidUTF8KeepsExactBytes(t *testing.T) {
+	psA := "  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 /sbin/launchd\n"
+	badCommand, badLogin, badCwd, badName := "x\xffy", "u\xfe", "/tmp/d\xff", "/tmp/f\xc3"
+	badStderr := "lsof: WARNING: /tmp/s\xff"
+	lsof := strings.Join([]string{
+		"p999", "c" + badCommand, "L" + badLogin, "u501",
+		"fcwd", "n" + badCwd,
+		"f3", "ar", "tREG", "n" + badName,
+	}, "\x00") + "\x00"
+	m := processModule{
+		psStructuredRunner: runnerFrom(psA),
+		psArgsRunner:       runnerFrom(psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", "/sbin/launchd")),
+		lsofRunner: func(context.Context) (processCommandResult, error) {
+			return processCommandResult{stdout: []byte(lsof), stderr: badStderr}, nil
+		},
+	}
+	byKind := collectAll(t, m)
+	owners := byKind[descriptorOwnerKind]
+	if len(owners) != 1 {
+		t.Fatalf("want 1 descriptor_owner record, got %d", len(owners))
+	}
+	wantBase64(t, owners[0].Data, "lsof_command", badCommand)
+	wantBase64(t, owners[0].Data, "lsof_login", badLogin)
+	wantBase64(t, owners[0].Data, "working_directory", badCwd)
+	fds := fileDescriptors(t, owners[0])
+	if len(fds) != 1 {
+		t.Fatalf("want 1 descriptor, got %d", len(fds))
+	}
+	wantBase64(t, fds[0], "name", badName)
+	if _, ok := fds[0]["file_type_base64"]; ok {
+		t.Error("file_type_base64 is present, want it only for text that is not valid UTF-8")
+	}
+	wantBase64(t, byKind[processKindCollectionStatus][0].Data, "lsof_stderr", badStderr)
 }
 
 // TestPutProcessText_ValidUTF8 checks that valid UTF-8 gets no base64 copy.
