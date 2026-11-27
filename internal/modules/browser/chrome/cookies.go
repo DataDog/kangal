@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -155,12 +154,6 @@ func streamProfileCookies(ctx context.Context, st *collection.Status, srcPath st
 	}
 	log.Debug().Str("user", info.username).Str("profile", info.profileName).Int("records", count).Msg("chrome_cookies: collected records")
 	return nil
-}
-
-// timestampField is the structured representation of a Chrome-epoch timestamp column.
-type timestampField struct {
-	Value     int64  `json:"value"`
-	Formatted string `json:"formatted"`
 }
 
 // enumField is the structured representation of an integer enum column.
@@ -350,11 +343,7 @@ func streamCookieRows(ctx context.Context, db *sql.DB, info profileInfo, srcPath
 				data[col] = nil
 				continue
 			}
-			t := chromeTimeToUTC(micros)
-			data[col] = timestampField{
-				Value:     micros,
-				Formatted: t.UTC().Format(time.RFC3339Nano),
-			}
+			data[col] = chromeTimeObject(micros, micros)
 		}
 
 		// Decode enum columns into structured objects with human-readable values.

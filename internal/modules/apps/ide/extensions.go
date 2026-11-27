@@ -203,6 +203,10 @@ func (r *extensionRun) indexFailed(ctx context.Context, home, indexPath string, 
 	if isJSONError(err) {
 		// The error text already starts with "parse: ".
 		stage, cause = "parse", errors.Unwrap(err)
+	}
+	// The record keeps the bytes read, also for a read that stopped with an
+	// error (R16).
+	if len(raw) > 0 {
 		safefile.AddUnparsedBytes(fields, "content", raw, nil)
 	}
 	log.Debug().Err(cause).Str("source", indexPath).Str("stage", stage).Msg(r.editor.module + ": source failed")
@@ -223,7 +227,8 @@ func (r *extensionRun) indexFailed(ctx context.Context, home, indexPath string, 
 //     the link target for a link. The record has evidence_partial.
 //     manifest_not_regular_skipped adds 1, with an issue of kind
 //     manifest_not_regular.
-//   - Another read failure: the record has evidence_partial.
+//   - Another read failure: the record has evidence_partial, and keeps the
+//     bytes read before the error as for a file that does not parse.
 //     manifest_errors adds 1, with an issue of kind manifest.
 func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifestInfo os.FileInfo, manifestErr error) types.Record {
 	collectedAt := time.Now().UTC()
@@ -248,11 +253,7 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 	switch {
 	case isJSONError(manifestErr):
 		data["manifest_error"] = manifestErr.Error()
-		if utf8.Valid(raw) {
-			data["manifest_raw"] = string(raw)
-		} else {
-			data["manifest_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
-		}
+		addManifestRaw(data, raw)
 		r.st.Add("manifest_unparsed_count", 1)
 		log.Debug().Err(manifestErr).Str("path", manifest).Msg(r.editor.module + ": package.json does not parse; raw bytes kept")
 	case errors.As(manifestErr, &notRegular):
@@ -265,6 +266,10 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 	default:
 		text := "read: " + manifestErr.Error()
 		data["manifest_error"] = text
+		if len(raw) > 0 {
+			// The read stopped with an error after some bytes.
+			addManifestRaw(data, raw)
+		}
 		data["evidence_partial"] = true
 		r.st.Add("manifest_errors", 1)
 		r.st.Issue(collection.Issue{Kind: "manifest", Path: manifest, Error: text})
@@ -284,6 +289,16 @@ func (r *extensionRun) manifestFailureRecord(extDir string, raw []byte, manifest
 		ToolVersion:   types.Version,
 		Data:          data,
 	}
+}
+
+// addManifestRaw keeps the bytes of package.json as manifest_raw, or as
+// manifest_raw_base64 for bytes that are not valid UTF-8.
+func addManifestRaw(data map[string]any, raw []byte) {
+	if utf8.Valid(raw) {
+		data["manifest_raw"] = string(raw)
+		return
+	}
+	data["manifest_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
 }
 
 // isJSONError reports whether err comes from the JSON decoder.

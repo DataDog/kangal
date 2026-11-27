@@ -336,6 +336,37 @@ func AddUnparsedBytes(data map[string]any, field string, raw []byte, parseErr er
 	safefile.AddUnparsedBytes(data, field, raw, parseErr)
 }
 
+// ReadError reports a read that stopped with an error after Kangal read
+// some bytes. Raw keeps those bytes, so that the caller can keep them on the
+// record (R16).
+type ReadError struct {
+	Raw []byte
+	Err error
+}
+
+func (e *ReadError) Error() string { return e.Err.Error() }
+func (e *ReadError) Unwrap() error { return e.Err }
+
+// KeepReadBytes returns err as a *ReadError when raw has bytes. Else it
+// returns err.
+func KeepReadBytes(raw []byte, err error) error {
+	if len(raw) == 0 {
+		return err
+	}
+	return &ReadError{Raw: raw, Err: err}
+}
+
+// AddReadBytes keeps the bytes of a *ReadError in err on data, as
+// AddUnparsedBytes does. It reports whether err has bytes.
+func AddReadBytes(data map[string]any, field string, err error) bool {
+	var readErr *ReadError
+	if !errors.As(err, &readErr) {
+		return false
+	}
+	AddUnparsedBytes(data, field, readErr.Raw, nil)
+	return true
+}
+
 // --- SQLite Utilities ---
 
 // ColumnInfo holds metadata about a database column.

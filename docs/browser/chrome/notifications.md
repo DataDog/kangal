@@ -552,7 +552,7 @@ Windows-epoch microseconds.
 
 **Source:** Kangal conversion
 
-UTC RFC3339Nano.
+UTC RFC3339Nano. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`.
 
 ### `data.permission.last_modified.formatted`
 
@@ -577,7 +577,7 @@ Absent when no `Preferences` data matches the notification's origin.
 The merged Preferences entry can contain unexpected or malformed values. Kangal then emits parse-diagnostic sub-fields next to the decoded fields. They use the conventions of the [Preference parse status fields](#preference-parse-status-fields):
 
 - `setting_parse_status`, `setting_raw_type`, `setting_raw` — present when the `setting` value is not a recognized integer type
-- `last_modified_parse_status`, `last_modified_raw_type`, `last_modified_raw`, `last_modified_parse_error`, `last_modified_as_int64` — present when `last_modified` is invalid, non-positive, unsupported, or at risk of precision loss
+- `last_modified_parse_status`, `last_modified_raw_type`, `last_modified_raw`, `last_modified_parse_error`, `last_modified_as_int64` — present when `last_modified` is invalid, non-positive, out of range (`out_of_range`, after the year 9999), unsupported, or at risk of precision loss
 - `interactions_parse_status`, `interactions_setting_raw_type`, `interactions_parse_error`, `interactions_setting_raw` — present when the `notification_interactions[origin].setting` value is not an object
 
 ### `data.interactions`
@@ -1525,7 +1525,7 @@ Conditional unknown fields; scope identifies the source message.
 When present, the collector emits additional protobuf fields including:
 
 - `notification_id_from_proto`, `persistent_notification_id`, `origin_from_proto`, `service_worker_registration_id`
-- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects. Each object always has a `value` field. It has a `formatted` RFC3339Nano UTC field only when `value > 0`. `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
+- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects. Each object always has a `value` field. It has a `formatted` RFC3339Nano UTC field only when `value > 0`. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`. Such a time does not set `event_time`. `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
 - `num_clicks`, `num_action_button_clicks`, `time_until_first_click_millis`, `time_until_last_click_millis`, `time_until_close_millis`, `closed_reason`, `has_triggered`, `is_shown_by_browser`
 - `replaced_existing_notification`: boolean (proto field 6 of `NotificationDatabaseDataProto`); `true` when Chrome overwrote an earlier notification carrying the same tag. Relevant for detecting notification-tag persistence patterns where successive writes shadow a prior record.
 - `image_url`, `badge_url`, `direction`, `silent`, `renotify`, `require_interaction`

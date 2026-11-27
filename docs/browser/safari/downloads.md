@@ -28,7 +28,7 @@ One source item or flattened aggregate. The record has no `record_kind`.
 
 ### File metadata record
 
-File metadata after an open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
+File metadata after an open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. After a read that stops with an error after some bytes, it keeps the bytes read and has `evidence_partial: true`. For a root of another type, it keeps the file bytes.
 
 ### `excluded_entry`
 

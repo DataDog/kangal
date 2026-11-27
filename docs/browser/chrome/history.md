@@ -10,7 +10,7 @@
 - `~/Library/Application Support/Chromium/[Profile]/History` (Chromium)<br>
 
 **Source code**: `internal/modules/browser/chrome/history.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -86,7 +86,7 @@ The collector applies special formatting to certain data types:
   
 - **Timestamps** (e.g., `v_visit_time`): Exported as objects containing:
   - `value`: Original Chrome epoch timestamp (microseconds since 1601-01-01)
-  - `formatted`: RFC3339Nano UTC timestamp
+  - `formatted`: RFC3339Nano UTC timestamp. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`.
   
 - **Transition** (`v_transition`): Exported as an object containing:
   - `value`: Integer value
@@ -310,7 +310,9 @@ For a nonzero integer, the formatted timestamp also supplies `event_time`. Zero
 or any non-integer source value produces `data.v_visit_time=null` and
 `event_time=1601-01-01T00:00:00Z`. The parser overwrites a malformed raw value.
 The description stays `browser visit time`. This is a conversion fallback,
-not evidence of a visit in 1601.
+not evidence of a visit in 1601. A visit time after the year 9999 cannot be
+encoded: `event_time` is then the collection time, with `event_time_desc`
+`collection time; browser visit time is outside the years 0-9999`.
 
 ### `data.v_from_visit`
 

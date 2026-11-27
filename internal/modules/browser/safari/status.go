@@ -166,16 +166,19 @@ func plistStage(err error) string {
 }
 
 // plistKeepsBytes reports whether a decodePlist error keeps the bytes that
-// Kangal read: a decode failure.
+// Kangal read: a decode failure, or a read that stopped after some bytes.
 func plistKeepsBytes(err error) bool {
 	var unparsed *browser.UnparsedError
-	return errors.As(err, &unparsed)
+	var readErr *browser.ReadError
+	return errors.As(err, &unparsed) || errors.As(err, &readErr)
 }
 
 // plistFailure handles a decodePlist error for path. keep emits the record
 // of the file, and calls add on its data to keep the bytes read (R16).
 // When the bytes did not decode, the file counts in plist_unparsed_count
-// (R4). Any other error is a failed source. It returns only a sink error.
+// (R4). A read that stopped after some bytes is a failed source, and the
+// record keeps the bytes read with evidence_partial. Any other error is a
+// failed source. It returns only a sink error.
 func (r *safariRun) plistFailure(path string, err error, keep func(add func(data map[string]any)) error) error {
 	var unparsed *browser.UnparsedError
 	if errors.As(err, &unparsed) {
@@ -183,7 +186,18 @@ func (r *safariRun) plistFailure(path string, err error, keep func(add func(data
 		r.st.Add(unparsedPlistCounter, 1)
 		return keep(func(data map[string]any) { browser.AddUnparsedBytes(data, "plist", unparsed.Raw, unparsed.Err) })
 	}
-	return r.sourceFailed(path, plistStage(err), err)
+	if err := r.sourceFailed(path, plistStage(err), err); err != nil {
+		return err
+	}
+	var readErr *browser.ReadError
+	if !errors.As(err, &readErr) {
+		return nil
+	}
+	log.Debug().Err(err).Str("path", path).Msg(r.module + ": plist read failed; keeping the bytes read")
+	return keep(func(data map[string]any) {
+		browser.AddUnparsedBytes(data, "plist", readErr.Raw, nil)
+		data["evidence_partial"] = true
+	})
 }
 
 // unsupportedSchema adds an unsupported_schema issue for path.

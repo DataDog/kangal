@@ -11,7 +11,7 @@
 
 Each path is also checked for `Extension Cookies` and `Safe Browsing Cookies` databases.<br>
 **Source code**: `internal/modules/browser/chrome/cookies.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -88,7 +88,7 @@ The collector applies special formatting to certain data types:
 
 - **Timestamps** (`creation_utc`, `expires_utc`, `last_access_utc`, `last_update_utc`): Exported as objects containing:
   - `value`: Original Chrome epoch timestamp (microseconds since 1601-01-01)
-  - `formatted`: RFC3339Nano UTC timestamp
+  - `formatted`: RFC3339Nano UTC timestamp. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`.
 
   Integer zero becomes `null`, independently of `has_expires`. Other source types
   do not receive this timestamp conversion.
@@ -425,13 +425,15 @@ Integer boolean (1/0). Shows whether the frame tree had a cross-site ancestor fr
 
 Cookie creation time from an integer `cookies.creation_utc`, in RFC3339Nano UTC.
 Missing, zero, or non-integer values select the 1601 conversion fallback described
-above; they do not show an event in 1601.
+above; they do not show an event in 1601. A creation time after the year 9999
+cannot be encoded: `event_time` is then the collection time, with
+`event_time_desc` `collection time; cookie creation time is outside the years 0-9999`.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-Label describing `event_time` (always set to "cookie creation time" for Chrome cookie records).
+Label describing `event_time`: "cookie creation time", or the out-of-range label above.
 
 ### `data.encrypted_value.hex`
 

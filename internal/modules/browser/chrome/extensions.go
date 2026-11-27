@@ -276,13 +276,11 @@ func populateFromSettings(
 	// Preserve the original raw value alongside the formatted timestamp per forensic conventions.
 	if raw, ok := s["install_time"].(string); ok {
 		if micros, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			installTime := chromeTimeToUTC(micros)
-			data["install_time"] = map[string]any{
-				"value":     raw,
-				"formatted": installTime.Format(time.RFC3339Nano),
+			data["install_time"] = chromeTimeObject(raw, micros)
+			if installTime, ok := chromeTime(micros); ok {
+				*eventTime = installTime
+				*eventTimeDesc = "extension install_time from Preferences"
 			}
-			*eventTime = installTime
-			*eventTimeDesc = "extension install_time from Preferences"
 		} else {
 			// L3: log instead of silently swallowing a corrupt timestamp.
 			log.Debug().Str("path", prefsPath).Msg("chrome_extensions: failed to parse install_time; falling back to mtime")
@@ -292,10 +290,7 @@ func populateFromSettings(
 	// last_update_time — H2: timestamps the most recent CRX swap (distinct from install).
 	if raw, ok := s["last_update_time"].(string); ok {
 		if micros, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			data["last_update_time"] = map[string]any{
-				"value":     raw,
-				"formatted": chromeTimeToUTC(micros).Format(time.RFC3339Nano),
-			}
+			data["last_update_time"] = chromeTimeObject(raw, micros)
 		} else {
 			log.Debug().Str("path", prefsPath).Msg("chrome_extensions: failed to parse last_update_time")
 		}
@@ -390,7 +385,14 @@ func streamExtensions(ctx context.Context, st *collection.Status, extDir string,
 		case errors.As(err, &unparsed):
 			err = emitUnparsedPreferences(st, info, prefsPath, unparsed)
 		default:
-			err = readFailure(prefsPath, err)
+			// A read that stopped after some bytes keeps them on the
+			// collection_error record (R16).
+			fields := map[string]any{}
+			if browser.AddReadBytes(fields, "preferences", err) {
+				err = st.SourceFailureWith(prefsPath, prefsPath, "read", browser.ChangedAfterLstat(err), fields)
+			} else {
+				err = readFailure(prefsPath, err)
+			}
 		}
 		if err != nil {
 			return err
@@ -646,6 +648,7 @@ func emitExtensionVersion(st *collection.Status, rb recordBuilder, info profileI
 		// indicator. An absent manifest is one too, because the version
 		// directory exists.
 		log.Debug().Str("path", manifestPath).Msg("chrome_extensions: failed to read manifest")
+		browser.AddReadBytes(data, "manifest", err)
 		return emitExtensionItemError(st, rb, info, settings, manifestPath, "manifest", data, browser.ChangedAfterLstat(err))
 	}
 	data["manifest"] = manifest
@@ -735,12 +738,13 @@ var testAfterDirLstat func(path string)
 // directory versionDir, returning its contents and file info. It opens the
 // file relative to versionDir without following a symbolic link, checks
 // that it is a regular file, and reads the whole file (R18). A decode
-// failure is a *browser.UnparsedError that keeps the bytes (R16). The
-// file info comes from the open descriptor.
+// failure is a *browser.UnparsedError and a read that stops after some
+// bytes is a *browser.ReadError. Both keep the bytes (R16). The file info
+// comes from the open descriptor.
 func readExtManifest(versionDir *os.File) (map[string]any, os.FileInfo, error) {
 	raw, fi, err := safefile.ReadAllAt(versionDir, "manifest.json", nil)
 	if err != nil {
-		return nil, fi, err
+		return nil, fi, browser.KeepReadBytes(raw, err)
 	}
 	var manifest map[string]any
 	if err := json.Unmarshal(raw, &manifest); err != nil {
@@ -753,14 +757,15 @@ func readExtManifest(versionDir *os.File) (map[string]any, os.FileInfo, error) {
 // It opens the file without following a symbolic link, checks that it is a
 // regular file, and reads the whole file (R18). It returns nil and the error
 // when the file cannot be read or parsed. A decode failure is a
-// *browser.UnparsedError that keeps the bytes read (R16). The file info is the information of the
+// *browser.UnparsedError and a read that stops after some bytes is a
+// *browser.ReadError. Both keep the bytes read (R16). The file info is the information of the
 // read, or of the Lstat when the file is not a regular file, or nil.
 func readPreferences(profilePath string) (map[string]any, os.FileInfo, error) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
 	data, fi, err := browser.ReadRegularNoFollow(prefsPath)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome_extensions: cannot read Preferences")
-		return nil, fi, err
+		return nil, fi, browser.KeepReadBytes(data, err)
 	}
 	var prefs map[string]any
 	if err := json.Unmarshal(data, &prefs); err != nil {

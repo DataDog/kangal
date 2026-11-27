@@ -8,6 +8,7 @@ package ide
 import (
 	"context"
 	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
@@ -474,6 +476,11 @@ func ideRegularFileData(candidate collection.FilesystemCandidate, identity colle
 	}
 	data, username := ideOpenedCandidateMetadata(candidate, identity, digest)
 	data["content_raw"] = string(readResult.content)
+	if !utf8.Valid(readResult.content) {
+		// JSON replaces the bytes that are not valid UTF-8 in content_raw.
+		// content_raw_base64 keeps the exact bytes.
+		data["content_raw_base64"] = base64.StdEncoding.EncodeToString(readResult.content)
+	}
 	data["bytes_read"] = int64(len(readResult.content))
 	return data, username
 }

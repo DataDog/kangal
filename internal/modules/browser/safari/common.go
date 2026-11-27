@@ -24,8 +24,8 @@ import (
 // decodePlist reads a plist file and decodes it into a generic Go value. It
 // opens the file without following a symbolic link, checks that it is a
 // regular file, and reads the whole file (R18). It also returns the bytes
-// it read. A decode failure is a *browser.UnparsedError that keeps the
-// bytes (R16).
+// it read. A decode failure is a *browser.UnparsedError and a read that
+// stops after some bytes is a *browser.ReadError. Both keep the bytes (R16).
 func decodePlist(path string) (any, []byte, error) {
 	return decodeRead(browser.ReadRegularNoFollow(path))
 }
@@ -40,7 +40,7 @@ func decodePlistAt(dir *os.File, name string, baseline os.FileInfo) (any, []byte
 // decodeRead decodes the bytes of a read.
 func decodeRead(raw []byte, _ os.FileInfo, err error) (any, []byte, error) {
 	if err != nil {
-		return nil, raw, err
+		return nil, raw, browser.KeepReadBytes(raw, err)
 	}
 	var v any
 	if _, err := plist.Unmarshal(raw, &v); err != nil {

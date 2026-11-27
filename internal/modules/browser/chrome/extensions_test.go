@@ -953,6 +953,55 @@ func TestInstallTimeEventTime(t *testing.T) {
 	}
 }
 
+// TestInstallTimeOutOfRangeKeepsRecord checks that an install_time after the
+// year 9999 does not stop the record: JSON cannot encode such a time, so
+// install_time keeps the raw value with a null formatted, and event_time is
+// the manifest time.
+func TestInstallTimeOutOfRangeKeepsRecord(t *testing.T) {
+	const forged = "9223372036854775807"
+	prefs := `{"extensions":{"settings":{"` + validExtID + `":{"state":1,"install_time":"` + forged + `","last_update_time":"` + forged + `"}}}}`
+	dir, _ := setupProfile(t, prefs, false)
+	old := chromeHomesOverride
+	chromeHomesOverride = dir
+	t.Cleanup(func() { chromeHomesOverride = old })
+
+	recs, err := collectDataRecords(t, t.Context(), extensionsModule{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("got %d records, want 1", len(recs))
+	}
+	if _, err := recs[0].JSONLine(); err != nil {
+		t.Fatalf("JSONLine() error = %v, want an encodable record", err)
+	}
+	if recs[0].EventTimeDesc == "extension install_time from Preferences" {
+		t.Errorf("EventTimeDesc = %q, want a time other than the forged install_time", recs[0].EventTimeDesc)
+	}
+	for _, key := range []string{"install_time", "last_update_time"} {
+		got, _ := recs[0].Data[key].(map[string]any)
+		if got["value"] != forged || got["formatted"] != nil || got["formatted_error"] != "out of range" {
+			t.Errorf("%s = %v, want the raw value, a null formatted and formatted_error", key, got)
+		}
+	}
+}
+
+// TestBuildRecordOutOfRangeEventTime checks that a record with an event time
+// after the year 9999 uses the collection time, so that the record encodes.
+func TestBuildRecordOutOfRangeEventTime(t *testing.T) {
+	forged, ok := chromeTime(1<<63 - 1)
+	if ok {
+		t.Fatalf("chromeTime(max) = %v, true, want out of range", forged)
+	}
+	rec := newRecordBuilder(historyModuleName).buildRecord("/p", "h", "u", profileInfo{}, forged, "browser visit time", map[string]any{})
+	if _, err := rec.JSONLine(); err != nil {
+		t.Fatalf("JSONLine() error = %v, want an encodable record", err)
+	}
+	if want := "collection time; browser visit time is outside the years 0-9999"; rec.EventTimeDesc != want {
+		t.Errorf("EventTimeDesc = %q, want %q", rec.EventTimeDesc, want)
+	}
+}
+
 // TestMissingArtifact verifies that pointing the module at a directory with no Chrome
 // installation produces zero records and no error.
 func TestMissingArtifact(t *testing.T) {

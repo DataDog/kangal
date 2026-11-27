@@ -229,7 +229,15 @@ Exact bytes read from the open file descriptor.
 
 **Source:** Derived from file processing
 
-Original content that Kangal keeps. Kangal includes this field for valid JSON, JSONC, and malformed content.
+Original content that Kangal keeps. Kangal includes this field for valid JSON, JSONC, and malformed content. JSON output changes bytes that are not valid UTF-8 to U+FFFD. Then `content_raw_base64` keeps the exact bytes.
+
+### `data.content_raw_base64`
+
+**Source:** Exact bytes read from the open file descriptor
+
+**Conditional:** only when the bytes are not valid UTF-8
+
+The bytes of `content_raw`, unchanged, as standard base64.
 
 ### `data.content`
 

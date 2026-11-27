@@ -36,7 +36,7 @@ One record for each failed source. The run continues with the next source. Sourc
 - `source`: the source path, or `home_discovery`. The status record uses the same key in `source_errors`.
 - `path`: the source path. It is not present for `home_discovery`.
 - `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `discover`, `stat`, `read`, `parse`, `read_dir`.
-- `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure.
+- `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure, and after a `read` failure that stops after some bytes.
 - `content_sha1`: the SHA-1 hex digest of the bytes in `content_base64`.
 - `content_original_length`: the number of bytes in `content_base64`.
 - `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
@@ -234,7 +234,7 @@ Present only when Kangal cannot read or parse `package.json`. The text is `read:
 
 **Source:** package.json - the full file
 
-Present only when `package.json` does not parse. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
+Present when `package.json` does not parse, or when the read stops with an error after some bytes. Then the record has `evidence_partial: true`. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
 
 ### `data.manifest_file`
 

@@ -1333,7 +1333,7 @@ func streamProfileNotifications(
 			eventTime = prefs.mtime
 			eventTimeDesc = "preferences file mtime"
 		}
-		data := permissionData(origin, entry, prefs.interactions, micros, eventTime)
+		data := permissionData(origin, entry, prefs.interactions, micros)
 		addModifiedIssue(data, lastModifiedIssue)
 		addIntegrityIssues(data, prefs.integrityIssues)
 
@@ -1376,11 +1376,9 @@ func streamProfileNotifications(
 		// Parse micros once; use the result for both event_time and the last_modified field.
 
 		micros, eventTime, lastModifiedIssue := parseMicrosIssue(entry["last_modified"])
+		eventTimeDesc := "notification interaction last modified"
 		if eventTime.IsZero() {
 			eventTime = prefs.mtime
-		}
-		eventTimeDesc := "notification interaction last modified"
-		if micros == 0 {
 			eventTimeDesc = "preferences file mtime"
 		}
 		data := map[string]any{
@@ -1394,10 +1392,7 @@ func streamProfileNotifications(
 		}
 		addInteractionIssue(data, interactionSettingIssue(entry))
 		if micros != 0 {
-			data["last_modified"] = map[string]any{
-				"value":     micros,
-				"formatted": eventTime.Format(time.RFC3339Nano),
-			}
+			data["last_modified"] = chromeTimeObject(micros, micros)
 		}
 		addModifiedIssue(data, lastModifiedIssue)
 		addIntegrityIssues(data, prefs.integrityIssues)
@@ -2493,8 +2488,8 @@ func (f *recordFormatter) parseNotificationValue(value []byte) parsedNotificatio
 		case 9:
 			if v, ok := protoInt64(data, wireType); ok {
 				parsed.fields["creation_time"] = chromeMicrosField(v)
-				if v > 0 && parsed.eventTime.IsZero() {
-					parsed.eventTime = chromeTimeToUTC(v)
+				if t, ok := chromeTime(v); v > 0 && ok && parsed.eventTime.IsZero() {
+					parsed.eventTime = t
 					parsed.eventTimeDesc = "platform notification creation time"
 				} else if v <= 0 {
 					parsed.fields["creation_time_parse_status"] = "non_positive"
@@ -2689,10 +2684,10 @@ func parseNotificationData(data []byte, parsed *parsedNotificationValue) {
 		case 12:
 			if v, ok := protoInt64(fieldData, wireType); ok {
 				parsed.fields["timestamp"] = chromeMicrosField(v)
-				if v > 0 {
-					parsed.eventTime = chromeTimeToUTC(v)
+				if t, ok := chromeTime(v); v > 0 && ok {
+					parsed.eventTime = t
 					parsed.eventTimeDesc = "platform notification timestamp"
-				} else {
+				} else if v <= 0 {
 					parsed.fields["timestamp_parse_status"] = "non_positive"
 				}
 			} else {
@@ -3066,11 +3061,10 @@ func protoInt64List(data []byte, wireType int, maxValues int) ([]int64, bool, bo
 }
 
 func chromeMicrosField(micros int64) map[string]any {
-	field := map[string]any{"value": micros}
 	if micros > 0 {
-		field["formatted"] = chromeTimeToUTC(micros).Format(time.RFC3339Nano)
+		return chromeTimeObject(micros, micros)
 	}
-	return field
+	return map[string]any{"value": micros}
 }
 
 func (f *recordFormatter) unknownProtoField(scope string, fieldNum, wireType int, data []byte) map[string]any {
@@ -3180,11 +3174,9 @@ func platformPermissionBlock(origin string, prefs notificationPrefsData) map[str
 			block["setting"] = map[string]any{"value": settingVal, "name": settingName}
 		}
 		addSettingIssue(block, notificationSettingIssue(perm))
-		micros, t, lastModifiedIssue := parseMicrosIssue(perm["last_modified"])
+		micros, _, lastModifiedIssue := parseMicrosIssue(perm["last_modified"])
 		if micros != 0 {
-			block["last_modified"] = map[string]any{
-				"value": micros, "formatted": t.Format(time.RFC3339Nano),
-			}
+			block["last_modified"] = chromeTimeObject(micros, micros)
 		}
 		addModifiedIssue(block, lastModifiedIssue)
 	}
@@ -3206,7 +3198,7 @@ func platformPermissionBlock(origin string, prefs notificationPrefsData) map[str
 }
 
 // permissionData constructs the record data for a notification permission entry.
-func permissionData(origin string, entry map[string]any, interactions map[string]any, micros int64, modified time.Time) map[string]any {
+func permissionData(origin string, entry map[string]any, interactions map[string]any, micros int64) map[string]any {
 	data := map[string]any{
 		"source":      "preferences",
 		"record_kind": "permission",
@@ -3226,10 +3218,7 @@ func permissionData(origin string, entry map[string]any, interactions map[string
 	addSettingIssue(data, notificationSettingIssue(entry))
 
 	if micros != 0 {
-		data["last_modified"] = map[string]any{
-			"value":     micros,
-			"formatted": modified.Format(time.RFC3339Nano),
-		}
+		data["last_modified"] = chromeTimeObject(micros, micros)
 	}
 
 	if interactionRaw, ok := interactions[origin]; ok {
@@ -3293,7 +3282,7 @@ func parseMicrosIssue(raw any) (int64, time.Time, map[string]any) {
 		if micros <= 0 {
 			return 0, time.Time{}, microsParseIssue("non_positive", raw, nil, nil)
 		}
-		return micros, chromeTimeToUTC(micros), issue
+		return chromeMicrosTime(raw, micros, issue)
 	case int64:
 		// json.Unmarshal never produces int64, but allow it for callers that
 		// pass a pre-converted value (e.g. from tests or other non-JSON sources).
@@ -3306,7 +3295,19 @@ func parseMicrosIssue(raw any) (int64, time.Time, map[string]any) {
 	if micros <= 0 {
 		return 0, time.Time{}, microsParseIssue("non_positive", raw, nil, nil)
 	}
-	return micros, chromeTimeToUTC(micros), nil
+	return chromeMicrosTime(raw, micros, nil)
+}
+
+// chromeMicrosTime returns micros and its time. A time outside the years
+// 0-9999 has a zero time and the out_of_range issue, so the caller uses the
+// fallback event time.
+func chromeMicrosTime(raw any, micros int64, issue map[string]any) (int64, time.Time, map[string]any) {
+	t, ok := chromeTime(micros)
+	if !ok {
+		log.Debug().Int64("micros", micros).Msg("chrome_notifications: last_modified is outside the years 0-9999; falling back for event_time")
+		return micros, time.Time{}, microsParseIssue("out_of_range", raw, nil, nil)
+	}
+	return micros, t, issue
 }
 
 func microsParseIssue(status string, raw any, err error, extra map[string]any) map[string]any {

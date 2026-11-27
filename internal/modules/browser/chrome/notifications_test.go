@@ -2780,3 +2780,18 @@ func (f fakeFileInfo) Mode() os.FileMode  { return 0o644 }
 func (f fakeFileInfo) ModTime() time.Time { return f.mtime }
 func (f fakeFileInfo) IsDir() bool        { return false }
 func (f fakeFileInfo) Sys() any           { return nil }
+
+// TestParseMicrosIssueOutOfRange checks that a last_modified after the year
+// 9999 keeps the raw value, gives no event time and has the out_of_range
+// status, and that its time object has a null formatted.
+func TestParseMicrosIssueOutOfRange(t *testing.T) {
+	const forged = "9223372036854775807"
+	micros, eventTime, issue := parseMicrosIssue(forged)
+	if micros != 1<<63-1 || !eventTime.IsZero() || issue["status"] != "out_of_range" || issue["raw"] != forged {
+		t.Fatalf("parseMicrosIssue(%q) = %d, %v, %v, want the raw value, a zero time and out_of_range", forged, micros, eventTime, issue)
+	}
+	field := chromeMicrosField(micros)
+	if field["value"] != micros || field["formatted"] != nil || field["formatted_error"] != "out of range" {
+		t.Errorf("chromeMicrosField(%d) = %v, want a null formatted and formatted_error", micros, field)
+	}
+}

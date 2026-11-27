@@ -8,6 +8,7 @@ package ide
 import (
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -659,6 +660,22 @@ func TestIDERegularFileDataDoesNotClaimOriginalLengthForPartialRead(t *testing.T
 	}, false)
 	if _, ok := data["content_original_length"]; ok {
 		t.Errorf("partial read data claims an exact original length: %#v", data)
+	}
+}
+
+// TestIDERegularFileDataKeepsBytesThatAreNotUTF8 checks that content that
+// is not valid UTF-8 keeps the exact bytes in content_raw_base64, because
+// JSON changes them in content_raw.
+func TestIDERegularFileDataKeepsBytesThatAreNotUTF8(t *testing.T) {
+	candidate := newIDECandidate(t, "/Users/test", "/Users/test/tasks.json", 0, collection.FileIdentity{Size: 4}, "", "")
+	raw := []byte{'{', 0xff, 0xfe, '}'}
+	data, _ := ideRegularFileData(candidate, candidate.Identity(), ideArtifactReadResult{content: raw}, true)
+	if got, want := data["content_raw_base64"], base64.StdEncoding.EncodeToString(raw); got != want {
+		t.Errorf("content_raw_base64 = %v, want %v", got, want)
+	}
+	data, _ = ideRegularFileData(candidate, candidate.Identity(), ideArtifactReadResult{content: []byte("{}")}, true)
+	if _, ok := data["content_raw_base64"]; ok {
+		t.Errorf("valid UTF-8 content has content_raw_base64: %#v", data)
 	}
 }
 

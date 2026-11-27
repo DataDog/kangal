@@ -361,7 +361,7 @@ Original decimal timestamp string
 
 **Source:** Kangal record construction
 
-UTC timestamp in RFC3339Nano format
+UTC timestamp in RFC3339Nano format. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`. Such a time does not set `event_time`.
 
 UTC timestamp selected for `event_time`
 
@@ -637,7 +637,7 @@ Original decimal timestamp string
 
 **Source:** Chrome-epoch conversion
 
-Converted saved update time
+Converted saved update time. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`.
 
 ### `data.manifest_error`
 
@@ -657,9 +657,11 @@ directory is a possible sign of tampering.
 
 **Source:** Filesystem — `manifest.json`
 
-**Conditional:** only on an unparsed manifest record
+**Conditional:** only on an unparsed manifest record, or on an item error
+record when the read stops with an error after some bytes
 
-All the bytes of a version manifest that Kangal could not parse as JSON,
+All the bytes of a version manifest that Kangal could not parse as JSON, or
+the bytes read before a read error,
 base64-encoded. The record also has `manifest_sha1`,
 `manifest_original_length` and `parse_error`. The record has no `manifest`
 field and no `manifest_prefs_match` field. The manifest counts in
@@ -747,6 +749,10 @@ collection time with `collection time`.
 | `data.preferences_sha1` | SHA-1 of the bytes in `preferences_base64`, as lower-case hex |
 | `data.preferences_original_length` | The number of file bytes that Kangal read |
 | `data.parse_error` | The parse error text |
+
+A read of `Preferences` that stops with an error after some bytes gives a
+`collection_error` record. That record keeps the bytes read in
+`preferences_base64`, `preferences_sha1` and `preferences_original_length`.
 
 ### `excluded_entry` records
 

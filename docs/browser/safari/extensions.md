@@ -33,7 +33,7 @@ One entry in the Extensions directory, including other files and directories. Th
 
 ### File metadata record
 
-One record for an `Extensions.plist` that did not decode or whose root is not a dictionary. It has `path`, `file` and all the file bytes that Kangal read. After a decode failure, it also has `parse_error`. It uses the file modification time with `artifact file mtime`.
+One record for an `Extensions.plist` that did not decode or whose root is not a dictionary. It has `path`, `file` and all the file bytes that Kangal read. After a decode failure, it also has `parse_error`. A read that stops with an error after some bytes gives a `collection_error` record and this record, with the bytes read and `evidence_partial: true`. It uses the file modification time with `artifact file mtime`.
 
 ### `excluded_entry`
 
@@ -249,7 +249,7 @@ The number of file bytes that Kangal read; file metadata records only.
 
 **Source:** Derived
 
-Always `true`. It is on a directory entry record when Kangal cannot read the entry metadata. The status record counts these records in `evidence_partial_emitted`.
+Always `true`. It is on a directory entry record when Kangal cannot read the entry metadata, and on a file metadata record after a read that stops with an error. The status record counts these records in `evidence_partial_emitted`.
 
 ### `data.parse_error`
 
