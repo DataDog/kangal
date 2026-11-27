@@ -38,9 +38,6 @@ const (
 	utmpxSourcePath = "/private/var/run/utmpx"
 	utmpxSignature  = "utmpx-1.00"
 	utmpxEntryBytes = 628 // on-disk struct utmpx (32-bit timeval), not a limit
-
-	maxUtmpxFileBytes  = 8 << 20 // BOUNDS: bytes read to parse one artifact file
-	maxUtmpxEntryCount = 4096    // BOUNDS: items per artifact
 )
 
 // On-disk field offsets of one utmpx entry (little-endian), from <utmpx.h>
@@ -77,7 +74,7 @@ var utmpxTypeLabels = map[int16]string{
 type utmpxModule struct {
 	fixtureRoot string // ACQ-8 test seam set only by tests; "" reads from "/"
 	// readFile is an ACQ-8 test seam set only by tests; nil uses readUtmpxFile.
-	readFile func(context.Context, io.Reader) ([]byte, int64, []byte, error)
+	readFile func(context.Context, io.Reader) ([]byte, []byte, error)
 }
 
 var _ registry.Module = utmpxModule{}
@@ -200,7 +197,8 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	if readFile == nil {
 		readFile = readUtmpxFile
 	}
-	content, total, sum, readErr := readFile(ctx, file)
+	content, sum, readErr := readFile(ctx, file)
+	total := int64(len(content))
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -218,13 +216,6 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 		"file_original_length": total,
 		"file":                 collection.FileObject(path, collection.FileSourceFstat, utmpxFileMetadata(&st), options),
 	}
-	if total > maxUtmpxFileBytes {
-		fileData["file_truncated"] = true
-		// entries_skipped counts the slots past the limit, so the status
-		// is partial.
-		stats.st.Set("file_truncated", true)
-	}
-
 	if err := m.emitEntries(ctx, envelope, stats, path, content, total, fileData); err != nil {
 		return err
 	}
@@ -235,38 +226,30 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	return nil
 }
 
-// readUtmpxFile retains at most the parse limit and hashes the whole file,
-// checking ctx between reads (ACQ-8). It returns the retained bytes, the file
-// length read, and the SHA-1 of every byte read.
-func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, int64, []byte, error) {
-	hasher := sha1.New()
+// readUtmpxFile reads and hashes the whole file, checking ctx between reads
+// (ACQ-8). It returns the bytes read and, after a full read, their SHA-1.
+func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, []byte, error) {
 	var content []byte
-	var total int64
 	buf := make([]byte, 64<<10) // read buffer, not a limit
 	for {
 		if ctx.Err() != nil {
-			return content, total, nil, context.Cause(ctx)
+			return content, nil, context.Cause(ctx)
 		}
 		n, err := file.Read(buf)
-		if n > 0 {
-			hasher.Write(buf[:n])
-			if keep := maxUtmpxFileBytes - len(content); keep > 0 {
-				content = append(content, buf[:min(n, keep)]...)
-			}
-			total += int64(n)
-		}
+		content = append(content, buf[:n]...)
 		if errors.Is(err, io.EOF) {
-			return content, total, hasher.Sum(nil), nil
+			sum := sha1.Sum(content)
+			return content, sum[:], nil
 		}
 		if err != nil {
-			return content, total, nil, err
+			return content, nil, err
 		}
 	}
 }
 
-// emitEntries emits each retained slot. total is the whole file length, so
-// entries_skipped counts every slot not emitted, including slots past the
-// retained prefix (BOUNDS).
+// emitEntries emits each slot that Kangal read. total is the file length,
+// so after a read error entries_skipped counts the slots that Kangal did not
+// read.
 func (m utmpxModule) emitEntries(ctx context.Context, envelope utmpxEnvelope, stats *utmpxStats, path string, content []byte, total int64, fileData map[string]any) error {
 	whole := len(content) / utmpxEntryBytes
 	fileSlots := int((total + utmpxEntryBytes - 1) / utmpxEntryBytes)
@@ -279,9 +262,6 @@ func (m utmpxModule) emitEntries(ctx context.Context, envelope utmpxEnvelope, st
 	for index := 0; index*utmpxEntryBytes < len(content); index++ {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
-		}
-		if index >= maxUtmpxEntryCount {
-			break
 		}
 		offset := index * utmpxEntryBytes
 		end := min(offset+utmpxEntryBytes, len(content))

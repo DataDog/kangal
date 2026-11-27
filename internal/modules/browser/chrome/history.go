@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -279,10 +278,7 @@ func streamHistoryRows(ctx context.Context, db *sql.DB, info profileInfo, srcPat
 		if visitTime == 0 {
 			data["v_visit_time"] = nil
 		} else {
-			data["v_visit_time"] = map[string]any{
-				"value":     visitTime,
-				"formatted": t.UTC().Format(time.RFC3339Nano),
-			}
+			data["v_visit_time"] = chromeTimeObject(visitTime, visitTime)
 		}
 
 		// Format u_last_visit_time as a structured timestamp object for
@@ -292,11 +288,7 @@ func streamHistoryRows(ctx context.Context, db *sql.DB, info profileInfo, srcPat
 				if micros == 0 {
 					data["u_last_visit_time"] = nil
 				} else {
-					ts := chromeTimeToUTC(micros)
-					data["u_last_visit_time"] = map[string]any{
-						"value":     micros,
-						"formatted": ts.UTC().Format(time.RFC3339Nano),
-					}
+					data["u_last_visit_time"] = chromeTimeObject(micros, micros)
 				}
 			}
 		}

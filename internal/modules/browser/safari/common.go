@@ -21,30 +21,26 @@ import (
 
 // --- Plist Utilities (Safari-specific) ---
 
-// maxPlistFileBytes is the largest plist file that Kangal reads.
-const maxPlistFileBytes = 8 << 20 // BOUNDS: bytes read from one plist file
-
 // decodePlist reads a plist file and decodes it into a generic Go value. It
 // opens the file without following a symbolic link, checks that it is a
-// regular file, and reads at most maxPlistFileBytes (R18). It also returns
-// the bytes it read. A larger file is a *browser.TruncatedError that keeps
-// the bytes read. A decode failure is a *browser.UnparsedError that keeps
-// the bytes (R16).
+// regular file, and reads the whole file (R18). It also returns the bytes
+// it read. A decode failure is a *browser.UnparsedError and a read that
+// stops after some bytes is a *browser.ReadError. Both keep the bytes (R16).
 func decodePlist(path string) (any, []byte, error) {
-	return decodeRead(browser.ReadRegularNoFollow(path, maxPlistFileBytes))
+	return decodeRead(browser.ReadRegularNoFollow(path))
 }
 
 // decodePlistAt is decodePlist for the entry name of the open directory
 // dir. baseline is the caller's Lstat of the entry: the file must be that
 // file before Kangal reads a byte.
 func decodePlistAt(dir *os.File, name string, baseline os.FileInfo) (any, []byte, error) {
-	return decodeRead(safefile.ReadRegularAt(dir, name, baseline, maxPlistFileBytes))
+	return decodeRead(safefile.ReadAllAt(dir, name, baseline))
 }
 
 // decodeRead decodes the bytes of a read.
 func decodeRead(raw []byte, _ os.FileInfo, err error) (any, []byte, error) {
 	if err != nil {
-		return nil, raw, err
+		return nil, raw, browser.KeepReadBytes(raw, err)
 	}
 	var v any
 	if _, err := plist.Unmarshal(raw, &v); err != nil {

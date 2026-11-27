@@ -18,7 +18,7 @@
 - `~/Library/Application Support/Chromium/[Profile]/Platform Notifications/*.ldb`
 
 **Source code**: `internal/modules/browser/chrome/notifications.go`, `internal/modules/browser/chrome/leveldb.go`, `internal/modules/browser/chrome/leveldb_table.go`, `internal/modules/browser/chrome/notifications_proto.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -48,7 +48,7 @@ When the profile's `content_settings` tree has data, Kangal emits one additional
 
 ### `parser_diagnostic`
 
-This kind reports items that Kangal read but could not fully parse, and keeps their raw values. Such items are a `Preferences` file that does not parse as JSON, wrong-type `Preferences` subtrees and entries, malformed WAL entries and SSTable blocks or entries that do not decode. For a `Preferences` file above the size limit or with a failed read, it keeps the captured prefix after the `collection_error` record of the file. For a WAL log or an SSTable whose parse stopped after it gave records, a record with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"` keeps the count and the file data.
+This kind reports items that Kangal read but could not fully parse, and keeps their raw values. Such items are a `Preferences` file that does not parse as JSON, wrong-type `Preferences` subtrees and entries, malformed WAL entries and SSTable blocks or entries that do not decode. When Kangal could not read all of a `Preferences` file, this record keeps the bytes that Kangal read. It comes after the `collection_error` record of the file. If Kangal read no bytes, only the `collection_error` record occurs. For a WAL log or an SSTable whose parse stopped after it gave records, a record with `status = "platform_log_parse_aborted"` or `status = "sstable_parse_aborted"` keeps the count and the file data.
 
 ### `collection_error`
 
@@ -140,7 +140,7 @@ Small binary fields use `value`, `hex`, `base64`, and `length` while the record 
 It includes exact `base64`, full `length`, full-content `sha1`, `exact_bytes_preserved = true`, and `exact_encoding = "base64"`.
 You can reconstruct the bytes from the base64 text. Budget-exhausted fields include `format_reason = "record_exact_output_budget_exhausted"` and `exact_output_budget_bytes`. This applies to resource blobs, `data_payload`, unknown protobuf raw bytes, parser-error raw bytes, and diagnostic `raw`, `raw_fragment`, `raw_current`, and `raw_value` fields. Oversized protobuf text fields use the same exact base64 representation with `encoding = "utf-8"` instead of emitting an unbounded string.
 
-Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the Preferences file was above the read limit of 32 MiB or failed mid-read, the collector emits the bytes that it read, up to 32 MiB. `length` is then the full known file size. The object also has `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"` and `capture_reason`.
+Diagnostic `raw_preferences` follows the same exact formatting when the full Preferences bytes were read. When the read of the Preferences file failed, the collector emits the bytes that it read. `length` is then the full known file size. The object also has `captured_length`, `captured_sha1`, `truncated = true`, `base64_truncated = true`, `exact_bytes_preserved = false`, `exact_encoding = "base64_prefix"` and `capture_reason`.
 
 **Empty results**
 
@@ -154,7 +154,7 @@ When the profile's `content_settings` tree has data, Kangal emits one additional
 **parser_diagnostic collection conditions**
 
 This kind reports items that Kangal read but could not fully parse.
-For Preferences, it reports a file that does not parse as JSON (`json_parse_failed`, with all raw bytes). It also reports the captured prefix of a file above the size limit (`size_limit_exceeded`) or with a failed read (`read_failed`). The last two also have a `collection_error` record.
+For Preferences, it reports a file that does not parse as JSON (`json_parse_failed`, with all raw bytes). It also reports a file with a failed read (`read_failed`), when Kangal read some bytes of the file. The record keeps those bytes. The file also has a `collection_error` record.
 It also reports notification subtrees with an incorrect JSON type. Recoverable raw values and status fields identify the evidence limits.
 WAL log and SSTable diagnostics can use `ldb_op = "malformed"`, as well as `write` or `delete`.
 
@@ -372,8 +372,7 @@ Status code of a diagnostic record. The conditions for each path apply.
 
 Diagnostic records use `record_kind = "parser_diagnostic"`. They keep the parser status for these cases:
 
-- Malformed `Preferences`. `raw_preferences` holds all the bytes when the JSON did not parse. After a size or read failure, it holds the bytes that Kangal read, up to the read limit of 32 MiB.
-- `size_limit_exceeded`, with `max_size_bytes`.
+- Malformed `Preferences`. `raw_preferences` holds all the bytes when the JSON did not parse. After a read failure, it holds the bytes that Kangal read.
 - Wrong-type Preferences subtrees: `unexpected_json_type` with `json_path`, `expected`, `raw_type` and `raw`.
 - Malformed permission settings: `setting_parse_status`, `setting_raw_type` and `setting_raw`.
 - Unparseable platform-notification keys, and short or malformed WriteBatch payloads.
@@ -385,7 +384,7 @@ Diagnostic records use `record_kind = "parser_diagnostic"`. They keep the parser
 - SSTable entries that do not decode: `malformed_block_entry`, `short_internal_key` or `unknown_value_type`, with the raw bytes in `raw` and `raw_value`.
 - An SSTable whose parse stopped after it gave records: `sstable_parse_aborted`, with the same fields as `platform_log_parse_aborted`.
 
-The fields depend on what Kangal could recover. Common fields are `status`, `error`, `path`, `file`, `max_size_bytes`, `json_path`, `raw_type`, `source_format`, `ldb_op`, `ldb_seq`, `batch_offset` (WAL logs), `block_offset` and `entry_offset` (SSTables). Others are `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current` and `integrity_issues`.
+The fields depend on what Kangal could recover. Common fields are `status`, `error`, `path`, `file`, `json_path`, `raw_type`, `source_format`, `ldb_op`, `ldb_seq`, `batch_offset` (WAL logs), `block_offset` and `entry_offset` (SSTables). Others are `key`, `raw_preferences`, `raw_preferences_capture_status`, `raw_preferences_capture_bytes`, `raw_preferences_capture_error`, `raw_value`, `raw`, `raw_fragment`, `raw_current` and `integrity_issues`.
 
 ### `collection_error` records
 
@@ -396,12 +395,11 @@ One record for each whole source that failed. The record has the shape of the sh
 | `data.record_kind` | `collection_error` |
 | `data.source` | Path of the failed source |
 | `data.path` | Path of the failed source |
-| `data.error` | `<stage>: <status>: <error text>`, then `; mode <mode>` and `; integrity issues: <list>` when they are known. The stage is `chrome_variant_directory_open`, `chrome_variant_directory_read`, `profile_directory_open`, `preferences_probe`, `preferences`, `platform_directory_open`, `platform_directory_read`, `platform_log_open`, `platform_log`, `platform_notifications`, `preference_notifications`, `sstable_stat`, `sstable_open` or `sstable`. The status is `stat_failed`, `open_failed`, `non_regular_file`, `integrity_mismatch`, `read_failed`, `size_limit_exceeded`, `sstable_unreadable` or another failure status |
+| `data.error` | `<stage>: <status>: <error text>`, then `; mode <mode>` and `; integrity issues: <list>` when they are known. The stage is `chrome_variant_directory_open`, `chrome_variant_directory_read`, `profile_directory_open`, `preferences_probe`, `preferences`, `platform_directory_open`, `platform_directory_read`, `platform_log_open`, `platform_log`, `platform_notifications`, `preference_notifications`, `sstable_stat`, `sstable_open` or `sstable`. The status is `stat_failed`, `open_failed`, `non_regular_file`, `integrity_mismatch`, `read_failed`, `sstable_unreadable` or another failure status |
 | `username` | Account of the home that has the source |
 | `data.status` | Failure status, as in `data.error`, when the stage has one |
 | `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source. `source` is `fstat` when the values come from the open descriptor, `lstat` or `fstatat` when they come from the `Lstat` before the open (`fstatat` relative to an open directory), and `not_observed` when Kangal has no stat. For a WAL log without an open, the `Lstat` of the directory entry. Its times are descriptive: the record `event_time` is the collection time |
 | `data.stat_error` | Error of the WAL log entry stat, when it failed. `data.file` is then `not_observed` |
-| `data.max_size_bytes` | Size limit, for a `Preferences` file with `size_limit_exceeded` |
 | `data.integrity_issues` | Integrity issues of the open, when there are some |
 | `data.records_emitted_before_error` | For the `platform_log` and `sstable` stages: records written before the parse error (0) |
 | `data.raw_table` | For `sstable_unreadable`: all bytes of the SSTable file, as a binary object. If the read stopped, the bytes read before the error |
@@ -554,7 +552,7 @@ Windows-epoch microseconds.
 
 **Source:** Kangal conversion
 
-UTC RFC3339Nano.
+UTC RFC3339Nano. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`.
 
 ### `data.permission.last_modified.formatted`
 
@@ -579,7 +577,7 @@ Absent when no `Preferences` data matches the notification's origin.
 The merged Preferences entry can contain unexpected or malformed values. Kangal then emits parse-diagnostic sub-fields next to the decoded fields. They use the conventions of the [Preference parse status fields](#preference-parse-status-fields):
 
 - `setting_parse_status`, `setting_raw_type`, `setting_raw` — present when the `setting` value is not a recognized integer type
-- `last_modified_parse_status`, `last_modified_raw_type`, `last_modified_raw`, `last_modified_parse_error`, `last_modified_as_int64` — present when `last_modified` is invalid, non-positive, unsupported, or at risk of precision loss
+- `last_modified_parse_status`, `last_modified_raw_type`, `last_modified_raw`, `last_modified_parse_error`, `last_modified_as_int64` — present when `last_modified` is invalid, non-positive, out of range (`out_of_range`, after the year 9999), unsupported, or at risk of precision loss
 - `interactions_parse_status`, `interactions_setting_raw_type`, `interactions_parse_error`, `interactions_setting_raw` — present when the `notification_interactions[origin].setting` value is not an object
 
 ### `data.interactions`
@@ -1527,7 +1525,7 @@ Conditional unknown fields; scope identifies the source message.
 When present, the collector emits additional protobuf fields including:
 
 - `notification_id_from_proto`, `persistent_notification_id`, `origin_from_proto`, `service_worker_registration_id`
-- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects. Each object always has a `value` field. It has a `formatted` RFC3339Nano UTC field only when `value > 0`. `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
+- `creation_time`, `timestamp`, and `show_trigger_timestamp` as Chrome microsecond timestamp objects. Each object always has a `value` field. It has a `formatted` RFC3339Nano UTC field only when `value > 0`. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`. Such a time does not set `event_time`. `timestamp_parse_status = "non_positive"` is separately emitted when the embedded `timestamp` is non-positive (see the non-positive handling note in the paragraph below)
 - `num_clicks`, `num_action_button_clicks`, `time_until_first_click_millis`, `time_until_last_click_millis`, `time_until_close_millis`, `closed_reason`, `has_triggered`, `is_shown_by_browser`
 - `replaced_existing_notification`: boolean (proto field 6 of `NotificationDatabaseDataProto`); `true` when Chrome overwrote an earlier notification carrying the same tag. Relevant for detecting notification-tag persistence patterns where successive writes shadow a prior record.
 - `image_url`, `badge_url`, `direction`, `silent`, `renotify`, `require_interaction`
@@ -1885,12 +1883,6 @@ Conditional source path, JSON path, expected type or observed type.
 **Source:** Kangal diagnostic
 
 Conditional source path, JSON path, expected type or observed type.
-
-### `data.max_size_bytes`
-
-**Source:** Kangal diagnostic
-
-The read limit, for a `Preferences` file with `size_limit_exceeded`.
 
 ### `data.raw`
 

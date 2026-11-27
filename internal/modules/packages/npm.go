@@ -39,11 +39,9 @@ const (
 	npmModuleCategory          = "packages"
 	npmPackageRecordKind       = "package"
 	npmManifestName            = "package.json"
-	npmManifestRetainedBytes   = 8 << 20
 	npmManifestReadBufferBytes = 64 << 10
 	npmNameCacheCapacity       = 1024
 	npmUsernameCacheCapacity   = 256
-	npmInstalledByNameBytes    = 4 << 10
 	npmRequiredCandidateFields = collection.FilesystemMetadataDevice | collection.FilesystemMetadataInode
 	npmTimestampDirectory      = "directory"
 	npmTimestampObservedEntry  = "observed filesystem entry"
@@ -106,7 +104,6 @@ type npmStats struct {
 	missingIdentity    int
 	manifestAbsent     int
 	integrityErrors    int
-	truncatedManifests int
 	parentLookupFailed int
 	storePackages      int
 	storePackageLinks  int
@@ -132,7 +129,6 @@ type npmOutcome struct {
 	missingIdentity    bool
 	manifestAbsent     bool
 	integrityError     bool
-	truncated          bool
 	parentLookupFailed bool
 	storePackage       bool
 	storePackageLink   bool
@@ -188,9 +184,6 @@ func (s *npmStats) apply(outcome npmOutcome) {
 	}
 	if outcome.integrityError {
 		s.integrityErrors++
-	}
-	if outcome.truncated {
-		s.truncatedManifests++
 	}
 	if outcome.parentLookupFailed {
 		s.parentLookupFailed++
@@ -328,7 +321,6 @@ func finishNPM(ctx context.Context, st *collection.Status, stats *npmStats, err 
 		{"manifests_missing_identity_count", stats.missingIdentity},
 		{"manifests_absent_count", stats.manifestAbsent},
 		{"integrity_errors", stats.integrityErrors},
-		{"truncated_manifests_skipped", stats.truncatedManifests},
 		{"installed_by_lookup_failed_count", stats.parentLookupFailed},
 		{"pnpm_store_packages_emitted", stats.storePackages},
 		{"pnpm_store_package_links_emitted", stats.storePackageLinks},
@@ -561,16 +553,9 @@ func inspectNPMCandidate(
 		return npmOutcome{}, errors.Join(readErr, access.close())
 	}
 	data["manifest_path"] = filepath.Join(access.displayPath, npmManifestName)
-	data["manifest_bytes"] = readResult.bytesRead
+	data["manifest_bytes"] = int64(len(readResult.content))
 	if readResult.sha1 != "" {
 		data["manifest_sha1"] = readResult.sha1
-	}
-	if readResult.truncated {
-		data["manifest_truncated"] = true
-		data["manifest_retained_bytes"] = len(readResult.retained)
-		addNPMManifestRaw(data, readResult.retained)
-		data["evidence_partial"] = true
-		outcome.partial, outcome.truncated = true, true
 	}
 	if readResult.absent {
 		// The package directory has no package.json. Nothing is lost: the
@@ -579,7 +564,7 @@ func inspectNPMCandidate(
 		outcome.manifestAbsent = true
 	} else if readErr != nil {
 		data["read_error"] = readErr.Error()
-		addNPMManifestRaw(data, readResult.retained)
+		addNPMManifestRaw(data, readResult.content)
 		data["evidence_partial"] = true
 		outcome.partial, outcome.readError = true, true
 	}
@@ -616,13 +601,13 @@ func inspectNPMCandidate(
 		outcome.partial, outcome.integrityError = true, true
 	}
 
-	if readErr == nil && !readResult.truncated {
-		raw, err := decodeNPMManifest(readResult.retained)
+	if readErr == nil {
+		raw, err := decodeNPMManifest(readResult.content)
 		if err != nil {
 			// The raw manifest is kept, so a parse failure alone does
 			// not make the record partial.
 			data["parse_error"] = err.Error()
-			addNPMManifestRaw(data, readResult.retained)
+			addNPMManifestRaw(data, readResult.content)
 			outcome.manifestUnparsed = true
 		} else {
 			addNPMManifestData(data, raw)
@@ -647,13 +632,7 @@ func inspectNPMCandidate(
 				if outcome.integrityError {
 					cacheErr = fmt.Errorf("parent package candidate %q failed integrity validation", access.displayPath)
 				}
-				_, _ = cacheNPMObservedInstalledByName(
-					names,
-					access.displayPath,
-					npmPackageNameFromPath(access.displayPath),
-					name,
-					cacheErr,
-				)
+				_, _ = cacheNPMInstalledByResult(names, access.displayPath, name, cacheErr)
 			}
 			outcome.packageRecord = true
 		}
@@ -1166,10 +1145,8 @@ func openNPMDirectory(path string) (*os.File, collection.FileIdentity, error) {
 }
 
 type npmManifestReadResult struct {
-	retained  []byte
-	bytesRead int64
-	sha1      string
-	truncated bool
+	content []byte
+	sha1    string
 	// absent is true when the open of package.json failed with ENOENT.
 	absent bool
 }
@@ -1203,7 +1180,6 @@ func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadRe
 			npmCloseFileError(manifest, "non-regular package.json"),
 		)
 	}
-	hasher := sha1.New() // #nosec G401 -- SHA-1 is the required forensic evidence contract.
 	buffer := make([]byte, npmManifestReadBufferBytes)
 	for {
 		if err := context.Cause(ctx); err != nil {
@@ -1213,19 +1189,7 @@ func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadRe
 			)
 		}
 		count, readErr := manifest.Read(buffer)
-		if count > 0 {
-			chunk := buffer[:count]
-			_, _ = hasher.Write(chunk)
-			result.bytesRead += int64(count)
-			remaining := npmManifestRetainedBytes - len(result.retained)
-			if remaining > 0 {
-				if count < remaining {
-					remaining = count
-				}
-				result.retained = append(result.retained, chunk[:remaining]...)
-			}
-			result.truncated = result.bytesRead > int64(npmManifestRetainedBytes)
-		}
+		result.content = append(result.content, buffer[:count]...)
 		if readErr == nil {
 			continue
 		}
@@ -1235,7 +1199,8 @@ func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadRe
 				npmCloseFileError(manifest, "package.json after read failure"),
 			)
 		}
-		result.sha1 = hex.EncodeToString(hasher.Sum(nil))
+		sum := sha1.Sum(result.content) // #nosec G401 -- SHA-1 is the required forensic evidence contract.
+		result.sha1 = hex.EncodeToString(sum[:])
 		break
 	}
 	var after unix.Stat_t
@@ -1288,15 +1253,7 @@ func npmInstalledByName(
 			fmt.Errorf("parent package.json changed during read: %s", strings.Join(issues, ", ")),
 		)
 	}
-	if readResult.truncated {
-		return cacheNPMInstalledByResult(
-			cache,
-			path,
-			fallback,
-			fmt.Errorf("parent package.json exceeds retained limit of %d bytes", npmManifestRetainedBytes),
-		)
-	}
-	raw, err := decodeNPMManifest(readResult.retained)
+	raw, err := decodeNPMManifest(readResult.content)
 	if err != nil {
 		return cacheNPMInstalledByResult(cache, path, fallback, fmt.Errorf("parse parent package.json: %w", err))
 	}
@@ -1315,24 +1272,7 @@ func npmInstalledByName(
 			fmt.Errorf("parent package name is missing or is not a non-empty string"),
 		)
 	}
-	return cacheNPMObservedInstalledByName(cache, path, fallback, name, nil)
-}
-
-func cacheNPMObservedInstalledByName(
-	cache *npmBoundedCache[npmInstalledByCacheEntry],
-	path, fallback, observedName string,
-	err error,
-) (string, error) {
-	if len(observedName) > npmInstalledByNameBytes {
-		err = errors.Join(err, fmt.Errorf(
-			"parent package name at %q is %d bytes; installed-by cache limit is %d bytes",
-			path,
-			len(observedName),
-			npmInstalledByNameBytes,
-		))
-		return cacheNPMInstalledByResult(cache, path, fallback, err)
-	}
-	return cacheNPMInstalledByResult(cache, path, observedName, err)
+	return cacheNPMInstalledByResult(cache, path, name, nil)
 }
 
 func cacheNPMInstalledByResult(
@@ -1431,8 +1371,6 @@ func npmCollectorOwnsPackageDataKey(key string) bool {
 		"manifest_path",
 		"manifest_bytes",
 		"manifest_sha1",
-		"manifest_truncated",
-		"manifest_retained_bytes",
 		"manifest_raw",
 		"manifest_raw_encoding",
 		"read_error",

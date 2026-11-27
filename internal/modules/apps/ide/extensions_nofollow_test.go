@@ -9,8 +9,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -167,42 +169,29 @@ func TestVSCodeExtensionsDoesNotBlockOnFIFO(t *testing.T) {
 	}
 }
 
-// TestVSCodeExtensionsKeepsPrefixOfLargeFiles checks the read limit
-// (BOUNDS): a package.json or an extensions.json above the limit keeps its
-// first bytes (R11, R16).
-func TestVSCodeExtensionsKeepsPrefixOfLargeFiles(t *testing.T) {
-	old := maxExtensionJSONBytes
-	maxExtensionJSONBytes = 8
-	t.Cleanup(func() { maxExtensionJSONBytes = old })
-
+// TestVSCodeExtensionsReadsLargeFilesWhole checks that a package.json and
+// an extensions.json larger than 8 MiB (the old read limit) are read whole.
+func TestVSCodeExtensionsReadsLargeFilesWhole(t *testing.T) {
+	big := strings.Repeat("a", 8<<20+1)
 	home := t.TempDir()
 	root := filepath.Join(home, ".vscode", "extensions")
 	extDir := filepath.Join(root, "acme.big-1.0.0")
-	writeTestFile(t, filepath.Join(extDir, "package.json"), `{"name":"big","publisher":"acme"}`)
+	writeTestFile(t, filepath.Join(extDir, "package.json"), `{"name":"big","publisher":"acme","description":"`+big+`"}`)
 	index := filepath.Join(root, "extensions.json")
-	writeTestFile(t, index, `[{"identifier":{"id":"acme.big"}}]`)
+	writeTestFile(t, index, `[{"identifier":{"id":"acme.big"},"big":"`+big+`"}]`)
 	withExtensionHomes(t, home)
 
 	recs, status := collectExtensions(t)
 	exts, failed := splitExtensionRecords(recs)
 	data := exts[extDir].Data
-	wantPrefix := base64.StdEncoding.EncodeToString([]byte(`{"name":`))
-	if data["manifest_base64"] != wantPrefix || data["manifest_truncated"] != true || data["manifest_file_size"] != int64(33) ||
-		data["evidence_partial"] != true || data["skip_reason"] == nil {
-		t.Errorf("extension record = %v, want the first 8 bytes, manifest_truncated, manifest_file_size 33 and evidence_partial", data)
+	if data["description"] != big || data["manifest_error"] != nil || data["evidence_partial"] != nil {
+		t.Errorf("extension record keys = %v, want the whole description and no manifest_error", slices.Sorted(maps.Keys(data)))
 	}
-	if file := requireFileObject(t, data, "manifest_file", filepath.Join(extDir, "package.json"), collection.FileSourceFstat); file["object_type"] != "regular" || file["logical_size"] != int64(33) {
-		t.Errorf("manifest_file = %#v, want the fstat object of the regular file of 33 bytes", file)
+	if _, ok := failed[index]; ok {
+		t.Errorf("extensions.json has a collection_error: %v", failed[index].Data["error"])
 	}
-	idx := failed[index].Data
-	if idx == nil || idx["content_base64"] != base64.StdEncoding.EncodeToString([]byte(`[{"ident`)) || idx["content_truncated"] != true {
-		t.Errorf("index collection_error = %v, want the first 8 bytes and content_truncated", idx)
-	}
-	if file := requireFileObject(t, idx, "file", index, collection.FileSourceFstat); file["object_type"] != "regular" {
-		t.Errorf("index file = %#v, want the fstat object of a regular file", file)
-	}
-	if status["manifest_truncated_skipped"] != 1 || status["partial"] != true {
-		t.Errorf("status = %v, want manifest_truncated_skipped 1, partial true", status)
+	if status["partial"] != false {
+		t.Errorf("status = %v, want partial false", status)
 	}
 }
 

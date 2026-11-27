@@ -8,6 +8,7 @@ package ide
 import (
 	"context"
 	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
@@ -32,7 +34,6 @@ type ideAutomation struct{}
 const (
 	ideAutomationModuleName    = "ide_automation"
 	ideAutomationCategory      = "apps"
-	ideArtifactRetainedBytes   = 8 << 20
 	ideArtifactReadBufferBytes = 64 << 10
 
 	idePartialObservationRequiredMetadata = collection.FilesystemMetadataDevice |
@@ -65,7 +66,6 @@ type ideAutomationStats struct {
 	nonRegular          int
 	readErrors          int
 	contentUnparsed     int
-	truncatedFiles      int
 	integrityIssueCount int
 }
 
@@ -142,7 +142,6 @@ func (ia ideAutomation) Stream(ctx context.Context, run *collection.Run, fn func
 		Int("non_regular_emitted", stats.nonRegular).
 		Int("read_errors", stats.readErrors).
 		Int("content_unparsed_count", stats.contentUnparsed).
-		Int("truncated_files_skipped", stats.truncatedFiles).
 		Int("integrity_errors", stats.integrityIssueCount).
 		Int("source_issue_count", summary.IssueCount).
 		Int("backpressure_events", summary.BackpressureEvents).
@@ -177,7 +176,6 @@ func finishIDEAutomation(ctx context.Context, st *collection.Status, stats *ideA
 	st.Add("non_regular_emitted", stats.nonRegular)
 	st.Add("read_errors", stats.readErrors)
 	st.Add("content_unparsed_count", stats.contentUnparsed)
-	st.Add("truncated_files_skipped", stats.truncatedFiles)
 	st.Add("integrity_errors", stats.integrityIssueCount)
 	return st.Finish(ctx, err)
 }
@@ -189,7 +187,6 @@ type ideCandidateOutcome struct {
 	nonRegular          bool
 	readError           bool
 	parseError          bool
-	truncated           bool
 	integrityIssueCount int
 }
 
@@ -208,9 +205,6 @@ func (s *ideAutomationStats) apply(outcome ideCandidateOutcome) {
 	}
 	if outcome.parseError {
 		s.contentUnparsed++
-	}
-	if outcome.truncated {
-		s.truncatedFiles++
 	}
 	s.integrityIssueCount += outcome.integrityIssueCount
 }
@@ -337,7 +331,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 			issues = append(issues, "read_"+issue)
 		}
 	}
-	if readErr == nil && readResult.bytesRead != beforeIdentity.Size {
+	if readErr == nil && int64(len(readResult.content)) != beforeIdentity.Size {
 		issues = append(issues, "read_length_mismatch")
 	}
 
@@ -345,7 +339,6 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 	outcome := ideCandidateOutcome{
 		observationError:    observationError != "",
 		readError:           readErr != nil || closeErr != nil,
-		truncated:           readResult.truncated,
 		integrityIssueCount: len(issues),
 	}
 	if observationError != "" {
@@ -368,17 +361,12 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 			data["post_read_file"] = ideOpenedFileObject(path, afterIdentity, "")
 		}
 	}
-	if readErr != nil || closeErr != nil || readResult.truncated || len(issues) > 0 {
+	if readErr != nil || closeErr != nil || len(issues) > 0 {
 		data["evidence_partial"] = true
 	}
 
 	if readErr == nil {
-		if readResult.truncated {
-			data["content_original_length"] = readResult.bytesRead
-			data["content_parse_skipped"] = fmt.Sprintf("content exceeds retained prefix limit of %d bytes", ideArtifactRetainedBytes)
-		} else {
-			outcome.parseError = addIDEParsedContent(path, data, readResult.retained)
-		}
+		outcome.parseError = addIDEParsedContent(path, data, readResult.content)
 	}
 
 	outcome.record = ideCandidateRecord(candidate, hostname, username, beforeIdentity, data)
@@ -386,41 +374,25 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 }
 
 type ideArtifactReadResult struct {
-	retained  []byte
-	bytesRead int64
-	sha1      string
-	truncated bool
+	content []byte
+	sha1    string
 }
 
 func readIDEArtifact(ctx context.Context, f *os.File) (ideArtifactReadResult, error) {
-	result := ideArtifactReadResult{retained: make([]byte, 0, ideArtifactReadBufferBytes)}
-	hasher := sha1.New() // #nosec G401,G505 -- SHA-1 is the required forensic correlation digest.
+	result := ideArtifactReadResult{content: make([]byte, 0, ideArtifactReadBufferBytes)}
 	buffer := make([]byte, ideArtifactReadBufferBytes)
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		count, readErr := f.Read(buffer)
-		if count > 0 {
-			chunk := buffer[:count]
-			_, _ = hasher.Write(chunk)
-			result.bytesRead += int64(count)
-			remaining := ideArtifactRetainedBytes - len(result.retained)
-			if remaining > 0 {
-				if count < remaining {
-					remaining = count
-				}
-				result.retained = append(result.retained, chunk[:remaining]...)
-			}
-			if result.bytesRead > int64(ideArtifactRetainedBytes) {
-				result.truncated = true
-			}
-		}
+		result.content = append(result.content, buffer[:count]...)
 		if readErr == nil {
 			continue
 		}
 		if errors.Is(readErr, io.EOF) {
-			result.sha1 = hex.EncodeToString(hasher.Sum(nil))
+			sum := sha1.Sum(result.content) // #nosec G401,G505 -- SHA-1 is the required forensic correlation digest.
+			result.sha1 = hex.EncodeToString(sum[:])
 			return result, nil
 		}
 		return result, readErr
@@ -503,12 +475,13 @@ func ideRegularFileData(candidate collection.FilesystemCandidate, identity colle
 		digest = readResult.sha1
 	}
 	data, username := ideOpenedCandidateMetadata(candidate, identity, digest)
-	data["content_raw"] = string(readResult.retained)
-	data["bytes_read"] = readResult.bytesRead
-	if readResult.truncated {
-		data["content_truncated"] = true
-		data["content_retained_length"] = len(readResult.retained)
+	data["content_raw"] = string(readResult.content)
+	if !utf8.Valid(readResult.content) {
+		// JSON replaces the bytes that are not valid UTF-8 in content_raw.
+		// content_raw_base64 keeps the exact bytes.
+		data["content_raw_base64"] = base64.StdEncoding.EncodeToString(readResult.content)
 	}
+	data["bytes_read"] = int64(len(readResult.content))
 	return data, username
 }
 
@@ -606,7 +579,7 @@ func ideCandidateRecord(candidate collection.FilesystemCandidate, hostname, user
 }
 
 // addIDEParsedContent preserves the original JSON/JSONC behavior. It returns
-// true only when neither parser can decode the complete retained content.
+// true only when neither parser can decode the content.
 func addIDEParsedContent(path string, data map[string]any, content []byte) bool {
 	var parsed any
 	jsonErr := json.Unmarshal(content, &parsed)

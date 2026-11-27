@@ -7,7 +7,6 @@ package chrome
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -204,46 +203,41 @@ func TestChromeExtensionsFIFOManifestDoesNotBlock(t *testing.T) {
 	}
 }
 
-// TestReadExtManifestKeepsPrefixOfLargeFile checks that readExtManifest
-// reads at most maxManifestFileBytes and keeps the bytes it read.
-func TestReadExtManifestKeepsPrefixOfLargeFile(t *testing.T) {
+// TestReadExtManifestReadsLargeFileWhole checks that readExtManifest
+// reads a manifest.json larger than 8 MiB (the old read limit) whole.
+func TestReadExtManifestReadsLargeFileWhole(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "manifest.json")
-	writeFile(t, path, `{"name":"`+strings.Repeat("a", maxManifestFileBytes)+`"}`)
-	_, fi, err := readExtManifestPath(t, path)
-	var truncated *browser.TruncatedError
-	if !errors.As(err, &truncated) || len(truncated.Raw) != maxManifestFileBytes || truncated.Size != int64(maxManifestFileBytes+11) {
-		t.Fatalf("readExtManifest error = %v, want a TruncatedError that keeps %d bytes", err, maxManifestFileBytes)
+	big := strings.Repeat("a", 8<<20+1)
+	writeFile(t, path, `{"name":"`+big+`"}`)
+	manifest, fi, err := readExtManifestPath(t, path)
+	if err != nil || manifest["name"] != big {
+		t.Fatalf("readExtManifest error = %v, want the whole manifest", err)
 	}
 	if fi == nil || fi.ModTime().IsZero() {
 		t.Error("file info has no mtime, want the file mtime")
 	}
 }
 
-// TestChromeExtensionsLargePreferencesKeepsPrefix checks that a Preferences
-// file larger than the read limit gives a preferences_file record that
-// keeps the bytes read, with evidence_partial (R11, R16).
-func TestChromeExtensionsLargePreferencesKeepsPrefix(t *testing.T) {
+// TestChromeExtensionsLargePreferencesReadWhole checks that a Preferences
+// file larger than 32 MiB (the old read limit) is parsed whole: there is no
+// preferences_file record and the status is not partial.
+func TestChromeExtensionsLargePreferencesReadWhole(t *testing.T) {
 	home := t.TempDir()
 	prefsPath := filepath.Join(chromeProfileDir(home), "Preferences")
-	writeFile(t, prefsPath, `{"x":"`+strings.Repeat("a", maxPrefsFileSize)+`"}`)
+	writeFile(t, prefsPath, `{"x":"`+strings.Repeat("a", 32<<20+1)+`"}`)
 	useChromeHomes(t, home)
 
 	recs, err := collectTestRecords(t, t.Context(), extensionsModule{})
 	if err != nil {
 		t.Fatalf("Stream = %v", err)
 	}
-	var rec map[string]any
 	for _, r := range recs {
 		if r.Data["record_kind"] == "preferences_file" {
-			rec = r.Data
+			t.Fatalf("preferences_file record = %v, want none", keysOf(r.Data))
 		}
 	}
-	if rec == nil || rec["preferences_truncated"] != true || rec["preferences_original_length"] != maxPrefsFileSize ||
-		rec["preferences_file_size"] != int64(maxPrefsFileSize+8) || rec["evidence_partial"] != true {
-		t.Fatalf("preferences_file record = %v, want the kept prefix with preferences_truncated and evidence_partial", keysOf(rec))
-	}
-	if status := recs[len(recs)-1].Data; status["partial"] != true {
-		t.Errorf("partial = %v, want true", status["partial"])
+	if status := recs[len(recs)-1].Data; status["partial"] != false {
+		t.Errorf("partial = %v, want false", status["partial"])
 	}
 }
 

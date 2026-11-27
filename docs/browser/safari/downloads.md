@@ -4,7 +4,7 @@
 **Evidence type**: Plist (Downloads.plist)<br>
 **Default paths**: `~/Library/Safari/Downloads.plist`<br>
 **Source code**: `internal/modules/browser/safari/downloads.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -28,7 +28,7 @@ One source item or flattened aggregate. The record has no `record_kind`.
 
 ### File metadata record
 
-File metadata after an open or read failure, after a decode failure, or for a root that is not an array or a dictionary. A file that is larger than the read limit also gives this record. After a decode failure, the record keeps all the file bytes and the decode error. For a root of another type, it keeps the file bytes.
+File metadata after an open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. After a read that stops with an error after some bytes, it keeps the bytes read and has `evidence_partial: true`. For a root of another type, it keeps the file bytes.
 
 ### `excluded_entry`
 
@@ -83,8 +83,6 @@ Top-level arrays produce one record per item. For dictionaries, Kangal checks `D
 An open or read failure after a successful `Stat` produces a `collection_error` record and a file metadata record. A decode failure produces a file metadata record that keeps the file bytes. An unsupported scalar root produces file metadata and an `unsupported_schema` issue. A failed `Stat` produces a `collection_error` record, except for an absent file. Empty output with `partial: false` does not prove that no downloads exist.
 
 Kangal does not follow a symbolic link at `Downloads.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. It is not an absent file, and it does not set `partial`. Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded: it gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
-
-Kangal reads at most 8 MiB of `Downloads.plist`. A larger file gives a file metadata record that keeps the bytes read. That record has `plist_truncated: true` and `evidence_partial: true`, so the status record has `partial: true`.
 
 Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
 
@@ -210,7 +208,7 @@ The [file metadata object](../../output/record-schema.md#file-metadata-object) o
 
 **Source:** `Downloads.plist` file bytes
 
-All the file bytes that Kangal read, base64-encoded. Kangal adds it to the metadata record after a decode failure, for a root of another type, or for a file above the read limit.
+All the file bytes that Kangal read, base64-encoded. Kangal adds it to the metadata record after a decode failure or for a root of another type.
 
 ### `data.plist_sha1`
 
@@ -223,30 +221,6 @@ SHA-1 of the file bytes, as lower-case hex. It is on the same records as `plist_
 **Source:** Derived from the file bytes
 
 The number of file bytes that Kangal read. It is on the same records as `plist_base64`.
-
-### `data.plist_file_size`
-
-**Source:** `Downloads.plist` file metadata
-
-The size of the file in bytes. It is on the metadata record of a file that is larger than the read limit only. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
-
-### `data.plist_truncated`
-
-**Source:** Derived
-
-Always `true`. The file is larger than the read limit of 8 MiB, and Kangal did not read the rest of the file. It is on the metadata record of a file that is larger than the read limit only. `plist_base64` then has the bytes that Kangal read.
-
-### `data.skip_reason`
-
-**Source:** Derived
-
-The reason that Kangal did not read the rest of the file. It is on the same records as `plist_truncated`.
-
-### `data.evidence_partial`
-
-**Source:** Derived
-
-Always `true`. It is on the same records as `plist_truncated`. The status record counts these records in `evidence_partial_emitted`.
 
 ### `data.parse_error`
 

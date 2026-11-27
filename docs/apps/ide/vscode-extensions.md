@@ -4,7 +4,7 @@
 **Evidence type**: Filesystem + JSON (`package.json`, `extensions.json`)<br>
 **Default paths**: `~/.vscode/extensions` (and user-specific equivalents)<br>
 **Source code**: `internal/modules/apps/ide/vscode.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -35,11 +35,9 @@ One record for each failed source. The run continues with the next source. Sourc
 - `source`: the source path, or `home_discovery`. The status record uses the same key in `source_errors`.
 - `path`: the source path. It is not present for `home_discovery`.
 - `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `discover`, `stat`, `read`, `parse`, `read_dir`.
-- `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure or for a file above the read limit.
+- `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure, and after a `read` failure that stops after some bytes.
 - `content_sha1`: the SHA-1 hex digest of the bytes in `content_base64`.
 - `content_original_length`: the number of bytes in `content_base64`.
-- `content_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. It is present only when `extensions.json` is larger than the read limit of 8 MiB. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
-- `content_truncated`: `true` when `extensions.json` is larger than the read limit. `content_base64` then holds the first 8 MiB only.
 - `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
@@ -68,7 +66,6 @@ The module ends with one standard status record. See [Status record](../../outpu
 - `manifest_errors`: the number of `package.json` files that Kangal cannot read. Each one also gives an issue of kind `manifest` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
 - `manifest_unparsed_count`: the number of `package.json` files that Kangal reads but cannot parse. The extension record keeps the raw bytes, so these files do not set `partial`.
 - `manifest_not_regular_skipped`: the number of `package.json` entries that are a symbolic link or another entry that is not a regular file. Kangal does not read them. Each one gives an issue of kind `manifest_not_regular` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
-- `manifest_truncated_skipped`: the number of `package.json` files that are larger than the read limit of 8 MiB. Each one gives an issue of kind `manifest_truncated` and an extension record that keeps the first 8 MiB. A value above 0 sets `partial`.
 - `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 ## Data formatting
@@ -180,25 +177,13 @@ The full matching index object. Kangal keeps other source keys unchanged. Known 
 
 **Source:** Derived
 
-Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file, and reads at most 8 MiB of it. The record then has only the directory fields (`path_installed`, `file`, `extension_id`), `manifest_file` and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, it uses `collected` with `event_time_desc: collection_time (directory timestamps unavailable)`.
+Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file. The record then has only the directory fields (`path_installed`, `file`, `extension_id`), `manifest_file` and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, it uses `collected` with `event_time_desc: collection_time (directory timestamps unavailable)`.
 
 ### `data.manifest_raw`
 
 **Source:** package.json - the full file
 
-Present only when `package.json` does not parse. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
-
-### `data.manifest_base64`
-
-**Source:** package.json - the first 8 MiB
-
-Present only when `package.json` is larger than the read limit of 8 MiB. The first 8 MiB of the file, as standard base64. The record also has these fields:
-
-- `manifest_sha1`: the SHA-1 hex digest of the bytes that Kangal kept.
-- `manifest_original_length`: the number of bytes that Kangal kept.
-- `manifest_file_size`: the file size in bytes, or the number of bytes that Kangal saw when the file grew during the read. `manifest_file.logical_size` is the size from the `fstat`. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
-- `manifest_truncated`: `true`.
-- `skip_reason`: a sentence that gives the read limit.
+Present when `package.json` does not parse, or when the read stops with an error after some bytes. Then the record has `evidence_partial: true`. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
 
 ### `data.manifest_file`
 
@@ -210,7 +195,7 @@ Present only with `manifest_error`. The [file metadata object](../../output/reco
 
 **Source:** Derived
 
-`true` when Kangal cannot read all of `package.json`. This includes an entry that is not a regular file and a file above the read limit. The record then has no parsed manifest data.
+`true` when Kangal cannot read all of `package.json`. This includes an entry that is not a regular file. The record then has no parsed manifest data.
 
 ### `data.publisher`
 
@@ -441,7 +426,6 @@ The status record of the same run:
     "homes_count": 1,
     "manifest_errors": 0,
     "manifest_not_regular_skipped": 0,
-    "manifest_truncated_skipped": 0,
     "manifest_unparsed_count": 0,
     "partial": true,
     "protected_by_macos_excluded": 0,

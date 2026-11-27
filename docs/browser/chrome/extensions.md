@@ -9,7 +9,7 @@
 - Same layout under `Google/Chrome Canary`, `Google/Chrome Beta`, and `Chromium`
 
 **Source code**: `internal/modules/browser/chrome/extensions.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -22,8 +22,6 @@ Chrome extension manifests contain extension identity and function information.[
 Kangal reads version manifests and per-extension settings from Chrome-family profiles at the default paths. It also emits settings-only records when no version record was written for an extension ID.
 
 Kangal does not follow a symbolic link at `Preferences`, at the `Extensions` directory, at an extension or version directory, at a `manifest.json`, or at `_metadata` or `_metadata/verified_contents.json`, by design. Each link gives an `excluded_entry` record and does not set `partial`. Kangal opens `Preferences` and each `manifest.json` without following a symbolic link. The open file must be a regular file. Kangal does not read a FIFO or another file type. The error text names the file type. A file that becomes a symbolic link or another file after the `Lstat` is not excluded: its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. It gives a `read` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`. A `Preferences` link also marks a profile, also when its target does not exist: the link gives an `excluded_entry` record, and Kangal still collects the extensions on disk. Kangal opens the `Extensions` directory, each extension directory and each version directory once, with `O_NOFOLLOW` and `O_DIRECTORY`. The open directory must be the directory of the `Lstat` before it. Kangal lists each directory and opens its entries relative to the open directory, so a later change of a path has no effect. A directory that becomes a symbolic link or another directory after its `Lstat` is not followed: it gives a failure whose error text starts with `opened_file_mismatch`, and the failure sets `partial`. For the `Extensions` directory, this failure is a `read` failure. For an extension or version directory, it is an item error record with `extension_directory_error`. Kangal records each symbolic link in the `Extensions` directory, also a link whose name is not an extension ID. When `manifest.json` is a symbolic link, the extension record has no manifest mtime. Its `event_time` comes from `install_time` in `Preferences`, or it is empty with `event_time_desc` `unknown (manifest.json not read)`.
-
-Kangal reads at most 8 MiB of a `manifest.json` and 32 MiB of a `Preferences` file. A larger file gives a record that keeps the bytes read, with `evidence_partial: true`.
 
 ## Artifacts used
 
@@ -53,13 +51,6 @@ extension record with `has_on_disk_files=true`. The record keeps all the
 manifest bytes and the parse error, so it is not partial. Refer to
 [`data.manifest_base64`](#datamanifest_base64).
 
-### Truncated manifest records
-
-A version manifest that is larger than the read limit gives an extension
-record with `has_on_disk_files=true`. The record keeps the bytes read and has
-`manifest_truncated: true` and `evidence_partial: true`. Refer to
-[`data.manifest_truncated`](#datamanifest_truncated).
-
 ### Item error records
 
 An extension or version directory that Kangal could not open or read gives an
@@ -76,9 +67,7 @@ to [`data.manifest_error`](#datamanifest_error) and
 ### `preferences_file`
 
 One record for a `Preferences` file that Kangal read but could not parse as
-JSON. The record keeps all the file bytes and the parse error. A
-`Preferences` file that is larger than the read limit also gives one record,
-which keeps the bytes read. Refer to
+JSON. The record keeps all the file bytes and the parse error. Refer to
 [`preferences_file` records](#preferences_file-records).
 
 ### `collection_error`
@@ -372,7 +361,7 @@ Original decimal timestamp string
 
 **Source:** Kangal record construction
 
-UTC timestamp in RFC3339Nano format
+UTC timestamp in RFC3339Nano format. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`. Such a time does not set `event_time`.
 
 UTC timestamp selected for `event_time`
 
@@ -648,7 +637,7 @@ Original decimal timestamp string
 
 **Source:** Chrome-epoch conversion
 
-Converted saved update time
+Converted saved update time. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`.
 
 ### `data.manifest_error`
 
@@ -668,11 +657,12 @@ directory is a possible sign of tampering.
 
 **Source:** Filesystem — `manifest.json`
 
-**Conditional:** only on an unparsed or a truncated manifest record
+**Conditional:** only on an unparsed manifest record, or on an item error
+record when the read stops with an error after some bytes
 
-All the bytes of a version manifest that Kangal could not parse as JSON,
-base64-encoded. On a truncated manifest record, it has the bytes that Kangal
-read before the read limit. The record also has `manifest_sha1`,
+All the bytes of a version manifest that Kangal could not parse as JSON, or
+the bytes read before a read error,
+base64-encoded. The record also has `manifest_sha1`,
 `manifest_original_length` and `parse_error`. The record has no `manifest`
 field and no `manifest_prefs_match` field. The manifest counts in
 `manifest_unparsed_count`, which does not set `partial`. An invalid manifest
@@ -682,7 +672,7 @@ is a possible sign of tampering.
 
 **Source:** Derived from the manifest bytes
 
-**Conditional:** only on an unparsed or a truncated manifest record
+**Conditional:** only on an unparsed manifest record
 
 SHA-1 of the manifest bytes in `manifest_base64`, as lower-case hex.
 
@@ -690,38 +680,9 @@ SHA-1 of the manifest bytes in `manifest_base64`, as lower-case hex.
 
 **Source:** Derived from the manifest bytes
 
-**Conditional:** only on an unparsed or a truncated manifest record
+**Conditional:** only on an unparsed manifest record
 
 The number of manifest bytes that Kangal read.
-
-### `data.manifest_file_size`
-
-**Source:** Filesystem — `manifest.json`
-
-**Conditional:** only on a truncated manifest record
-
-The size of the manifest file in bytes. When the file grew during the read,
-it is the number of bytes that Kangal saw. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
-
-### `data.manifest_truncated`
-
-**Source:** Derived
-
-**Conditional:** only on a truncated manifest record, always `true`
-
-The manifest is larger than the read limit of 8 MiB. Kangal did not read the
-rest of the file. The record has no `manifest` field and has
-`evidence_partial: true`.
-
-### `data.skip_reason`
-
-**Source:** Derived
-
-**Conditional:** only on a truncated manifest record or a truncated
-`preferences_file` record
-
-The reason that Kangal did not read the rest of the file, for example
-`the file is larger than the read limit of 8388608 bytes`.
 
 ### `data.parse_error`
 
@@ -751,8 +712,7 @@ The failure counts in `extension_directory_errors` and is an issue of kind
 
 **Source:** Derived
 
-**Conditional:** only on an item error record or a truncated record, always
-`true`
+**Conditional:** only on an item error record, always `true`
 
 The record does not have all the evidence of the item. The status record
 counts these records in `evidence_partial_emitted` and has `partial: true`.
@@ -777,9 +737,7 @@ profile.
 
 One record for a `Preferences` file that Kangal read but could not parse as
 JSON. The record does not set `partial`, and it counts in
-`preferences_unparsed_count`. A `Preferences` file that is larger than the
-read limit of 32 MiB also gives one record. That record keeps the bytes read
-and has `evidence_partial: true`, so it sets `partial`. The extension records
+`preferences_unparsed_count`. The extension records
 of the profile then have no `Preferences` fields. The record uses the
 collection time with `collection time`.
 
@@ -790,11 +748,11 @@ collection time with `collection time`.
 | `data.preferences_base64` | All the file bytes that Kangal read, base64-encoded |
 | `data.preferences_sha1` | SHA-1 of the bytes in `preferences_base64`, as lower-case hex |
 | `data.preferences_original_length` | The number of file bytes that Kangal read |
-| `data.parse_error` | The parse error text; only when the file did not parse |
-| `data.preferences_file_size` | The file size in bytes; only when the file is larger than the read limit. It is a read-limit diagnostic beside the [file metadata object](../../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object. |
-| `data.preferences_truncated` | `true`; only when the file is larger than the read limit |
-| `data.skip_reason` | The read limit text; only when the file is larger than the read limit |
-| `data.evidence_partial` | `true`; only when the file is larger than the read limit |
+| `data.parse_error` | The parse error text |
+
+A read of `Preferences` that stops with an error after some bytes gives a
+`collection_error` record. That record keeps the bytes read in
+`preferences_base64`, `preferences_sha1` and `preferences_original_length`.
 
 ### `excluded_entry` records
 

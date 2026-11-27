@@ -36,20 +36,10 @@ func OpenRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
 	return safefile.OpenRegularNoFollow(path)
 }
 
-// TruncatedError reports a file that is larger than the read limit. It is
-// safefile.TruncatedError (R19).
-type TruncatedError = safefile.TruncatedError
-
-// ReadRegularNoFollow reads at most limit bytes of the regular file at path.
-// It is a wrapper for safefile.ReadRegularNoFollow (R19).
-func ReadRegularNoFollow(path string, limit int64) ([]byte, os.FileInfo, error) {
-	return safefile.ReadRegularNoFollow(path, limit)
-}
-
-// AddTruncatedBytes keeps the bytes of a file that is larger than the read
-// limit on data. It is a wrapper for safefile.AddTruncatedBytes (R19).
-func AddTruncatedBytes(data map[string]any, field string, te *TruncatedError) {
-	safefile.AddTruncatedBytes(data, field, te)
+// ReadRegularNoFollow reads all of the regular file at path. It is a
+// wrapper for safefile.ReadRegularNoFollow (R19).
+func ReadRegularNoFollow(path string) ([]byte, os.FileInfo, error) {
+	return safefile.ReadRegularNoFollow(path)
 }
 
 // QuoteIdentifier quotes name as a SQLite identifier. It puts name in
@@ -344,6 +334,37 @@ func (e *UnparsedError) Unwrap() error { return e.Err }
 // for safefile.AddUnparsedBytes (R19).
 func AddUnparsedBytes(data map[string]any, field string, raw []byte, parseErr error) {
 	safefile.AddUnparsedBytes(data, field, raw, parseErr)
+}
+
+// ReadError reports a read that stopped with an error after Kangal read
+// some bytes. Raw keeps those bytes, so that the caller can keep them on the
+// record (R16).
+type ReadError struct {
+	Raw []byte
+	Err error
+}
+
+func (e *ReadError) Error() string { return e.Err.Error() }
+func (e *ReadError) Unwrap() error { return e.Err }
+
+// KeepReadBytes returns err as a *ReadError when raw has bytes. Else it
+// returns err.
+func KeepReadBytes(raw []byte, err error) error {
+	if len(raw) == 0 {
+		return err
+	}
+	return &ReadError{Raw: raw, Err: err}
+}
+
+// AddReadBytes keeps the bytes of a *ReadError in err on data, as
+// AddUnparsedBytes does. It reports whether err has bytes.
+func AddReadBytes(data map[string]any, field string, err error) bool {
+	var readErr *ReadError
+	if !errors.As(err, &readErr) {
+		return false
+	}
+	AddUnparsedBytes(data, field, readErr.Raw, nil)
+	return true
 }
 
 // --- SQLite Utilities ---

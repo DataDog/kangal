@@ -22,7 +22,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/npmlayouttest"
@@ -323,8 +322,6 @@ func TestAddNPMManifestDataDoesNotPromoteCollectorOwnedKeys(t *testing.T) {
 		"manifest_path",
 		"manifest_bytes",
 		"manifest_sha1",
-		"manifest_truncated",
-		"manifest_retained_bytes",
 		"manifest_raw",
 		"manifest_raw_encoding",
 		"read_error",
@@ -1183,15 +1180,16 @@ func TestNPMStreamUsesArtifactAccurateTimestampDescriptions(t *testing.T) {
 	}
 }
 
-func TestNPMStreamRetainsBoundedPrefixAndHashesWholeManifest(t *testing.T) {
+// TestNPMStreamKeepsLargeManifestWhole checks that a package.json larger
+// than 8 MiB (the old retained limit) is parsed whole.
+func TestNPMStreamKeepsLargeManifestWhole(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "node_modules")
-	directory := filepath.Join(root, "oversized")
+	directory := filepath.Join(root, "large")
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	content := bytes.Repeat([]byte("x"), npmManifestRetainedBytes-1)
-	content = append(content, []byte("€")...)
-	content = append(content, bytes.Repeat([]byte("y"), 12345)...)
+	big := strings.Repeat("x", 8<<20+1)
+	content := []byte(`{"name":"large","version":"1","description":"` + big + `"}`)
 	if err := os.WriteFile(filepath.Join(directory, npmManifestName), content, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1200,25 +1198,30 @@ func TestNPMStreamRetainsBoundedPrefixAndHashesWholeManifest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream() error = %v", err)
 	}
-	ordinary, _ := splitNPMRecords(records)
-	if len(ordinary) != 1 {
-		t.Fatalf("ordinary records = %d, want 1", len(ordinary))
+	ordinary, statuses := splitNPMRecords(records)
+	if len(ordinary) != 1 || len(statuses) != 1 {
+		t.Fatalf("records = %d packages and %d status, want 1 and 1", len(ordinary), len(statuses))
 	}
 	data := ordinary[0].Data
 	digest := sha1.Sum(content) // #nosec G401 -- independent expected SHA-1 evidence.
 	if data["manifest_sha1"] != hex.EncodeToString(digest[:]) || data["manifest_bytes"] != int64(len(content)) {
 		t.Errorf("whole-stream evidence = sha1 %#v bytes %#v", data["manifest_sha1"], data["manifest_bytes"])
 	}
-	retained := content[:npmManifestRetainedBytes]
-	if utf8.Valid(retained) {
-		t.Fatal("test retained prefix is valid UTF-8, want a prefix that ends inside a rune")
+	manifest, ok := data["manifest"].(map[string]any)
+	if !ok || manifest["description"] != big {
+		t.Error("manifest is not the parsed whole file")
 	}
-	if data["manifest_retained_bytes"] != npmManifestRetainedBytes {
-		t.Errorf("retained evidence is not bounded: %#v", data)
+	for _, key := range []string{"manifest_truncated", "manifest_retained_bytes", "manifest_raw"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("%s is present, want no field", key)
+		}
 	}
-	assertNPMSerializedManifestRaw(t, ordinary[0], retained, "base64")
-	if _, exists := data["sha256"]; exists {
-		t.Error("unexpected SHA-256 field")
+	if data["evidence_partial"] != false {
+		t.Errorf("evidence_partial = %v, want false", data["evidence_partial"])
+	}
+	status := statuses[0].Data
+	if _, ok := status["truncated_manifests_skipped"]; ok || status["partial"] != false {
+		t.Errorf("status = %#v, want no truncated_manifests_skipped and partial false", status)
 	}
 }
 
@@ -1592,7 +1595,10 @@ func TestNPMStreamPreservesCachedInstalledByLookupFailures(t *testing.T) {
 	}
 }
 
-func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testing.T) {
+// TestNPMStreamKeepsLongInstalledByNameInEitherCandidateOrder checks that a
+// parent name longer than 4 KiB (the old cache limit) is the installed_by
+// value of the child.
+func TestNPMStreamKeepsLongInstalledByNameInEitherCandidateOrder(t *testing.T) {
 	tests := []struct {
 		name        string
 		parentFirst bool
@@ -1606,8 +1612,8 @@ func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testin
 			project := filepath.Join(home, "project")
 			anchor := filepath.Join(project, "node_modules")
 			child := filepath.Join(anchor, "child")
-			oversizedName := strings.Repeat("p", npmInstalledByNameBytes+1)
-			writeNPMManifest(t, project, `{"name":"`+oversizedName+`","version":"1"}`)
+			longName := strings.Repeat("p", 4<<10+1)
+			writeNPMManifest(t, project, `{"name":"`+longName+`","version":"1"}`)
 			writeNPMManifest(t, child, `{"name":"child","version":"1"}`)
 
 			parentCandidate := newNPMTestCandidate(t, home, anchor, "")
@@ -1626,35 +1632,21 @@ func TestNPMStreamBoundsOversizedInstalledByNameInEitherCandidateOrder(t *testin
 			}
 
 			byName := npmRecordsByName(packages)
-			parent := byName[oversizedName]
-			if parent.Data == nil {
-				t.Fatal("parent package record is absent")
+			if parent := byName[longName]; parent.Data == nil || parent.Data["evidence_partial"] != false {
+				t.Fatalf("parent record evidence_partial = %v (present %v), want a complete parent record", parent.Data["evidence_partial"], parent.Data != nil)
 			}
-			manifest, ok := parent.Data["manifest"].(map[string]any)
-			if !ok || manifest["name"] != oversizedName || parent.Data["name"] != oversizedName {
-				t.Error("parent name was not preserved in the complete manifest and record")
-			}
-			if parent.Data["evidence_partial"] != false || parent.Data["installed_by_lookup_error"] != nil {
-				t.Errorf("parent evidence = %#v, want a complete parent record", parent.Data)
-			}
-
 			childRecord := byName["child"]
 			if childRecord.Data == nil {
 				t.Fatal("child package record is absent")
 			}
-			lookupError, ok := childRecord.Data["installed_by_lookup_error"].(string)
-			if childRecord.Data["installed_by"] != "project" || childRecord.Data["evidence_partial"] != false ||
-				!ok || !strings.Contains(lookupError, "installed-by cache limit") {
-				t.Errorf("child attribution evidence = %#v, want bounded path fallback", childRecord.Data)
-			}
-			if strings.Contains(lookupError, oversizedName) {
-				t.Error("installed-by lookup error retained the oversized parent name")
+			if childRecord.Data["installed_by"] != longName || childRecord.Data["installed_by_lookup_error"] != nil {
+				t.Errorf("child installed_by has %d bytes, lookup error %v; want the whole parent name",
+					len(fmt.Sprint(childRecord.Data["installed_by"])), childRecord.Data["installed_by_lookup_error"])
 			}
 
 			status := statuses[0].Data
-			if status["packages_emitted"] != 2 || status["evidence_partial_emitted"] != 0 ||
-				status["installed_by_lookup_failed_count"] != 1 || status["partial"] != false {
-				t.Errorf("status = %#v, want one failed child attribution and no partial", status)
+			if status["packages_emitted"] != 2 || status["installed_by_lookup_failed_count"] != 0 || status["partial"] != false {
+				t.Errorf("status = %#v, want no failed attribution and no partial", status)
 			}
 		})
 	}
@@ -1741,24 +1733,11 @@ func TestNPMInstalledByNameSurfacesParentDirectoryCloseFailure(t *testing.T) {
 	}
 }
 
-func TestNPMInstalledByNameBoundsCachedName(t *testing.T) {
+// TestNPMInstalledByNameCachesLongName checks that a name longer than 4 KiB
+// (the old cache limit) is cached whole.
+func TestNPMInstalledByNameCachesLongName(t *testing.T) {
 	project := filepath.Join(t.TempDir(), "project")
-	writeNPMManifest(t, project, `{"name":"`+strings.Repeat("x", npmInstalledByNameBytes+1)+`","version":"1"}`)
-	cache := newNPMBoundedCache[npmInstalledByCacheEntry](2)
-
-	name, err := npmInstalledByName(t.Context(), project, "fallback-project", cache)
-	if name != "fallback-project" || err == nil || !strings.Contains(err.Error(), "installed-by cache limit") {
-		t.Fatalf("npmInstalledByName() = %q, %v, want bounded fallback and error", name, err)
-	}
-	entry, ok := cache.get(project)
-	if !ok || entry.name != "fallback-project" || strings.Contains(entry.errorText, strings.Repeat("x", npmInstalledByNameBytes)) {
-		t.Fatalf("cached entry = %#v, %v, want bounded fallback evidence", entry, ok)
-	}
-}
-
-func TestNPMInstalledByNameAcceptsMaximumCachedName(t *testing.T) {
-	project := filepath.Join(t.TempDir(), "project")
-	want := strings.Repeat("x", npmInstalledByNameBytes)
+	want := strings.Repeat("x", 4<<10+1)
 	writeNPMManifest(t, project, `{"name":"`+want+`","version":"1"}`)
 	cache := newNPMBoundedCache[npmInstalledByCacheEntry](2)
 
@@ -1771,7 +1750,7 @@ func TestNPMInstalledByNameAcceptsMaximumCachedName(t *testing.T) {
 	}
 	entry, ok := cache.get(project)
 	if !ok || entry.name != want || entry.errorText != "" {
-		t.Fatalf("cached entry length = %d, error = %q, present = %v; want complete maximum-length name", len(entry.name), entry.errorText, ok)
+		t.Fatalf("cached entry length = %d, error = %q, present = %v; want the whole name", len(entry.name), entry.errorText, ok)
 	}
 }
 

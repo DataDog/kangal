@@ -295,3 +295,15 @@ func TestEditorExtensionsDanglingDirectoryTimestamp(t *testing.T) {
 		})
 	}
 }
+
+// TestManifestFailureRecordKeepsBytesOfPartialRead checks that a
+// package.json read that stops after some bytes keeps those bytes with
+// evidence_partial (R16).
+func TestManifestFailureRecordKeepsBytesOfPartialRead(t *testing.T) {
+	st := collection.NewStatus(collection.StatusEnvelope{Module: "vscode_extensions", Category: "apps"}, func(types.Record) error { return nil })
+	r := &extensionRun{editor: extensionEditor{module: "vscode_extensions", dir: ".vscode", prefix: "vscode"}, st: st}
+	rec := r.manifestFailureRecord(t.TempDir(), []byte(`{"name":`), nil, errors.New("read: I/O error"))
+	if rec.Data["manifest_raw"] != `{"name":` || rec.Data["evidence_partial"] != true {
+		t.Errorf("record = %v, want manifest_raw with the bytes read and evidence_partial", rec.Data)
+	}
+}

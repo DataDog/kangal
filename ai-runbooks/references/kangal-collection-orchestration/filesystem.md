@@ -372,12 +372,9 @@ per entry only to fill a field that the bulk result did not return.
 
 `ide_automation` consumes its prepared handle inline. It safely opens a regular
 candidate with `O_NOFOLLOW`, performs those checks, reads with a 64 KiB buffer,
-and validates the open descriptor again after the read. It is a known capped
-reader ([BOUNDS](../kangal-module-conventions.md#bounds-limits)): it retains at most 8 MiB
-for raw output and JSON/JSONC parsing, but computes SHA-1 over the complete
-stream. For an over-limit file, retain the prefix, exact original length,
-whole-stream SHA-1, and truncation fields, and do not parse incomplete JSON.
-This local SHA-1 is correct because the module already owns the bytes required
+and validates the open descriptor again after the read. It keeps the whole
+file for raw output and JSON/JSONC parsing, and computes SHA-1 over the
+complete stream. This local SHA-1 is correct because the module already owns the bytes required
 for primary artifact parsing.
 
 `git_hooks` consumes routed `.git` seeds inline. It validates each entry as Git
@@ -396,7 +393,7 @@ the status partial.
 
 `npm_packages` consumes package-directory, local `node_modules` anchor, and
 blocked scope-container candidates inline. For a package slot, it reads the
-bounded `package.json` relative to the safely opened package directory. For a
+`package.json` relative to the safely opened package directory. For a
 local anchor, it reads the sibling project manifest through the safely opened
 parent. A package-slot symlink uses the explicit safe target flow above. It
 attempts the target manifest only. It remains partial with
@@ -423,14 +420,13 @@ package. The module writes it as an `excluded_entry` with the complete walker
 observation and counts it in `non_directory_slot_entries_excluded`.
 
 The module, not the provider, owns manifest opening, device/inode checks,
-bounded content retention, JSON parsing, and lowercase whole-stream SHA-1. It
-reads with a 64 KiB buffer and retains at most 8 MiB (a known capped reader,
-[BOUNDS](../kangal-module-conventions.md#bounds-limits)). On success,
+content retention, JSON parsing, and lowercase whole-stream SHA-1. It reads
+the whole file with a 64 KiB buffer. On success,
 `data.manifest` contains
 the complete decoded JSON object. Mirror non-conflicting source keys at the
 `data` top level for compatibility, but collector-owned top-level keys always
 win. Thus, a source key collision remains in `data.manifest` and cannot replace
-filesystem or integrity evidence. A present but unreadable, truncated,
+filesystem or integrity evidence. A present but unreadable,
 non-regular, or unsafe manifest produces partial evidence instead of being
 silently dropped. A malformed manifest keeps its raw bytes, a manifest without
 a non-empty string `name` or `version` sets `missing_identity_fields`, and an absent
@@ -440,17 +436,15 @@ partial, because no evidence is lost.
 npm package classification is derived from the candidate root and structural
 path. It must not depend on candidate arrival order. `installed_by` uses bounded
 parser context or an on-demand safe parent-manifest lookup. The existing npm
-module keeps at most 1,024 parent-name entries (a known deviation outside
-BOUNDS), and retain at most 4 KiB for each decoded name in this
-attribution cache. Cache both successful results and diagnostics; a cache hit
+module keeps at most 1,024 parent-name entries in this attribution cache (a
+known deviation outside BOUNDS), and keeps each decoded name whole. Cache both successful results and diagnostics; a cache hit
 must not reread the parent until replacement or eviction. Any attribution
 diagnostic is a failed enrichment; it does not make the child partial
 (OUT-7). When no acceptable decoded name
 is available, use the path-derived fallback and emit
 `installed_by_lookup_error`. A project parent (not a package slot) can have no
 non-empty string `name` or no `package.json`. That is not a failed lookup. Use
-the project directory name with no `installed_by_lookup_error`. An oversized name must stay complete in the parent
-record's `data.manifest`. The module must not retain a full package graph or wait
+the project directory name with no `installed_by_lookup_error`. The module must not retain a full package graph or wait
 for the walk to finish. It performs no private recursive walk and keeps no
 complete candidate catalog. It emits one terminal
 status record with source-global, routed, parsed, partial, pruned, symlink,

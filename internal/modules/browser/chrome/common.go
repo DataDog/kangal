@@ -37,6 +37,29 @@ func chromeTimeToUTC(chromeMicros int64) time.Time {
 	return time.Unix(unixSecs, nanos).UTC()
 }
 
+// chromeTime converts a Chrome timestamp as chromeTimeToUTC does. ok is
+// false when the time is outside the years 0-9999. JSON cannot encode such a
+// time, so the caller keeps only the raw value.
+func chromeTime(chromeMicros int64) (time.Time, bool) {
+	t := chromeTimeToUTC(chromeMicros)
+	return t, inJSONTimeRange(t)
+}
+
+func inJSONTimeRange(t time.Time) bool {
+	return t.Year() >= 0 && t.Year() <= 9999
+}
+
+// chromeTimeObject returns {"value": value, "formatted": <RFC 3339 UTC>} for
+// the Chrome timestamp micros. value is the raw value from the source. A time
+// outside the years 0-9999 has a null formatted and formatted_error.
+func chromeTimeObject(value any, micros int64) map[string]any {
+	t, ok := chromeTime(micros)
+	if !ok {
+		return map[string]any{"value": value, "formatted": nil, "formatted_error": "out of range"}
+	}
+	return map[string]any{"value": value, "formatted": t.Format(time.RFC3339Nano)}
+}
+
 // chromeHomesOverride is an unexported seam for tests that need to redirect home
 // discovery without touching the process environment. Production code leaves it empty.
 var chromeHomesOverride string
@@ -245,12 +268,12 @@ func forEachProfileReport(ctx context.Context, iter browser.UserIterator, report
 
 // readProfileMetadata reads the Preferences JSON file to extract profile display name and account info.
 // It opens the file without following a symbolic link, checks that it is a
-// regular file, and reads at most maxPrefsFileSize (R18). The values only
+// regular file, and reads the whole file (R18). The values only
 // add context to records, so a file that Kangal cannot read or parse gives
 // empty values. The modules that collect Preferences record that failure.
 func readProfileMetadata(profilePath string) (string, string, string) {
 	prefsPath := filepath.Join(profilePath, "Preferences")
-	data, _, err := browser.ReadRegularNoFollow(prefsPath, maxPrefsFileSize)
+	data, _, err := browser.ReadRegularNoFollow(prefsPath)
 	if err != nil {
 		log.Debug().Str("path", prefsPath).Err(err).Msg("chrome: failed to read Preferences")
 		return "", "", ""
@@ -321,5 +344,12 @@ func (rb recordBuilder) buildRecord(sourcePath, hostname, username string, info 
 	}
 	data["chrome_profile"] = profileData
 
+	// A forged Chrome timestamp can be after the year 9999. JSON cannot
+	// encode it, so the record uses the collection time. The data keeps the
+	// raw value.
+	if !inJSONTimeRange(eventTime) {
+		eventTime = time.Now().UTC()
+		eventTimeDesc = "collection time; " + eventTimeDesc + " is outside the years 0-9999"
+	}
 	return rb.RecordBuilder.BuildRecord(sourcePath, hostname, username, eventTime, eventTimeDesc, data)
 }

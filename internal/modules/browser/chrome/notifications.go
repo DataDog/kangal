@@ -39,14 +39,6 @@ import (
 
 const moduleName = "chrome_notifications"
 
-// maxPrefsFileSize is the maximum size of a Chrome Preferences file we will
-// read into memory. Real files are typically 50-500 KB; this guards against
-// a corrupted or replaced file exhausting process memory.
-// A Preferences file above the limit, or with a failed read, keeps the bytes
-// that Kangal read, up to this limit, as chrome_extensions does (never drop
-// data).
-const maxPrefsFileSize = 32 * 1024 * 1024 // 32 MiB
-
 const maxExactBinaryDataSize = 128 * 1024
 const maxExactTextDataSize = 256 * 1024
 const maxExactRecordDataSize = 920 * 1024
@@ -678,43 +670,21 @@ func loadNotificationPrefs(info profileInfo, profileDir *os.File) notificationPr
 	prefs.mtime = fi.ModTime().UTC()
 	prefs.info, prefs.infoSource = fi, opened.infoSource
 	prefs.integrityIssues = opened.integrityIssues
-	if prefs.size > maxPrefsFileSize {
-		log.Debug().Str("path", prefs.path).Int64("size", fi.Size()).Int64("limit", int64(maxPrefsFileSize)).Msg("chrome_notifications: Preferences file exceeds size limit; emitting diagnostic with captured prefix")
-		prefs.status = "size_limit_exceeded"
-		prefs.errorMessage = "Preferences file exceeds configured size limit"
-		prefs.raw, prefs.rawCaptureStatus, prefs.rawCaptureError = readDiagnosticPrefix(opened.file, prefs.path, info.profileName)
-		prefs.rawTotalLength = prefs.size
-		prefs.rawIncomplete = true
-		return prefs
-	}
 
-	readLimit := int64(maxPrefsFileSize) + 1
-	bufCap := min(prefs.size+1, readLimit)
-	buf := bytes.NewBuffer(make([]byte, 0, int(bufCap)))
-	_, err := buf.ReadFrom(io.LimitReader(opened.file, readLimit))
+	// The buffer starts at the file size plus bytes.MinRead, so that
+	// ReadFrom does not grow it for a file that does not change.
+	buf := bytes.NewBuffer(make([]byte, 0, max(prefs.size, 0)+bytes.MinRead))
+	_, err := buf.ReadFrom(opened.file)
 	raw := buf.Bytes()
 	if err != nil {
 		log.Debug().Str("path", prefs.path).Err(err).Msg("chrome_notifications: failed to read Preferences; profile will emit diagnostic record")
 		prefs.status = "read_failed"
 		prefs.errorMessage = err.Error()
-		prefs.raw = clonePrefix(raw, maxPrefsFileSize)
-		prefs.rawTotalLength = prefs.size
-		if prefs.rawTotalLength < int64(len(raw)) {
-			prefs.rawTotalLength = int64(len(raw))
-		}
+		prefs.raw = raw
+		prefs.rawTotalLength = max(prefs.size, int64(len(raw)))
 		prefs.rawIncomplete = true
 		prefs.rawCaptureStatus = "read_failed"
 		prefs.rawCaptureError = err.Error()
-		return prefs
-	}
-	if int64(len(raw)) > maxPrefsFileSize {
-		log.Debug().Int64("size", int64(len(raw))).Str("path", prefs.path).Int64("limit", int64(maxPrefsFileSize)).Msg("chrome_notifications: Preferences file grew beyond size limit while reading; emitting diagnostic with captured prefix")
-		prefs.status = "size_limit_exceeded"
-		prefs.errorMessage = "Preferences file exceeds configured size limit"
-		prefs.raw = clonePrefix(raw, maxPrefsFileSize)
-		prefs.rawTotalLength = int64(len(raw))
-		prefs.rawIncomplete = true
-		prefs.rawCaptureStatus = "captured"
 		return prefs
 	}
 
@@ -771,27 +741,6 @@ func (prefs *notificationPrefsData) addDiagnostic(info profileInfo, diag *notifi
 	}
 	log.Debug().Str("path", prefs.path).Msg("chrome_notifications: Preferences subtree has unexpected JSON type; emitting diagnostic")
 	prefs.diagnostics = append(prefs.diagnostics, *diag)
-}
-
-func readDiagnosticPrefix(f *os.File, path, profile string) ([]byte, string, string) {
-	prefix := make([]byte, maxPrefsFileSize)
-	n, err := io.ReadFull(f, prefix)
-	switch {
-	case err == nil:
-		return prefix, "captured", ""
-	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-		return bytes.Clone(prefix[:n]), "short_read", err.Error()
-	default:
-		log.Debug().Str("path", path).Err(err).Msg("chrome_notifications: failed to read Preferences diagnostic prefix")
-		return bytes.Clone(prefix[:n]), "read_failed", err.Error()
-	}
-}
-
-func clonePrefix(raw []byte, maxLen int) []byte {
-	if len(raw) > maxLen {
-		raw = raw[:maxLen]
-	}
-	return bytes.Clone(raw)
 }
 
 func notificationProfileMetadata(prefs map[string]any) (displayName, email, gaiaID string) {
@@ -1384,7 +1333,7 @@ func streamProfileNotifications(
 			eventTime = prefs.mtime
 			eventTimeDesc = "preferences file mtime"
 		}
-		data := permissionData(origin, entry, prefs.interactions, micros, eventTime)
+		data := permissionData(origin, entry, prefs.interactions, micros)
 		addModifiedIssue(data, lastModifiedIssue)
 		addIntegrityIssues(data, prefs.integrityIssues)
 
@@ -1427,11 +1376,9 @@ func streamProfileNotifications(
 		// Parse micros once; use the result for both event_time and the last_modified field.
 
 		micros, eventTime, lastModifiedIssue := parseMicrosIssue(entry["last_modified"])
+		eventTimeDesc := "notification interaction last modified"
 		if eventTime.IsZero() {
 			eventTime = prefs.mtime
-		}
-		eventTimeDesc := "notification interaction last modified"
-		if micros == 0 {
 			eventTimeDesc = "preferences file mtime"
 		}
 		data := map[string]any{
@@ -1445,10 +1392,7 @@ func streamProfileNotifications(
 		}
 		addInteractionIssue(data, interactionSettingIssue(entry))
 		if micros != 0 {
-			data["last_modified"] = map[string]any{
-				"value":     micros,
-				"formatted": eventTime.Format(time.RFC3339Nano),
-			}
+			data["last_modified"] = chromeTimeObject(micros, micros)
 		}
 		addModifiedIssue(data, lastModifiedIssue)
 		addIntegrityIssues(data, prefs.integrityIssues)
@@ -1479,9 +1423,6 @@ func prefStatusRecord(rb recordBuilder, info profileInfo, prefs *notificationPre
 		"error":       prefs.errorMessage,
 	}
 	data["file"] = prefs.fileObject()
-	if prefs.status == "size_limit_exceeded" {
-		data["max_size_bytes"] = int64(maxPrefsFileSize)
-	}
 	if hasRawPreferences(prefs) {
 		data["raw_preferences"] = formatRawPreferences(prefs)
 		if prefs.rawCaptureStatus != "" {
@@ -1505,13 +1446,10 @@ func (prefs *notificationPrefsData) fileObject() map[string]any {
 }
 
 // prefsFailureFields returns the descriptive keys of a Preferences file
-// that failed: the status, file (the file object), the size limit for a
-// file above it and the integrity issues.
+// that failed: the status, file (the file object) and the integrity
+// issues.
 func prefsFailureFields(prefs *notificationPrefsData) map[string]any {
 	fields := map[string]any{"status": prefs.status, "file": prefs.fileObject()}
-	if prefs.status == "size_limit_exceeded" {
-		fields["max_size_bytes"] = int64(maxPrefsFileSize)
-	}
 	if len(prefs.integrityIssues) > 0 {
 		fields["integrity_issues"] = prefs.integrityIssues
 	}
@@ -2550,8 +2488,8 @@ func (f *recordFormatter) parseNotificationValue(value []byte) parsedNotificatio
 		case 9:
 			if v, ok := protoInt64(data, wireType); ok {
 				parsed.fields["creation_time"] = chromeMicrosField(v)
-				if v > 0 && parsed.eventTime.IsZero() {
-					parsed.eventTime = chromeTimeToUTC(v)
+				if t, ok := chromeTime(v); v > 0 && ok && parsed.eventTime.IsZero() {
+					parsed.eventTime = t
 					parsed.eventTimeDesc = "platform notification creation time"
 				} else if v <= 0 {
 					parsed.fields["creation_time_parse_status"] = "non_positive"
@@ -2746,10 +2684,10 @@ func parseNotificationData(data []byte, parsed *parsedNotificationValue) {
 		case 12:
 			if v, ok := protoInt64(fieldData, wireType); ok {
 				parsed.fields["timestamp"] = chromeMicrosField(v)
-				if v > 0 {
-					parsed.eventTime = chromeTimeToUTC(v)
+				if t, ok := chromeTime(v); v > 0 && ok {
+					parsed.eventTime = t
 					parsed.eventTimeDesc = "platform notification timestamp"
-				} else {
+				} else if v <= 0 {
 					parsed.fields["timestamp_parse_status"] = "non_positive"
 				}
 			} else {
@@ -3123,11 +3061,10 @@ func protoInt64List(data []byte, wireType int, maxValues int) ([]int64, bool, bo
 }
 
 func chromeMicrosField(micros int64) map[string]any {
-	field := map[string]any{"value": micros}
 	if micros > 0 {
-		field["formatted"] = chromeTimeToUTC(micros).Format(time.RFC3339Nano)
+		return chromeTimeObject(micros, micros)
 	}
-	return field
+	return map[string]any{"value": micros}
 }
 
 func (f *recordFormatter) unknownProtoField(scope string, fieldNum, wireType int, data []byte) map[string]any {
@@ -3237,11 +3174,9 @@ func platformPermissionBlock(origin string, prefs notificationPrefsData) map[str
 			block["setting"] = map[string]any{"value": settingVal, "name": settingName}
 		}
 		addSettingIssue(block, notificationSettingIssue(perm))
-		micros, t, lastModifiedIssue := parseMicrosIssue(perm["last_modified"])
+		micros, _, lastModifiedIssue := parseMicrosIssue(perm["last_modified"])
 		if micros != 0 {
-			block["last_modified"] = map[string]any{
-				"value": micros, "formatted": t.Format(time.RFC3339Nano),
-			}
+			block["last_modified"] = chromeTimeObject(micros, micros)
 		}
 		addModifiedIssue(block, lastModifiedIssue)
 	}
@@ -3263,7 +3198,7 @@ func platformPermissionBlock(origin string, prefs notificationPrefsData) map[str
 }
 
 // permissionData constructs the record data for a notification permission entry.
-func permissionData(origin string, entry map[string]any, interactions map[string]any, micros int64, modified time.Time) map[string]any {
+func permissionData(origin string, entry map[string]any, interactions map[string]any, micros int64) map[string]any {
 	data := map[string]any{
 		"source":      "preferences",
 		"record_kind": "permission",
@@ -3283,10 +3218,7 @@ func permissionData(origin string, entry map[string]any, interactions map[string
 	addSettingIssue(data, notificationSettingIssue(entry))
 
 	if micros != 0 {
-		data["last_modified"] = map[string]any{
-			"value":     micros,
-			"formatted": modified.Format(time.RFC3339Nano),
-		}
+		data["last_modified"] = chromeTimeObject(micros, micros)
 	}
 
 	if interactionRaw, ok := interactions[origin]; ok {
@@ -3350,7 +3282,7 @@ func parseMicrosIssue(raw any) (int64, time.Time, map[string]any) {
 		if micros <= 0 {
 			return 0, time.Time{}, microsParseIssue("non_positive", raw, nil, nil)
 		}
-		return micros, chromeTimeToUTC(micros), issue
+		return chromeMicrosTime(raw, micros, issue)
 	case int64:
 		// json.Unmarshal never produces int64, but allow it for callers that
 		// pass a pre-converted value (e.g. from tests or other non-JSON sources).
@@ -3363,7 +3295,19 @@ func parseMicrosIssue(raw any) (int64, time.Time, map[string]any) {
 	if micros <= 0 {
 		return 0, time.Time{}, microsParseIssue("non_positive", raw, nil, nil)
 	}
-	return micros, chromeTimeToUTC(micros), nil
+	return chromeMicrosTime(raw, micros, nil)
+}
+
+// chromeMicrosTime returns micros and its time. A time outside the years
+// 0-9999 has a zero time and the out_of_range issue, so the caller uses the
+// fallback event time.
+func chromeMicrosTime(raw any, micros int64, issue map[string]any) (int64, time.Time, map[string]any) {
+	t, ok := chromeTime(micros)
+	if !ok {
+		log.Debug().Int64("micros", micros).Msg("chrome_notifications: last_modified is outside the years 0-9999; falling back for event_time")
+		return micros, time.Time{}, microsParseIssue("out_of_range", raw, nil, nil)
+	}
+	return micros, t, issue
 }
 
 func microsParseIssue(status string, raw any, err error, extra map[string]any) map[string]any {

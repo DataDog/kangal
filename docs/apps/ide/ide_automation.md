@@ -4,7 +4,7 @@
 **Evidence type**: Shared filesystem candidates + JSON/JSONC files<br>
 **Default paths**: User home directories, with bounded IDE-interest pruning<br>
 **Source code**: `internal/modules/apps/ide/ide_automation.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -47,7 +47,6 @@ This module adds:
 - `non_regular_emitted`: records for entries that are not regular files.
 - `read_errors`: candidates with an open, initial stat, pre-read identity, read or close failure.
 - `content_unparsed_count`: candidates that are not valid JSON or JSONC. The raw content is in `content_raw`, so this count does not make the status partial.
-- `truncated_files_skipped`: files larger than the 8 MiB retained prefix. The content after the prefix is not in the output.
 - `integrity_errors`: identity and read-length issues of all candidates.
 
 A candidate record with `evidence_partial: true` makes the status partial. A symlink record has `evidence_partial: true` because the module does not follow the link. Thus a matching symlink makes the status partial, although the walker `symlinks_excluded` counter alone does not.
@@ -59,11 +58,10 @@ The module processes each candidate inline. For a regular file, it:
 1. opens the path read-only with `O_NOFOLLOW`;
 2. compares the available fields in its stable comparison set with the open
    file descriptor;
-3. reads through a 64 KiB buffer and computes SHA-1 across the complete stream;
-4. retains at most the first 8 MiB for output and parsing; and
-5. checks the open descriptor identity again after the read.
+3. reads the whole file through a 64 KiB buffer and computes its SHA-1; and
+4. checks the open descriptor identity again after the read.
 
-Steps 2 and 5 are integrity checks. They detect a file that changed or was
+Steps 2 and 4 are integrity checks. They detect a file that changed or was
 replaced between discovery, open, and read. The shared walker does not perform
 these checks because the module owns the content read and its meaning.
 
@@ -75,15 +73,10 @@ It uses the open descriptor for `data.file`. It does not replace values in
 `filesystem_observation`. If device or inode
 is not available, it emits a metadata-only placeholder.
 
-For a file of 8 MiB or less, the module first parses standard JSON. If that
-fails, it parses JSONC comments and trailing commas. `content_raw` always keeps
-the original retained text, including for valid JSON and JSONC. A successful
-JSONC parse sets `content_format` to `jsonc`.
-
-For a file larger than 8 MiB, the module still reads the complete stream and
-computes its whole-file SHA-1. It emits the retained prefix, exact bytes read,
-original length, and truncation fields. It does not parse the incomplete JSON
-prefix.
+The module first parses standard JSON. If that fails, it parses JSONC
+comments and trailing commas. `content_raw` always keeps the original text,
+including for valid JSON and JSONC. A successful JSONC parse sets
+`content_format` to `jsonc`.
 
 Observation, symlink, non-regular, open, read, close, and integrity failures
 emit evidence records. They do not silently remove a discovered candidate.
@@ -236,7 +229,15 @@ Exact bytes read from the open file descriptor.
 
 **Source:** Derived from file processing
 
-Original content that Kangal keeps. Kangal includes this field for valid JSON, JSONC, and malformed content.
+Original content that Kangal keeps. Kangal includes this field for valid JSON, JSONC, and malformed content. JSON output changes bytes that are not valid UTF-8 to U+FFFD. Then `content_raw_base64` keeps the exact bytes.
+
+### `data.content_raw_base64`
+
+**Source:** Exact bytes read from the open file descriptor
+
+**Conditional:** only when the bytes are not valid UTF-8
+
+The bytes of `content_raw`, unchanged, as standard base64.
 
 ### `data.content`
 
@@ -265,30 +266,6 @@ These formats are separate contracts. This module does not collect all hooks fro
 **Source:** Derived from file processing
 
 Standard JSON parse error when neither JSON nor JSONC parsing succeeds.
-
-### `data.content_truncated`
-
-**Source:** Derived from file processing
-
-`true` when the full file is larger than the 8 MiB prefix that Kangal keeps.
-
-### `data.content_retained_length`
-
-**Source:** Derived from file processing
-
-Bytes kept in `content_raw` for a truncated file.
-
-### `data.content_original_length`
-
-**Source:** Derived from file processing
-
-Exact full stream length for a truncated file.
-
-### `data.content_parse_skipped`
-
-**Source:** Derived from file processing
-
-Reason parsing did not run on a truncated prefix.
 
 ### `data`
 

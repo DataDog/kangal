@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,10 +23,6 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/safefile"
 )
-
-// firewallReadAll is the read limit of a file. The module sets no byte cap on
-// evidence (DEC-10). The writer splits a large record into chunks.
-const firewallReadAll int64 = math.MaxInt64 - 1
 
 var errFirewallSymlinkAncestor = errors.New("an ancestor is a symbolic link, and Kangal does not follow it")
 
@@ -152,7 +147,7 @@ func readFirewallEntry(dir *os.File, name string) firewallRead {
 		}
 		return firewallRead{state: firewallReadSymlink, info: baseline, source: collection.FileSourceFstatat, target: target}
 	case baseline.Mode().IsRegular():
-		raw, info, err := safefile.ReadRegularAt(dir, name, baseline, firewallReadAll)
+		raw, info, err := safefile.ReadAllAt(dir, name, baseline)
 		if err != nil {
 			return firewallRead{state: firewallReadFailed, info: baseline, source: collection.FileSourceFstatat, stage: "read", err: err}
 		}
