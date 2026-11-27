@@ -232,79 +232,15 @@ func assertClassification(t *testing.T, data map[string]any, evidenceScope, conn
 	}
 }
 
-func assertRawPreview(t *testing.T, data map[string]any, prefix string, raw []byte) {
+// assertWholeRaw checks that a source_evidence record keeps raw whole and is
+// not partial.
+func assertWholeRaw(t *testing.T, data map[string]any, raw []byte) {
 	t.Helper()
-	if got := data[prefix+"_length"]; got != len(raw) {
-		t.Fatalf("%s_length = %v, want %d", prefix, got, len(raw))
+	if data["raw_length"] != len(raw) || data["raw_sha1"] != sha1Hex(raw) || data["raw_b64"] != base64.StdEncoding.EncodeToString(raw) {
+		t.Fatalf("raw_length/raw_sha1/raw_b64 do not keep the whole raw of %d bytes", len(raw))
 	}
-	if got := data[prefix+"_sha1"]; got != sha1Hex(raw) {
-		t.Fatalf("%s_sha1 = %v, want %s", prefix, got, sha1Hex(raw))
-	}
-	if len(raw) <= maxInlineErrorRawBytes {
-		if got := data[prefix+"_b64"]; got != base64.StdEncoding.EncodeToString(raw) {
-			t.Fatalf("%s_b64 = %v, want exact raw base64", prefix, got)
-		}
-		return
-	}
-	preview := raw[:maxInlineErrorRawBytes]
-	if got := data[prefix+"_preview_b64"]; got != base64.StdEncoding.EncodeToString(preview) {
-		t.Fatalf("%s_preview_b64 mismatch", prefix)
-	}
-	if got := data[prefix+"_preview_length"]; got != len(preview) {
-		t.Fatalf("%s_preview_length = %v, want %d", prefix, got, len(preview))
-	}
-	if data[prefix+"_preview_truncated"] != true && data[prefix+"_inline_truncated"] != true {
-		t.Fatalf("%s preview truncation marker missing: %v", prefix, data)
-	}
-}
-
-func assertJSONPreview(t *testing.T, data map[string]any, prefix string, value any) {
-	t.Helper()
-	raw, err := json.Marshal(value)
-	if err != nil {
-		t.Fatalf("json.Marshal preview value: %v", err)
-	}
-	if got := data[prefix+"_length"]; got != len(raw) {
-		t.Fatalf("%s_length = %v, want %d", prefix, got, len(raw))
-	}
-	if got := data[prefix+"_sha1"]; got != sha1Hex(raw) {
-		t.Fatalf("%s_sha1 = %v, want %s", prefix, got, sha1Hex(raw))
-	}
-	previewLen := len(raw)
-	if previewLen > maxInlineErrorRawBytes {
-		previewLen = maxInlineErrorRawBytes
-	}
-	if got := data[prefix+"_preview_b64"]; got != base64.StdEncoding.EncodeToString(raw[:previewLen]) {
-		t.Fatalf("%s_preview_b64 mismatch", prefix)
-	}
-	if got := data[prefix+"_preview_length"]; got != previewLen {
-		t.Fatalf("%s_preview_length = %v, want %d", prefix, got, previewLen)
-	}
-	if len(raw) > previewLen && data[prefix+"_preview_truncated"] != true {
-		t.Fatalf("%s_preview_truncated missing: %v", prefix, data)
-	}
-}
-
-func assertFilePrefixPreview(t *testing.T, data map[string]any, prefix string, raw []byte) {
-	t.Helper()
-	if got := data[prefix+"_length"]; got != int64(len(raw)) {
-		t.Fatalf("%s_length = %v, want %d", prefix, got, len(raw))
-	}
-	preview := raw
-	if len(preview) > maxInlineErrorRawBytes {
-		preview = preview[:maxInlineErrorRawBytes]
-	}
-	if got := data[prefix+"_preview_sha1"]; got != sha1Hex(preview) {
-		t.Fatalf("%s_preview_sha1 = %v, want %s", prefix, got, sha1Hex(preview))
-	}
-	if got := data[prefix+"_preview_b64"]; got != base64.StdEncoding.EncodeToString(preview) {
-		t.Fatalf("%s_preview_b64 mismatch", prefix)
-	}
-	if got := data[prefix+"_preview_length"]; got != len(preview) {
-		t.Fatalf("%s_preview_length = %v, want %d", prefix, got, len(preview))
-	}
-	if len(raw) > len(preview) && data[prefix+"_preview_truncated"] != true {
-		t.Fatalf("%s_preview_truncated missing: %v", prefix, data)
+	if data["evidence_partial"] != nil {
+		t.Fatalf("evidence_partial = %v, want absent", data["evidence_partial"])
 	}
 }
 
@@ -459,7 +395,6 @@ func TestConnectedDevicesCollect(t *testing.T) {
 		"events_returned_count":       0,
 		"malformed_emitted":           0,
 		"malformed_truncated_skipped": 0,
-		"encode_errors":               0,
 	} {
 		if got := status[0].Data[k]; got != want {
 			t.Errorf("status %s = %v, want %d", k, got, want)
@@ -741,11 +676,17 @@ func TestConnectedDevicesMalformedEntry(t *testing.T) {
 	}
 }
 
-func TestConnectedDevicesMalformedEntryOversizedRawIsBounded(t *testing.T) {
+// largeTestValueBytes is larger than one output record line, so the writer
+// splits a record that holds a value of this size.
+const largeTestValueBytes = 1 << 20
+
+// A malformed entry keeps its whole raw value, however large, and is not
+// partial: the writer splits the record.
+func TestConnectedDevicesMalformedEntryLargeRawIsWhole(t *testing.T) {
 	var recs []types.Record
 	stats := cdTestStats(&recs)
-	raw := map[string]any{"oversized": strings.Repeat("A", maxRecordEncodedBytes)}
-	err := (connectedDevicesModule{}).malformed("test source", "display.large", raw, time.Now().UTC(), stats, func(r types.Record) error {
+	huge := strings.Repeat("A", largeTestValueBytes)
+	err := (connectedDevicesModule{}).malformed("test source", "display.large", map[string]any{"oversized": huge}, time.Now().UTC(), stats, func(r types.Record) error {
 		recs = append(recs, r)
 		return nil
 	})
@@ -755,24 +696,12 @@ func TestConnectedDevicesMalformedEntryOversizedRawIsBounded(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("records = %d, want 1", len(recs))
 	}
-	data := recs[0].Data
-	if data["raw"] != nil {
-		t.Fatal("oversized malformed_entry should not retain full raw value")
+	raw, _ := recs[0].Data["raw"].(map[string]any)
+	if raw["oversized"] != huge || recs[0].Data["evidence_partial"] != nil {
+		t.Fatalf("malformed_entry raw kept whole/evidence_partial = %v/%v, want true/absent", raw["oversized"] == huge, recs[0].Data["evidence_partial"])
 	}
-	for _, key := range []string{"raw_length", "raw_sha1", "raw_preview_b64", "raw_preview_length", "record_original_bytes"} {
-		if data[key] == nil {
-			t.Fatalf("bounded malformed_entry missing %s: %v", key, data)
-		}
-	}
-	if data["raw_truncated"] != true || data["raw_preview_truncated"] != true || data["evidence_partial"] != true {
-		t.Fatalf("bounded malformed_entry truncation fields missing: %v", data)
-	}
-	encoded, err := recs[0].JSONLine()
-	if err != nil {
-		t.Fatalf("JSONLine: %v", err)
-	}
-	if len(encoded) > maxRecordEncodedBytes {
-		t.Fatalf("bounded malformed_entry encoded to %d bytes, above %d", len(encoded), maxRecordEncodedBytes)
+	if stats.malformedEmitted != 1 || stats.malformedTruncated != 0 {
+		t.Fatalf("malformedEmitted/malformedTruncated = %d/%d, want 1/0", stats.malformedEmitted, stats.malformedTruncated)
 	}
 }
 
@@ -1195,7 +1124,8 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 		},
 	}
 
-	err := m.emitDisplayHistory(at, at, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), root, stats, func(r types.Record) error {
+	mtime := at.Add(-time.Hour)
+	err := m.emitDisplayHistory(at, mtime, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), root, stats, func(r types.Record) error {
 		recs = append(recs, r)
 		return nil
 	})
@@ -1206,6 +1136,9 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 	for _, rec := range cdRecordsByKind(recs, "malformed_entry") {
 		contexts[fmt.Sprint(rec.Data["context"])] = true
 		assertClassification(t, rec.Data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
+		if !rec.Collected.Equal(at) || !rec.EventTime.Equal(at) {
+			t.Errorf("malformed_entry collected/event_time = %v/%v, want collection time %v", rec.Collected, rec.EventTime, at)
+		}
 	}
 	for _, want := range []string{
 		"display_history.DisplayUUIDMappings_v3.UsedUUIDs",
@@ -1228,42 +1161,35 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 	}
 }
 
-func TestConnectedDevicesDisplayHistoryOversizeRecordIsBounded(t *testing.T) {
+// A large display-history record is emitted whole, with the source mtime, and
+// is not partial: the writer splits the record.
+func TestConnectedDevicesDisplayHistoryLargeRecordIsWhole(t *testing.T) {
 	var recs []types.Record
 	stats := cdTestStats(&recs)
 	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
 	mtime := time.Date(2026, 7, 2, 14, 0, 0, 0, time.UTC)
-	err := (connectedDevicesModule{}).emitSizedHistoryRecord(at, mtime, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), map[string]any{
+	huge := strings.Repeat("A", largeTestValueBytes)
+	err := (connectedDevicesModule{}).emitHistoryRecord(at, mtime, "/tmp/display-history.plist", map[string]any{
 		"record_kind": "display_history_config",
-		"oversized":   strings.Repeat("A", maxRecordEncodedBytes),
+		"oversized":   huge,
 	}, stats, func(r types.Record) error {
 		recs = append(recs, r)
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("emitSizedHistoryRecord: %v", err)
+		t.Fatalf("emitHistoryRecord: %v", err)
 	}
 	if len(recs) != 1 || recs[0].Data["record_kind"] != "display_history_config" {
-		t.Fatalf("expected one bounded display_history_config, got %v", recs)
+		t.Fatalf("expected one display_history_config, got %d records", len(recs))
 	}
 	if !recs[0].EventTime.Equal(mtime) {
-		t.Fatalf("bounded history record event_time = %v, want source mtime %v", recs[0].EventTime, mtime)
+		t.Fatalf("history record event_time = %v, want source mtime %v", recs[0].EventTime, mtime)
 	}
-	if recs[0].Data["oversized"] != nil {
-		t.Fatalf("bounded history record should not retain full oversized field: %v", recs[0].Data)
+	if recs[0].Data["oversized"] != huge || recs[0].Data["evidence_partial"] != nil {
+		t.Fatalf("history record value kept whole/evidence_partial = %v/%v, want true/absent", recs[0].Data["oversized"] == huge, recs[0].Data["evidence_partial"])
 	}
-	for _, key := range []string{"oversized_length", "oversized_sha1", "oversized_preview_b64", "oversized_preview_length", "record_original_bytes"} {
-		if recs[0].Data[key] == nil {
-			t.Fatalf("bounded history record missing %s: %v", key, recs[0].Data)
-		}
-	}
-	if recs[0].Data["oversized_truncated"] != true || recs[0].Data["evidence_partial"] != true {
-		t.Fatalf("bounded history record missing truncation marker: %v", recs[0].Data)
-	}
-	if encoded, err := recs[0].JSONLine(); err != nil {
-		t.Fatalf("JSONLine: %v", err)
-	} else if len(encoded) > maxRecordEncodedBytes {
-		t.Fatalf("bounded history record encoded to %d bytes, above %d", len(encoded), maxRecordEncodedBytes)
+	if stats.displayHistory != 1 {
+		t.Fatalf("displayHistory = %d, want 1", stats.displayHistory)
 	}
 }
 
@@ -1338,12 +1264,11 @@ func TestConnectedDevicesDisplayHistoryRejectsNonRegularPath(t *testing.T) {
 	}
 }
 
-func TestConnectedDevicesDisplayHistoryLargeInvalidSourcePreservesRawPreview(t *testing.T) {
+func TestConnectedDevicesDisplayHistoryLargeInvalidSourceKeepsWholeRaw(t *testing.T) {
 	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
 
-	const largeDisplayHistoryFixtureBytes = 8<<20 + 1
 	path := filepath.Join(t.TempDir(), "com.apple.windowserver.displays.plist")
-	if err := os.WriteFile(path, bytes.Repeat([]byte("A"), largeDisplayHistoryFixtureBytes), 0o600); err != nil {
+	if err := os.WriteFile(path, bytes.Repeat([]byte("A"), largeTestValueBytes), 0o600); err != nil {
 		t.Fatalf("write oversized plist: %v", err)
 	}
 	mtime := time.Date(2026, 7, 2, 14, 0, 0, 0, time.UTC)
@@ -1364,14 +1289,14 @@ func TestConnectedDevicesDisplayHistoryLargeInvalidSourcePreservesRawPreview(t *
 	}
 	if rec, ok := cdSourceEvidence(recs, path); ok {
 		if rec.EventTime.Before(at) || rec.EventTime.Equal(mtime) {
-			t.Fatalf("oversized source source_evidence event_time = %v, want collection time", rec.EventTime)
+			t.Fatalf("large source source_evidence event_time = %v, want collection time", rec.EventTime)
 		}
 		file, _ := rec.Data["file"].(map[string]any)
 		assertSystemFileObjectKeys(t, "source_evidence file", file)
 		if file["modified_time"] != mtime.Format(time.RFC3339Nano) || file["source"] != "fstat" {
 			t.Fatalf("file = %v, want the fstat object with modified_time %s", file, mtime.Format(time.RFC3339Nano))
 		}
-		if file["logical_size"] != int64(largeDisplayHistoryFixtureBytes) {
+		if file["logical_size"] != int64(largeTestValueBytes) {
 			t.Fatalf("large source metadata missing: %v", rec.Data)
 		}
 		for _, key := range []string{"source_mtime", "source_file_bytes"} {
@@ -1379,63 +1304,54 @@ func TestConnectedDevicesDisplayHistoryLargeInvalidSourcePreservesRawPreview(t *
 				t.Errorf("%s = %v, want the value only in file", key, value)
 			}
 		}
-		assertFilePrefixPreview(t, rec.Data, "raw", bytes.Repeat([]byte("A"), largeDisplayHistoryFixtureBytes))
-		if rec.Data["evidence_partial"] != true {
-			t.Fatalf("source_evidence with a cut raw prefix: evidence_partial = %v, want true", rec.Data["evidence_partial"])
-		}
+		assertWholeRaw(t, rec.Data, bytes.Repeat([]byte("A"), largeTestValueBytes))
 		return
 	}
 	t.Fatalf("expected source_evidence for large invalid display-history source, got %v", cdRecordsByKind(recs, "source_evidence"))
 }
 
-func TestConnectedDevicesDisplayHistoryOversizedSourceIsCappedBeforeDecode(t *testing.T) {
+// A display-history read that fails partway keeps the bytes read so far
+// and marks the record evidence_partial.
+func TestConnectedDevicesDisplayHistoryPartialReadIsPartial(t *testing.T) {
 	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
-
 	path := filepath.Join(t.TempDir(), "com.apple.windowserver.displays.plist")
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.WriteString("bplist00"); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Truncate(maxDisplayHistoryBytes + 1); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
+	if err := os.WriteFile(path, []byte("partial plist bytes and more"), 0o600); err != nil {
+		t.Fatalf("write plist: %v", err)
 	}
 	m.displayHistoryPaths = func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int) {
 		return []string{path}, nil, nil, 0
+	}
+	old := displayHistoryReadAll
+	t.Cleanup(func() { displayHistoryReadAll = old })
+	displayHistoryReadAll = func(r io.Reader) ([]byte, error) {
+		buf := make([]byte, len("partial plist bytes"))
+		n, _ := io.ReadFull(r, buf)
+		return buf[:n], errors.New("read failed")
 	}
 
 	recs, err := collectConnectedDevices(t, t.Context(), m)
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
+	rec, ok := cdSourceEvidence(recs, path)
+	if !ok {
+		t.Fatalf("expected source_evidence for %s, got %v", path, cdRecordsByKind(recs, "source_evidence"))
+	}
+	if rec.Data["stage"] != "read" || rec.Data["evidence_partial"] != true {
+		t.Fatalf("stage/evidence_partial = %v/%v, want read/true", rec.Data["stage"], rec.Data["evidence_partial"])
+	}
+	if want := []byte("partial plist bytes"); rec.Data["raw_length"] != len(want) || rec.Data["raw_b64"] != base64.StdEncoding.EncodeToString(want) {
+		t.Fatalf("raw_length/raw_b64 = %v/%v, want the %d bytes read", rec.Data["raw_length"], rec.Data["raw_b64"], len(want))
+	}
 	if !cdHasSourceFailure(recs, path) {
-		t.Fatalf("expected collection_error for oversized display-history source, got %v", cdRecordsByKind(recs, "collection_error"))
+		t.Fatalf("expected collection_error for %s", path)
 	}
-	if rec, ok := cdSourceEvidence(recs, path); ok {
-		file, _ := rec.Data["file"].(map[string]any)
-		if file["logical_size"] != int64(maxDisplayHistoryBytes+1) || rec.Data["source_file_read_cap"] != maxDisplayHistoryBytes {
-			t.Fatalf("oversized source metadata missing: %v", rec.Data)
-		}
-		issues, ok := rec.Data["integrity_issues"].([]string)
-		if !ok || !slices.Contains(issues, "source_exceeds_size_cap") {
-			t.Fatalf("integrity_issues = %T %v, want source_exceeds_size_cap", rec.Data["integrity_issues"], rec.Data["integrity_issues"])
-		}
-		if rec.Data["raw_preview_b64"] == nil || rec.Data["raw_preview_length"] == nil || rec.Data["raw_preview_sha1"] == nil {
-			t.Fatalf("oversized source should include bounded raw prefix metadata: %v", rec.Data)
-		}
-		return
+	if status := cdStatus(t, recs); status.Data["partial"] != true {
+		t.Fatalf("status partial = %v, want true", status.Data["partial"])
 	}
-	t.Fatalf("expected source_evidence for oversized display-history source, got %v", cdRecordsByKind(recs, "source_evidence"))
 }
 
-func TestConnectedDevicesDisplayHistoryReadErrorPreservesRawPrefix(t *testing.T) {
+func TestConnectedDevicesSourceFailureKeepsRaw(t *testing.T) {
 	var recs []types.Record
 	stats := cdTestStats(&recs)
 	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
@@ -1454,14 +1370,14 @@ func TestConnectedDevicesDisplayHistoryReadErrorPreservesRawPrefix(t *testing.T)
 		t.Fatalf("records = %v, want source_evidence then collection_error", recs)
 	}
 	data := recs[0].Data
-	assertRawPreview(t, data, "raw", raw)
+	assertWholeRaw(t, data, raw)
 	if recs[1].Data["error"] != "read: read failed" || recs[1].Data["source"] != "/tmp/display-history.plist" {
 		t.Fatalf("collection_error = %v", recs[1].Data)
 	}
 }
 
 func TestDisplayHistoryMissingByHostDirIsExpected(t *testing.T) {
-	_, err := readDisplayHistoryDirNoFollow(t.Context(), filepath.Join(t.TempDir(), "missing", "ByHost"), maxDisplayHistoryDirNames)
+	_, err := readDisplayHistoryDirNoFollow(t.Context(), filepath.Join(t.TempDir(), "missing", "ByHost"))
 	if !os.IsNotExist(err) {
 		t.Fatalf("readDisplayHistoryDirNoFollow missing dir error = %v, want os.IsNotExist", err)
 	}
@@ -1474,32 +1390,15 @@ func TestDisplayHistoryByHostSymlinkDirIsRejected(t *testing.T) {
 	if err := os.Symlink(realDir, linkPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readDisplayHistoryDirNoFollow(t.Context(), linkPath, maxDisplayHistoryDirNames); err == nil {
+	if _, err := readDisplayHistoryDirNoFollow(t.Context(), linkPath); err == nil {
 		t.Fatal("readDisplayHistoryDirNoFollow should reject symlinked ByHost directory")
-	}
-}
-
-func TestDisplayHistoryByHostDirCapsAndReturnsPartialNames(t *testing.T) {
-	dir := t.TempDir()
-	for i := range 3 {
-		name := fmt.Sprintf("com.apple.windowserver.displays.%d.plist", i)
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	names, err := readDisplayHistoryDirNoFollow(t.Context(), dir, 2)
-	if err == nil {
-		t.Fatal("expected cap error")
-	}
-	if len(names) != 2 {
-		t.Fatalf("names = %d, want partial capped names", len(names))
 	}
 }
 
 func TestDisplayHistoryByHostDirHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	names, err := readDisplayHistoryDirNoFollow(ctx, t.TempDir(), maxDisplayHistoryDirNames)
+	names, err := readDisplayHistoryDirNoFollow(ctx, t.TempDir())
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("readDisplayHistoryDirNoFollow canceled err = %v, want context.Canceled", err)
 	}
@@ -1696,10 +1595,11 @@ func TestConnectedDevicesDeviceLogFailureIsIsolated(t *testing.T) {
 	}
 }
 
-// TestConnectedDevicesUSBSplit: an oversized USB record splits its heavy subtrees
-// into linked records instead of deleting them.
-func TestConnectedDevicesUSBSplit(t *testing.T) {
-	large := strings.Repeat("A", maxRecordEncodedBytes/2)
+// An oversized usb_device is emitted whole: one record keeps every field in
+// device_fields, with no linked records and no evidence_partial. The writer
+// splits the record.
+func TestConnectedDevicesOversizedUSBDeviceIsEmittedWhole(t *testing.T) {
+	large := strings.Repeat("A", largeTestValueBytes)
 	fixture := `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><array><dict>
 	<key>IORegistryEntryName</key><string>Fat Hub</string>
@@ -1720,132 +1620,7 @@ func TestConnectedDevicesUSBSplit(t *testing.T) {
 		<dict><key>RawData</key><string>` + large + `</string></dict>
 	</array>
 	<key>IOCFPlugInTypes</key><string>` + large + `</string>
-</dict></array></plist>`
-	m := stubConnectedDevices(t, cdFixtures, errors.New("skip sp misses"), []byte(fixture), nil)
-
-	recs, err := collectConnectedDevices(t, t.Context(), m)
-	if err != nil {
-		t.Fatalf("collect: %v", err)
-	}
-	dev := cdRecordsByKind(recs, "usb_device")
-	if len(dev) != 1 || dev[0].Data["device_fields_split"] != true {
-		t.Fatalf("expected 1 usb_device with device_fields_split, got %d / %v", len(dev), dev)
-	}
-	if got := dev[0].Data["interface_count"]; got != 2 {
-		t.Fatalf("split usb_device interface_count = %v, want 2", got)
-	}
-	classes, ok := dev[0].Data["interface_classes"].([]map[string]any)
-	if !ok || len(classes) != 2 || classes[0]["class"] != "3" || classes[1]["class"] != "8" {
-		t.Fatalf("split usb_device interface_classes = %T %v, want two summaries", dev[0].Data["interface_classes"], dev[0].Data["interface_classes"])
-	}
-	children := cdRecordsByKind(recs, "usb_device_children")
-	if len(children) != 1 {
-		t.Fatalf("expected 1 usb_device_children linked record, got %d", len(children))
-	}
-	assertClassification(t, children[0].Data, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
-	if children[0].Data["parent"] == nil {
-		t.Error("linked usb_device_children record missing parent identity")
-	}
-	// Evidence retained, not deleted: the child subtree must be present somewhere.
-	if _, ok := children[0].Data["IORegistryEntryChildren"]; !ok {
-		t.Error("IORegistryEntryChildren subtree should be retained in the linked record")
-	}
-	if _, ok := children[0].Data["interface_count"]; ok {
-		t.Error("usb_device_children should not duplicate the promoted interface_count")
-	}
-	plugins := cdRecordsByKind(recs, "usb_device_plugins")
-	if len(plugins) != 1 {
-		t.Fatalf("expected 1 usb_device_plugins linked record, got %d", len(plugins))
-	}
-	assertClassification(t, plugins[0].Data, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
-	if plugins[0].Data["parent"] == nil {
-		t.Error("linked usb_device_plugins record missing parent identity")
-	}
-	if _, ok := plugins[0].Data["IOCFPlugInTypes"]; !ok {
-		t.Error("IOCFPlugInTypes subtree should be retained in the linked record")
-	}
-	if encoded, err := plugins[0].JSONLine(); err != nil {
-		t.Fatalf("encode usb_device_plugins: %v", err)
-	} else if len(encoded) > maxRecordEncodedBytes {
-		t.Fatalf("usb_device_plugins record = %d bytes, above cap %d", len(encoded), maxRecordEncodedBytes)
-	}
-}
-
-func TestConnectedDevicesUSBLinkedSplitOverCapTruncates(t *testing.T) {
-	huge := strings.Repeat("A", maxRecordEncodedBytes+2048)
-	fixture := `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><array><dict>
-	<key>IORegistryEntryName</key><string>Fat Hub</string>
-	<key>IORegistryEntryChildren</key><string>` + huge + `</string>
-</dict></array></plist>`
-	m := stubConnectedDevices(t, cdFixtures, errors.New("skip sp misses"), []byte(fixture), nil)
-
-	recs, err := collectConnectedDevices(t, t.Context(), m)
-	if err != nil {
-		t.Fatalf("collect: %v", err)
-	}
-	dev := cdRecordsByKind(recs, "usb_device")
-	if len(dev) != 1 || dev[0].Data["device_fields_split"] != true {
-		t.Fatalf("expected parent usb_device to still emit with truncated linked subtree, got %d / %v", len(dev), dev)
-	}
-	children := cdRecordsByKind(recs, "usb_device_children")
-	if len(children) != 1 {
-		t.Fatalf("usb_device_children records = %d, want 1 truncated linked record", len(children))
-	}
-	child := children[0]
-	assertClassification(t, child.Data, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
-	if child.Data["subtree_truncated"] != true || child.Data["evidence_partial"] != true {
-		t.Fatalf("subtree_truncated/evidence_partial = %v/%v, want true/true", child.Data["subtree_truncated"], child.Data["evidence_partial"])
-	}
-	// The string where children belong is also a malformed_entry with its raw
-	// value bounded, so two records lost evidence.
-	if malformed := cdRecordsByKind(recs, "malformed_entry"); len(malformed) != 1 || malformed[0].Data["evidence_partial"] != true {
-		partial := make([]any, len(malformed))
-		for i, rec := range malformed {
-			partial[i] = rec.Data["evidence_partial"]
-		}
-		t.Errorf("malformed_entry count = %d, evidence_partial = %v, want one record with evidence_partial: true", len(malformed), partial)
-	}
-	if got := cdStatus(t, recs).Data["evidence_partial_emitted"]; got != 2 {
-		t.Errorf("partial_records_emitted = %v, want 2 (truncated linked subtree and bounded malformed_entry)", got)
-	}
-	if child.Data["parent"] == nil {
-		t.Fatalf("truncated linked record missing parent: %v", child.Data)
-	}
-	subtreeRaw, err := json.Marshal(huge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if child.Data["subtree_original_bytes"] != len(subtreeRaw) {
-		t.Fatalf("subtree_original_bytes = %v, want %d", child.Data["subtree_original_bytes"], len(subtreeRaw))
-	}
-	if child.Data["subtree_sha1"] != sha1Hex(subtreeRaw) {
-		t.Fatalf("subtree_sha1 = %v, want %s", child.Data["subtree_sha1"], sha1Hex(subtreeRaw))
-	}
-	if child.Data["subtree_preview_b64"] != base64.StdEncoding.EncodeToString(subtreeRaw[:maxInlineErrorRawBytes]) {
-		t.Fatalf("subtree_preview_b64 mismatch")
-	}
-	if child.Data["subtree_preview_length"] != maxInlineErrorRawBytes {
-		t.Fatalf("subtree_preview_length = %v, want %d", child.Data["subtree_preview_length"], maxInlineErrorRawBytes)
-	}
-	if encoded, err := child.JSONLine(); err != nil {
-		t.Fatalf("encode truncated child: %v", err)
-	} else if len(encoded) > maxRecordEncodedBytes {
-		t.Fatalf("truncated child record = %d bytes, above cap %d", len(encoded), maxRecordEncodedBytes)
-	}
-	for _, rec := range cdRecordsByKind(recs, "collection_error") {
-		if rec.Data["source"] == usbSource && rec.Data["subtree"] == "IORegistryEntryChildren" {
-			t.Fatalf("did not expect collection_error for truncatable linked subtree: %v", rec.Data)
-		}
-	}
-}
-
-func TestConnectedDevicesUSBUnknownOversizedFieldIsLinked(t *testing.T) {
-	huge := strings.Repeat("A", maxRecordEncodedBytes+2048)
-	fixture := `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><array><dict>
-	<key>IORegistryEntryName</key><string>Fat Hub</string>
-	<key>HugeUnknownSubtree</key><string>` + huge + `</string>
+	<key>HugeUnknownSubtree</key><string>` + large + `</string>
 </dict></array></plist>`
 	m := stubConnectedDevices(t, cdFixtures, errors.New("skip sp misses"), []byte(fixture), nil)
 
@@ -1855,62 +1630,28 @@ func TestConnectedDevicesUSBUnknownOversizedFieldIsLinked(t *testing.T) {
 	}
 	dev := cdRecordsByKind(recs, "usb_device")
 	if len(dev) != 1 {
-		t.Fatalf("usb_device records = %d, want parent record", len(dev))
-	}
-	if dev[0].Data["device_fields_split"] != true {
-		t.Fatalf("USB parent should mark split fields: %v", dev[0].Data)
+		t.Fatalf("usb_device records = %d, want 1", len(dev))
 	}
 	assertClassification(t, dev[0].Data, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
-	if encoded, err := dev[0].JSONLine(); err != nil {
-		t.Fatalf("encode split usb_device: %v", err)
-	} else if len(encoded) > maxRecordEncodedBytes {
-		t.Fatalf("split usb_device record = %d bytes, above cap %d", len(encoded), maxRecordEncodedBytes)
+	if got := dev[0].Data["interface_count"]; got != 2 {
+		t.Fatalf("usb_device interface_count = %v, want 2", got)
 	}
-	fields := cdRecordsByKind(recs, "usb_device_field")
-	if len(fields) != 1 {
-		t.Fatalf("usb_device_field records = %d, want linked unknown oversized field", len(fields))
+	fields, _ := dev[0].Data["device_fields"].(map[string]any)
+	if fields["IOCFPlugInTypes"] != large || fields["HugeUnknownSubtree"] != large {
+		t.Fatal("device_fields does not keep the large values whole")
 	}
-	if fields[0].Data["field_path"] != "HugeUnknownSubtree" {
-		t.Fatalf("field_path = %v, want HugeUnknownSubtree", fields[0].Data["field_path"])
+	children, _ := fields["IORegistryEntryChildren"].([]any)
+	if len(children) != 3 {
+		t.Fatalf("device_fields IORegistryEntryChildren = %d entries, want 3", len(children))
 	}
-	if fields[0].Data["field_value_truncated"] != true || fields[0].Data["evidence_partial"] != true {
-		t.Fatalf("oversized scalar field should be bounded with truncation metadata: %v", fields[0].Data)
+	if raw, _ := children[2].(map[string]any); raw["RawData"] != large {
+		t.Fatal("device_fields child RawData is not kept whole")
 	}
-	if got := cdStatus(t, recs).Data["evidence_partial_emitted"]; got != 1 {
-		t.Errorf("partial_records_emitted = %v, want 1 for the bounded field", got)
+	if dev[0].Data["evidence_partial"] != nil {
+		t.Fatalf("evidence_partial = %v, want absent", dev[0].Data["evidence_partial"])
 	}
-	assertJSONPreview(t, fields[0].Data, "field_value", huge)
-	for _, rec := range cdRecordsByKind(recs, "collection_error") {
-		if rec.Data["source"] == usbSource && strings.Contains(fmt.Sprint(rec.Data["error"]), "remains") {
-			t.Fatalf("did not expect collection_error for linked oversized field: %v", rec.Data)
-		}
-	}
-}
-
-// A USB parent that stays over the record cap after every split keeps only a
-// device_fields preview, so the record is marked partial evidence.
-func TestConnectedDevicesBoundedUSBParentIsPartial(t *testing.T) {
-	m := connectedDevicesModule{}
-	var recs []types.Record
-	stats := cdTestStats(&recs)
-	at := time.Date(2026, 7, 3, 14, 0, 0, 0, time.UTC)
-	deviceFields := encodePayloadValue(map[string]any{"IORegistryEntryName": "Fat Hub", "Huge": strings.Repeat("A", maxRecordEncodedBytes)})
-	data := map[string]any{"device_name": "Fat Hub", "device_fields": deviceFields}
-	rec := m.item("usb_device", usbSource, at, data)
-	err := m.emitBoundedUSBEntry(rec, data, map[string]any{"device_name": "Fat Hub"}, maxRecordEncodedBytes+1, maxRecordEncodedBytes+1, at, stats, func(r types.Record) error {
-		recs = append(recs, r)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("emitBoundedUSBEntry: %v", err)
-	}
-	if len(recs) != 1 || stats.encodeErrors != 0 {
-		t.Fatalf("records/encode errors = %d/%d, want one bounded usb_device and no encode error", len(recs), stats.encodeErrors)
-	}
-	got := recs[0].Data
-	if got["device_fields"] != nil || got["device_fields_truncated"] != true || got["evidence_partial"] != true {
-		t.Fatalf("bounded usb_device device_fields/truncated/evidence_partial = %v/%v/%v, want absent/true/true",
-			got["device_fields"] != nil, got["device_fields_truncated"], got["evidence_partial"])
+	if status := cdStatus(t, recs); status.Data["evidence_partial_emitted"] != 0 || status.Data["usb_emitted"] != 1 {
+		t.Fatalf("evidence_partial_emitted/usb_emitted = %v/%v, want 0/1", status.Data["evidence_partial_emitted"], status.Data["usb_emitted"])
 	}
 }
 
@@ -1934,8 +1675,10 @@ func TestConnectedDevicesRawPreservingError(t *testing.T) {
 	}
 }
 
-func TestConnectedDevicesRawErrorPreview(t *testing.T) {
-	sp := map[string][]byte{"SPDisplaysDataType": []byte(strings.Repeat("x", maxInlineErrorRawBytes+1))}
+// A large raw output of a failed source is kept whole in source_evidence.
+func TestConnectedDevicesLargeRawErrorIsWhole(t *testing.T) {
+	raw := []byte(strings.Repeat("x", largeTestValueBytes))
+	sp := map[string][]byte{"SPDisplaysDataType": raw}
 	m := stubConnectedDevices(t, sp, errors.New("skip"), nil, errors.New("skip"))
 
 	recs, err := collectConnectedDevices(t, t.Context(), m)
@@ -1946,30 +1689,7 @@ func TestConnectedDevicesRawErrorPreview(t *testing.T) {
 	if !ok {
 		t.Fatal("expected a system_profiler source_evidence record")
 	}
-	if r.Data["raw_inline_truncated"] != true || r.Data["evidence_partial"] != true {
-		t.Fatalf("raw_inline_truncated/evidence_partial = %v/%v, want true/true", r.Data["raw_inline_truncated"], r.Data["evidence_partial"])
-	}
-	assertRawPreview(t, r.Data, "raw", []byte(strings.Repeat("x", maxInlineErrorRawBytes+1)))
-}
-
-func TestCappedReaderAllowsExactLimitAndErrorsPastLimit(t *testing.T) {
-	exact := &cappedReadSeeker{rs: strings.NewReader("abcd"), max: 4}
-	got, err := io.ReadAll(exact)
-	if err != nil {
-		t.Fatalf("exact cap read error = %v", err)
-	}
-	if string(got) != "abcd" {
-		t.Fatalf("exact cap read = %q", got)
-	}
-
-	over := &cappedReadSeeker{rs: strings.NewReader("abcde"), max: 4}
-	got, err = io.ReadAll(over)
-	if err == nil {
-		t.Fatal("over-cap read should error")
-	}
-	if string(got) != "abcd" {
-		t.Fatalf("over-cap read prefix = %q, want abcd", got)
-	}
+	assertWholeRaw(t, r.Data, raw)
 }
 
 func TestConnectedDevicesPlanDeclaresSharedUnifiedLog(t *testing.T) {
@@ -2319,9 +2039,11 @@ func TestConnectedDevicesDeviceLogPromotesDisplayFields(t *testing.T) {
 	}
 }
 
-func TestConnectedDevicesDeviceLogOversizedEventIsBounded(t *testing.T) {
+// A large device_log_event keeps event_fields and message whole and is not
+// partial: the writer splits the record.
+func TestConnectedDevicesDeviceLogLargeEventIsWhole(t *testing.T) {
 	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
-	hugeMessage := "USB device connected " + strings.Repeat("A", maxRecordEncodedBytes)
+	hugeMessage := "USB device connected " + strings.Repeat("A", largeTestValueBytes)
 	line, err := json.Marshal(map[string]any{
 		"timestamp":    "2026-06-30 12:00:00.000000-0700",
 		"eventType":    "logEvent",
@@ -2341,51 +2063,12 @@ func TestConnectedDevicesDeviceLogOversizedEventIsBounded(t *testing.T) {
 	if len(ev) != 1 {
 		t.Fatalf("device_log_event = %d, want 1", len(ev))
 	}
-	if ev[0].Data["event_fields"] != nil {
-		t.Fatal("oversized device_log_event should not retain full event_fields")
+	fields, _ := ev[0].Data["event_fields"].(map[string]any)
+	if fields["eventMessage"] != hugeMessage || ev[0].Data["message"] != hugeMessage {
+		t.Fatal("device_log_event does not keep event_fields.eventMessage and message whole")
 	}
-	if ev[0].Data["event_fields_truncated"] != true || ev[0].Data["event_fields_preview_b64"] == nil || ev[0].Data["evidence_partial"] != true {
-		t.Fatalf("oversized device_log_event missing bounded event_fields preview: %v", ev[0].Data)
-	}
-	assertRawPreview(t, ev[0].Data, "event_fields", line)
-	if ev[0].Data["message_truncated"] != true || ev[0].Data["message_preview_b64"] == nil {
-		t.Fatalf("oversized message should be bounded: %v", ev[0].Data)
-	}
-	assertRawPreview(t, ev[0].Data, "message", []byte(hugeMessage))
-	encoded, err := ev[0].JSONLine()
-	if err != nil {
-		t.Fatalf("JSONLine: %v", err)
-	}
-	if len(encoded) > maxRecordEncodedBytes {
-		t.Fatalf("bounded device_log_event encoded to %d bytes, above %d", len(encoded), maxRecordEncodedBytes)
-	}
-}
-
-func TestConnectedDevicesDeviceLogMalformedLineIsBounded(t *testing.T) {
-	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
-	raw := strings.Repeat("not-json", maxRecordEncodedBytes/len("not-json")+1)
-	handle := unifiedLogFixture(t, collection.UnifiedLogInterestConnectedDevices, raw, collection.UnifiedLogSummary{}, nil)
-
-	recs, err := collectConnectedDevices(t, t.Context(), m, handle)
-	if err != nil {
-		t.Fatalf("collect: %v", err)
-	}
-	malformed := cdRecordsByKind(recs, "malformed_entry")
-	if len(malformed) != 1 {
-		t.Fatalf("malformed_entry = %d, want 1", len(malformed))
-	}
-	if malformed[0].Data["raw"] != nil || malformed[0].Data["raw_base64"] != nil {
-		t.Fatal("oversized malformed log line should not keep raw bytes in the parent")
-	}
-	if got := reassembleMalformedRaw(t, recs, malformed[0].Data); string(got) != raw {
-		t.Fatalf("chunks reassemble to %d bytes, want %d", len(got), len(raw))
-	}
-	encoded, err := malformed[0].JSONLine()
-	if err != nil {
-		t.Fatalf("JSONLine: %v", err)
-	}
-	if len(encoded) > maxRecordEncodedBytes {
-		t.Fatalf("bounded malformed_entry encoded to %d bytes, above %d", len(encoded), maxRecordEncodedBytes)
+	if ev[0].Data["evidence_partial"] != nil {
+		t.Fatalf("evidence_partial = %v, want absent", ev[0].Data["evidence_partial"])
 	}
 }
 
@@ -2419,8 +2102,8 @@ func TestConnectedDevicesDeviceLogOverCapLineContinues(t *testing.T) {
 			t.Fatalf("obsolete key %s present", old)
 		}
 	}
-	if got := reassembleMalformedRaw(t, recs, data); sha1Hex(got) != sha1Hex(retained) {
-		t.Fatal("chunks do not reassemble to the retained prefix")
+	if data["raw_base64"] != base64.StdEncoding.EncodeToString(retained) {
+		t.Fatal("raw_base64 is not the retained prefix")
 	}
 	if _, ok := malformed[0].Data["device_log_source_combined"]; ok {
 		t.Fatal("focused-query malformed line must not be marked as combined")
@@ -2884,15 +2567,16 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 	oversizedEvent, err := json.Marshal(map[string]any{
 		"timestamp":    "2026-06-30 12:00:00.000000-0700",
 		"eventType":    "logEvent",
-		"eventMessage": "USB device connected " + strings.Repeat("A", maxRecordEncodedBytes),
+		"eventMessage": "USB device connected " + strings.Repeat("A", largeTestValueBytes),
 		"subsystem":    "com.apple.iokit",
 	})
 	if err != nil {
 		t.Fatalf("marshal oversized device-log event: %v", err)
 	}
-	// A cut line or event yields one record with evidence_partial: true and
-	// nothing else fails, so that record alone must make the run partial. A
-	// malformed line that keeps its complete raw bytes is not partial (R4).
+	// A line that the provider cut yields one record with evidence_partial:
+	// true and nothing else fails, so that record alone must make the run
+	// partial. A malformed line that keeps its complete raw bytes and an
+	// oversized event that is emitted whole are not partial (R4).
 	for _, tc := range []struct {
 		name        string
 		line        string
@@ -2901,7 +2585,7 @@ func TestConnectedDevicesStatusTermination(t *testing.T) {
 	}{
 		{name: "truncated log line", line: strings.Repeat("x", testMaxUnifiedLogLineBytes+1), wantPartial: true},
 		{name: "undecodable log line below cap", line: `{"eventMessage":`, wantRaw: `{"eventMessage":`},
-		{name: "oversized device-log event", line: string(oversizedEvent), wantPartial: true},
+		{name: "oversized device-log event", line: string(oversizedEvent)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handle := unifiedLogFixture(t, collection.UnifiedLogInterestConnectedDevices, tc.line, collection.UnifiedLogSummary{}, nil)
@@ -3016,66 +2700,24 @@ func malformedLineRecords(t *testing.T, raw []byte) []types.Record {
 	return recs
 }
 
-// reassembleMalformedRaw checks the chunk linkage of a chunked malformed_entry
-// and returns the concatenated raw bytes.
-func reassembleMalformedRaw(t *testing.T, recs []types.Record, parent map[string]any) []byte {
-	t.Helper()
-	if parent["evidence_chunked"] != true {
-		t.Fatalf("parent is not chunked: %v", parent)
-	}
-	id := parent["evidence_id"]
-	chunks := cdRecordsByKind(recs, "evidence_chunk")
-	if len(chunks) != parent["raw_chunk_count"] {
-		t.Fatalf("chunk records = %d, want raw_chunk_count %v", len(chunks), parent["raw_chunk_count"])
-	}
-	var out []byte
-	for i, c := range chunks {
-		if c.Data["evidence_id"] != id || c.Data["evidence_chunked"] != true || c.Data["raw_chunk_index"] != i || c.Data["raw_chunk_count"] != len(chunks) {
-			t.Fatalf("chunk %d linkage wrong: evidence_id=%v index=%v count=%v", i, c.Data["evidence_id"], c.Data["raw_chunk_index"], c.Data["raw_chunk_count"])
-		}
-		b, err := base64.StdEncoding.DecodeString(c.Data["raw_base64"].(string))
-		if err != nil {
-			t.Fatalf("chunk %d base64: %v", i, err)
-		}
-		out = append(out, b...)
-	}
-	return out
-}
-
-func TestConnectedDevicesMalformedLineLargeIsChunked(t *testing.T) {
+// A large malformed log line keeps its raw bytes inline in one record and is
+// not partial: the writer splits the record.
+func TestConnectedDevicesMalformedLineLargeStaysInline(t *testing.T) {
 	raw := []byte(strings.Repeat("x", 2<<20))
 	recs := malformedLineRecords(t, raw)
 	malformed := cdRecordsByKind(recs, "malformed_entry")
 	if len(malformed) != 1 {
 		t.Fatalf("malformed_entry = %d, want 1", len(malformed))
 	}
-	for _, rec := range recs {
-		encoded, err := rec.JSONLine()
-		if err != nil {
-			t.Fatalf("JSONLine: %v", err)
-		}
-		if len(encoded) > maxRecordEncodedBytes {
-			t.Fatalf("%v record encodes to %d bytes, above %d", rec.Data["record_kind"], len(encoded), maxRecordEncodedBytes)
-		}
-	}
 	data := malformed[0].Data
-	// The chunks keep every raw byte, so the parent is not partial
-	// evidence (R4).
-	if data["evidence_partial"] != nil || data["evidence_chunked"] != true || data["evidence_id"] == nil {
-		t.Fatalf("parent missing evidence keys: %v", data)
+	if data["raw"] != string(raw) || data["raw_base64"] != base64.StdEncoding.EncodeToString(raw) {
+		t.Fatal("malformed_entry does not keep raw and raw_base64 whole")
 	}
-	for _, key := range []string{"raw_base64", "raw", "raw_truncated"} {
-		if _, ok := data[key]; ok {
-			t.Fatalf("chunked parent must not carry %s", key)
-		}
+	if data["raw_sha1"] != sha1Hex(raw) || data["raw_original_length"] != len(raw) || data["evidence_partial"] != nil {
+		t.Fatalf("raw_sha1/raw_original_length/evidence_partial = %v/%v/%v", data["raw_sha1"], data["raw_original_length"], data["evidence_partial"])
 	}
-	got := reassembleMalformedRaw(t, recs, data)
-	if sha1Hex(got) != sha1Hex(raw) || data["raw_sha1"] != sha1Hex(raw) || data["raw_original_length"] != len(raw) {
-		t.Fatalf("reassembled bytes do not match original: len=%d", len(got))
-	}
-	status := cdStatus(t, recs)
-	if status.Data["records_emitted"] != len(recs)-1 {
-		t.Fatalf("records_emitted = %v, want %d (chunks included)", status.Data["records_emitted"], len(recs)-1)
+	if status := cdStatus(t, recs); status.Data["records_emitted"] != len(recs)-1 {
+		t.Fatalf("records_emitted = %v, want %d", status.Data["records_emitted"], len(recs)-1)
 	}
 }
 
@@ -3083,8 +2725,8 @@ func TestConnectedDevicesMalformedLineShortStaysInline(t *testing.T) {
 	raw := []byte("not json at all")
 	recs := malformedLineRecords(t, raw)
 	malformed := cdRecordsByKind(recs, "malformed_entry")
-	if len(malformed) != 1 || len(cdRecordsByKind(recs, "evidence_chunk")) != 0 {
-		t.Fatalf("want one inline malformed_entry and no chunks, got %d / %d", len(malformed), len(cdRecordsByKind(recs, "evidence_chunk")))
+	if len(malformed) != 1 {
+		t.Fatalf("malformed_entry = %d, want 1", len(malformed))
 	}
 	data := malformed[0].Data
 	if data["raw"] != string(raw) || data["raw_sha1"] != sha1Hex(raw) || data["raw_original_length"] != len(raw) || data["evidence_partial"] != nil {
@@ -3093,7 +2735,7 @@ func TestConnectedDevicesMalformedLineShortStaysInline(t *testing.T) {
 	if b, _ := base64.StdEncoding.DecodeString(fmt.Sprint(data["raw_base64"])); string(b) != string(raw) {
 		t.Fatalf("raw_base64 = %v", data["raw_base64"])
 	}
-	for _, key := range []string{"evidence_chunked", "evidence_id", "raw_chunk_count", "raw_truncated", "raw_prefix_sha1"} {
+	for _, key := range []string{"raw_truncated", "raw_prefix_sha1"} {
 		if _, ok := data[key]; ok {
 			t.Fatalf("inline record must not carry %s", key)
 		}
@@ -3259,7 +2901,7 @@ func TestConnectedDevicesCommandStderrIsKeptInFull(t *testing.T) {
 		}
 		return nil, nil, errors.New("skip")
 	}
-	bigStderr := strings.Repeat("e", maxInlineErrorRawBytes+100)
+	bigStderr := strings.Repeat("e", largeTestValueBytes)
 	m.ioregRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
 		return nil, []byte(bigStderr), errors.New("ioreg: exit status 1")
 	}
@@ -3291,7 +2933,7 @@ func TestConnectedDevicesCommandStderrIsKeptInFull(t *testing.T) {
 // TestConnectedDevicesDefaultRunnersKeepFullStderr checks that the default
 // runners do not cut stderr.
 func TestConnectedDevicesDefaultRunnersKeepFullStderr(t *testing.T) {
-	size := maxInlineErrorRawBytes + 100
+	size := largeTestValueBytes
 	script := filepath.Join(t.TempDir(), "fake")
 	body := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' e >&2\nexit 1\n", size)
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {

@@ -96,7 +96,7 @@ func TestConnectedDevicesExcludesProtectedByHost(t *testing.T) {
 				displayHistoryReadDir, connectedDevicesEntryFlags, connectedDevicesRootWithFullDiskAccess = oldRead, oldFlags, oldRoot
 			})
 			denied := &os.PathError{Op: "open display-history directory without following symlinks", Path: dir, Err: syscall.EPERM}
-			displayHistoryReadDir = func(_ context.Context, path string, _ int) ([]string, error) {
+			displayHistoryReadDir = func(_ context.Context, path string) ([]string, error) {
 				if path != dir {
 					t.Errorf("display history listing of %q, want %q", path, dir)
 				}
