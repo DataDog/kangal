@@ -306,7 +306,6 @@ func (w *dyldEnvironmentWalk) reportPlistError(ctx context.Context, path string,
 		w.st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error()})
 	} else {
 		// The record keeps every byte of the file (R4).
-		delete(data, "evidence_partial")
 		w.stats.plistUnparsed++
 	}
 	data["path"] = path
@@ -334,7 +333,7 @@ func (w *dyldEnvironmentWalk) emitMalformedEnvironment(path, sourceType, field s
 		"source_type": sourceType,
 		"path":        path,
 		"error":       errMsg,
-		field:         raw,
+		field:         encodePayloadValue(raw),
 	})
 }
 
@@ -974,7 +973,7 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 	}
 	if match.Value != nil {
 		if rawString, ok := match.Value.(string); !ok || rawString != match.ValueText {
-			data["value_raw"] = match.Value
+			data["value_raw"] = encodePayloadValue(match.Value)
 		}
 	}
 	if source.File != nil {
@@ -984,7 +983,7 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 		data["carrier"] = source.Carrier
 	}
 	if source.EnvBlock != nil {
-		data["environment_variables"] = source.EnvBlock
+		data["environment_variables"] = encodePayloadValue(source.EnvBlock)
 	}
 	if source.Assignment != "" {
 		data["assignment"] = source.Assignment

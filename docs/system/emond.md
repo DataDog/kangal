@@ -40,7 +40,7 @@ The module adds one issue kind to `source_issues`: `read`, an entry that Kangal 
 
 ## Data formatting
 
-- **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (the whole blob). `<date>` values are emitted as RFC3339Nano UTC strings.
+- **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (the whole blob). `<date>` values are emitted as RFC3339Nano UTC strings. A NaN or infinite `<real>` becomes its text (`NaN`, `+Inf` or `-Inf`), so the record always encodes as JSON.
 - **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set: symlinks, non-regular files, or read failures. A read that fails after some bytes keeps them in the `content_*` prefix fields. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. Kangal reads each file whole.
 - **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
@@ -161,7 +161,7 @@ Number of captured content bytes.
 
 **Source:** Rule file — full decoded property list.
 
-The complete, dynamically-parsed rule structure (every key/element preserved). Present on `rule_file` records whose content decoded successfully. Nested `<data>`/`<date>` values are formatted as described in [Data formatting](#data-formatting).
+The complete, dynamically-parsed rule structure (every key/element preserved). Present on `rule_file` records whose content decoded successfully. Nested `<data>`, `<date>` and NaN or infinite `<real>` values are formatted as described in [Data formatting](#data-formatting).
 
 Fields below occur only with their parent object. A metadata failure has no `canonical_source_path`, name, or `file` object.
 

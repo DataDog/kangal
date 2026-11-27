@@ -191,16 +191,12 @@ func (m launchdModule) collect(ctx context.Context, run *collection.Run, st *col
 
 // launchdCountRecord writes one emitted launch item record to the status.
 // A plist that does not decode but whose bytes the record keeps loses no
-// evidence: it counts in plist_unparsed_count (R4). This includes a decoded
-// plist that JSON cannot encode (parse_error). A record with
+// evidence: it counts in plist_unparsed_count (R4). A record with
 // evidence_partial lost part of its plist: a plist that could not be read
 // whole counts in plist_errors and adds a plist issue.
 func launchdCountRecord(st *collection.Status, rec types.Record) {
 	st.Add("items_emitted", 1)
 	text, _ := rec.Data["plist_error"].(string)
-	if text == "" {
-		text, _ = rec.Data["parse_error"].(string)
-	}
 	switch {
 	case rec.Data["evidence_partial"] == true:
 		st.Add("plist_errors", 1)
@@ -457,7 +453,7 @@ func emitLaunchdRecord(
 		"program":           program,
 		"program_arguments": programArgs,
 		"run_at_load":       runAtLoad,
-		"keep_alive":        keepAlive,
+		"keep_alive":        encodePayloadValue(keepAlive),
 		"disabled":          disabled,
 		"autorun":           autorun,
 		"file":              meta.toMap(),
@@ -470,7 +466,7 @@ func emitLaunchdRecord(
 	}
 
 	if plistData != nil {
-		data["plist"] = plistData
+		addPlistValues(data, "plist", plistData)
 	}
 
 	if plistErr != nil {
@@ -482,11 +478,6 @@ func emitLaunchdRecord(
 	}
 
 	addPlistReadEvidence(data, "plist_raw", plistRaw, plistErr)
-	if plistErr != nil && len(plistRaw) > 0 {
-		// The plist does not decode, but the record keeps all of its bytes:
-		// no evidence is lost (R4).
-		delete(data, "evidence_partial")
-	}
 
 	rec := types.Record{
 		Module:        launchdModuleName,
@@ -502,7 +493,6 @@ func emitLaunchdRecord(
 		Data:          data,
 	}
 
-	keepPlistBytesForUnencodableValue(&rec, plistRaw)
 	return fn(rec)
 }
 
@@ -643,7 +633,7 @@ var (
 		}
 	}
 	launchctlCommand = func(ctx context.Context, args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "launchctl", args...)
+		return exec.CommandContext(ctx, "/bin/launchctl", args...)
 	}
 )
 

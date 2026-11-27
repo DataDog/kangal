@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -35,6 +37,8 @@ const (
 	atModuleName           = "at_jobs"
 	atCategory             = "system"
 	atCommandTimeout       = 5 * time.Second
+	atqPath                = "/usr/bin/atq"
+	atPath                 = "/usr/bin/at"
 	atAtrunLabel           = "system/com.apple.atrun"
 	atAtrunPlistPath       = "/System/Library/LaunchDaemons/com.apple.atrun.plist"
 	atOverridePlistPath    = "/Library/LaunchDaemons/com.apple.atrun.plist"
@@ -44,7 +48,7 @@ const (
 type atJobsModule struct {
 	atrunResolver   func(context.Context) *atDaemonStatus
 	targetsResolver func() atTargets
-	atqRunner       func(context.Context) (string, string, error)
+	atqRunner       func(context.Context) (string, string, string, error)
 	atcRunner       func(context.Context, string) (string, string, error)
 	atrunPlistPath  string
 	// atqDisabled and atCDisabled let tests skip host commands. Production
@@ -183,6 +187,10 @@ func emitAtDaemonFailures(st *collection.Status, daemon *atDaemonStatus) error {
 func emitAtqOutcome(ctx context.Context, st *collection.Status, atqRes *atqResult) error {
 	if atqRes == nil || !atqRes.Attempted {
 		return nil
+	}
+	if atqRes.Stderr != "" {
+		// A5: stderr of a command that succeeded loses no evidence.
+		st.Issue(collection.Issue{Kind: "stderr", Path: cmp.Or(atqRes.Invocation, "atq"), Error: strings.TrimSpace(atqRes.Stderr)})
 	}
 	if atqRes.Err == "" || collection.CancelledFailure(ctx, errors.New(atqRes.Err)) {
 		return nil
@@ -1075,6 +1083,7 @@ func parseAtqMacOSLine(trimmed string) (atqLine, bool) {
 
 type atqResult struct {
 	Raw           string
+	Stderr        string // stderr of an atq run that exited 0
 	Invocation    string
 	Attempted     bool
 	Err           string
@@ -1085,9 +1094,10 @@ type atqResult struct {
 
 func (m atJobsModule) collectAtq(ctx context.Context) atqResult {
 	invokedAt := time.Now().UTC()
-	out, inv, err := m.runAtqCommand(ctx)
+	out, stderr, inv, err := m.runAtqCommand(ctx)
 	result := atqResult{
 		Raw:        out,
+		Stderr:     stderr,
 		Invocation: inv,
 		Attempted:  true,
 		InvokedAt:  invokedAt,
@@ -1385,7 +1395,7 @@ func (m atJobsModule) applyAtrunPlistFallback(daemon *atDaemonStatus) {
 	plistPath := m.effectiveAtrunPlistPath()
 	pl, raw, err := decodePlist(plistPath)
 	if err != nil {
-		daemon.PlistReadEvidence = map[string]any{"path": plistPath, "parse_error": err.Error(), "evidence_partial": true}
+		daemon.PlistReadEvidence = map[string]any{"path": plistPath, "parse_error": err.Error()}
 		addPlistReadEvidence(daemon.PlistReadEvidence, "plist_raw", raw, err)
 		return
 	}
@@ -1503,6 +1513,13 @@ func addAtqCommandStatusFields(data map[string]any, commandDisabled bool, atqRes
 	}
 	if len(atqRes.UnparsedLines) > 0 {
 		data["atq_unparsed_lines"] = len(atqRes.UnparsedLines)
+	}
+	if atqRes.Stderr != "" {
+		if utf8.ValidString(atqRes.Stderr) {
+			data["atq_stderr"] = atqRes.Stderr
+		} else {
+			data["atq_stderr_base64"] = base64.StdEncoding.EncodeToString([]byte(atqRes.Stderr))
+		}
 	}
 	if strings.TrimSpace(atqRes.Raw) != "" {
 		data["atq_output_raw"] = atqRes.Raw
@@ -2147,7 +2164,7 @@ func (m atJobsModule) runAtCCommand(ctx context.Context, jobRef string) (string,
 	return runner(ctx, jobRef)
 }
 
-func (m atJobsModule) runAtqCommand(ctx context.Context) (string, string, error) {
+func (m atJobsModule) runAtqCommand(ctx context.Context) (string, string, string, error) {
 	runner := m.atqRunner
 	if runner == nil {
 		runner = defaultAtqRunner
@@ -2155,35 +2172,41 @@ func (m atJobsModule) runAtqCommand(ctx context.Context) (string, string, error)
 	return runner(ctx)
 }
 
-func defaultAtqRunner(ctx context.Context) (string, string, error) {
+// defaultAtqRunner runs atq and returns its stdout, the stderr of a run that
+// exited 0 (a failed run keeps its stderr in the error), the invocation and
+// the error.
+func defaultAtqRunner(ctx context.Context) (string, string, string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, atCommandTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(callCtx, "atq", "-v")
-	stdout, err := runAtCommand(cmd)
-	return stdout, "atq -v", err
+	cmd := exec.CommandContext(callCtx, atqPath, "-v")
+	stdout, stderr, err := runAtCommand(cmd)
+	if err != nil {
+		stderr = ""
+	}
+	return stdout, stderr, atqPath + " -v", err
 }
 
 func defaultAtcRunner(ctx context.Context, jobID string) (string, string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, atCommandTimeout)
 	defer cancel()
-	invocation := "at -c " + jobID
-	cmd := exec.CommandContext(callCtx, "at", "-c", jobID)
-	stdout, err := runAtCommand(cmd)
+	invocation := atPath + " -c " + jobID
+	cmd := exec.CommandContext(callCtx, atPath, "-c", jobID)
+	stdout, _, err := runAtCommand(cmd)
 	return stdout, invocation, err
 }
 
-// runAtCommand runs cmd and returns all of its stdout. When cmd exits with
-// an error, the error keeps all of its stderr.
-func runAtCommand(cmd *exec.Cmd) (string, error) {
+// runAtCommand runs cmd and returns all of its stdout and stderr. When cmd
+// exits with an error, the error also keeps all of its stderr.
+func runAtCommand(cmd *exec.Cmd) (string, string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return stdout.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+			return stdout.String(), stderr.String(), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 		}
-		return stdout.String(), err
+		return stdout.String(), stderr.String(), err
 	}
-	return stdout.String(), nil
+	return stdout.String(), stderr.String(), nil
 }

@@ -637,3 +637,29 @@ func TestEmondStatusContract(t *testing.T) {
 	statustest.Completed(t, "emond", m, newTestCollectionRun(m))
 	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }
+
+// A rule plist with NaN and infinite reals still encodes: the values become
+// their text, and the record is not partial.
+func TestEmondNaNRuleEncodes(t *testing.T) {
+	rulesDir := t.TempDir()
+	path := filepath.Join(rulesDir, "nan.plist")
+	content := []byte(`<?xml version="1.0"?><plist version="1.0"><array><dict><key>name</key><string>r</string>` +
+		`<key>weight</key><real>nan</real><key>limit</key><real>-inf</real></dict></array></plist>`)
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setEmondDirs(t, rulesDir, t.TempDir())
+
+	status, files := splitEmondRecords(t, collectEmond(t))
+	if len(files) != 1 {
+		t.Fatalf("records = %v, want one", files)
+	}
+	if _, err := files[0].JSONLine(); err != nil {
+		t.Fatalf("record does not encode: %v", err)
+	}
+	rules, _ := files[0].Data["plist"].([]any)
+	rule, _ := rules[0].(map[string]any)
+	if rule["weight"] != "NaN" || rule["limit"] != "-Inf" || status.Data["partial"] != false {
+		t.Fatalf("rule = %v partial = %v, want the float text and partial false", rule, status.Data["partial"])
+	}
+}

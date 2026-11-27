@@ -58,7 +58,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `directories_excluded`: scan directories that do not exist. Each one is also an `excluded_entry` record.
 - `items_emitted`: item records.
 - `plist_errors`: item records with `evidence_partial` because Kangal cannot read the whole plist. Each one is also a `plist` issue in `source_issues`.
-- `plist_unparsed_count`: item records for a plist that does not decode, or whose decoded value JSON cannot encode (`parse_error`). The record keeps all bytes of the plist in `plist_raw_base64`, so no evidence is missing. This counter does not set `partial`.
+- `plist_unparsed_count`: item records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so no evidence is missing. This counter does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 - `data_vaults_excluded` and `protected_by_macos_excluded`: homes and scan directories that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
@@ -81,7 +81,7 @@ The collector:
   bundle calls run independently because directory identity cannot represent
   all bundle contents safely.
 - Resolves LaunchDaemons in the `system` domain. Resolves global LaunchAgents in the current console user's `gui/<uid>` domain and per-user LaunchAgents in that user's `gui/<uid>` domain.
-- Resolves status with `launchctl print <domain>/<label>`, with a 3-second timeout. If a service is absent, the collector verifies that the GUI domain exists before it reports `loaded: false`. If no valid GUI or user domain is available, the status is `not_checked` and `loaded` is absent.
+- Resolves status with `/bin/launchctl print <domain>/<label>`, with a 3-second timeout. If a service is absent, the collector verifies that the GUI domain exists before it reports `loaded: false`. If no valid GUI or user domain is available, the status is `not_checked` and `loaded` is absent.
 
 Tags use paths and labels. They do not prove publisher identity or trust. A matching Apple path or label prevents binary enrichment. An unreadable directory or a plist with a failed `Lstat` call has no item record. It has a `collection_error` record. File times and current status do not prove past execution.[^implementation]
 
@@ -89,11 +89,10 @@ Kangal reads only regular plist files and follows symlinks that point to regular
 It reads each plist whole, at any size.
 Devices and FIFOs cause a read error without a content read.
 
-A read that stops after some bytes keeps these bytes as a prefix. A failed parse keeps all bytes read.
-When JSON cannot encode the decoded plist (for example a NaN real), Kangal sets `plist` to `null`,
-keeps the whole file in `plist_raw_base64` and the encoder error in `parse_error`.
-No evidence is missing, so the record has no `evidence_partial`. The output writer splits a large record into
-[linked chunk events](../guide/output.md#large-output-records).
+A read that stops after some bytes keeps these bytes as a prefix, with `evidence_partial`.
+A failed parse keeps all bytes read. No evidence is missing, so the record has no `evidence_partial`.
+In `plist`, values that JSON cannot carry get a text stand-in (see `data.plist_values`).
+The output writer splits a large record into [linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -217,7 +216,7 @@ Boolean conversion; missing or unrecognised values become false.
 
 **Source:** Plist KeepAlive
 
-Original decoded value. Null when missing. Malformed values are not restricted to Boolean or object types.
+Original decoded value. Null when missing. Malformed values are not restricted to Boolean or object types. A value that JSON cannot carry gets the same text stand-in as in `data.plist`.
 
 ### `data.program`
 
@@ -259,7 +258,13 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Decoded plist
 
-Only after successful decoding. Known keys include Label, Program, ProgramArguments, KeepAlive, Disabled, RunAtLoad, StartInterval and StartCalendarInterval. Other source keys are kept unchanged.
+Only after successful decoding. Known keys include Label, Program, ProgramArguments, KeepAlive, Disabled, RunAtLoad, StartInterval and StartCalendarInterval. Other source keys are kept. Bytes become base64 text, a date becomes its RFC 3339 text and a NaN or infinite real becomes its text (for example `NaN` or `+Inf`). So the record always encodes as JSON. `plist_values` gives the details of each changed value.
+
+### `data.plist_values`
+
+**Source:** Decoded plist
+
+A map from the JSON Pointer of a changed value in `plist` (for example `/KeepAlive`) to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
 
 ### `data.plist_error`
 
@@ -423,7 +428,7 @@ Parse errors appear on the item as `plist_error`. Cancellation, service errors, 
 
 **Source:** Plist file read
 
-File bytes in base64, present on a failed read, a failed parse or a decoded plist that JSON cannot encode.
+File bytes in base64, present on a failed read or a failed parse.
 A read that stops after some bytes keeps these bytes. Otherwise the field holds the whole file.
 
 ### `data.plist_raw_sha1`
@@ -454,14 +459,8 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 **Source:** Plist read or parse error
 
-`true` when Kangal cannot read the full plist. Absent when the plist does not decode but `plist_raw_base64` keeps all of its bytes.
+`true` when Kangal cannot read the full plist: the read stops after some bytes or keeps no bytes. Absent when the plist does not decode but `plist_raw_base64` keeps all of its bytes.
 Splitting a full record into chunks does not set this field.
-
-### `data.parse_error`
-
-**Source:** JSON encoding of the record
-
-Error text when JSON cannot encode the decoded plist, for example a NaN real. Then `plist` is `null` and `plist_raw_base64` holds the whole file.
 
 Source: [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 

@@ -189,7 +189,7 @@ func TestPlistEvidenceRetainsUndecodedFiles(t *testing.T) {
 		}
 		data := map[string]any{}
 		addPlistReadEvidence(data, "raw", raw, err)
-		if data["raw_sha1"] != sha1Sum(content) || data["raw_original_length"] != size || data["raw_truncated"] != nil || data["evidence_partial"] != true {
+		if data["raw_sha1"] != sha1Sum(content) || data["raw_original_length"] != size || data["raw_truncated"] != nil || data["evidence_partial"] != nil {
 			t.Fatalf("invalid full-file metadata: length=%v", data["raw_original_length"])
 		}
 		if data["raw_base64"] != base64.StdEncoding.EncodeToString(content) {
@@ -226,43 +226,33 @@ func TestPlistEvidenceRetainsUndecodedFiles(t *testing.T) {
 	}
 }
 
-// A large decoded plist stays in the record whole.
-func TestLargePlistRecordKeepsDecodedValue(t *testing.T) {
-	value := map[string]any{"large": strings.Repeat("<&>", 920<<10)}
-	record := types.Record{Data: map[string]any{"plist": value}}
-	keepPlistBytesForUnencodableValue(&record, []byte("original plist bytes"))
-	if record.Data["plist"] == nil {
-		t.Fatal("large decoded plist was replaced")
-	}
-	for _, key := range []string{"plist_truncated", "plist_encoded_length", "plist_raw_base64", "parse_error", "evidence_partial"} {
-		if _, ok := record.Data[key]; ok {
-			t.Errorf("%s = %v, want absent", key, record.Data[key])
-		}
-	}
-}
-
-// A decoded plist with a NaN real cannot be JSON: plist becomes null, and
-// the record keeps the whole file and the encoder error, not partial.
-func TestNaNPlistRecordKeepsOriginalBytes(t *testing.T) {
+// A launch item plist with NaN and infinite reals still encodes: plist and
+// keep_alive hold the FIELD stand-ins, plist_values their details, and the
+// record is not partial.
+func TestLaunchdNaNPlistRecordEncodes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nan.plist")
-	content := []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>value</key><real>nan</real></dict></plist>`)
+	content := []byte(`<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.nan</string>` +
+		`<key>KeepAlive</key><real>nan</real><key>Other</key><real>inf</real></dict></plist>`)
 	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	parsed, raw, err := decodePlist(path)
+	var got types.Record
+	err := emitLaunchdRecord(t.Context(), path, launchdTarget{Kind: launchdAgent}, launchdOverrides{}, nil, nil, nil,
+		resolveStatusWithLaunchctl,
+		func(record types.Record) error { got = record; return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := types.Record{Data: map[string]any{"plist": parsed}}
-	if _, err := record.JSONLine(); err == nil {
-		t.Fatal("fixture encodes as JSON; want a NaN that does not")
-	}
-	keepPlistBytesForUnencodableValue(&record, raw)
-	if record.Data["plist"] != nil || record.Data["plist_raw_base64"] != base64.StdEncoding.EncodeToString(content) || record.Data["parse_error"] == nil || record.Data["evidence_partial"] != nil {
-		t.Fatalf("NaN plist record = %v", record.Data)
-	}
-	if _, err := record.JSONLine(); err != nil {
+	if _, err := got.JSONLine(); err != nil {
 		t.Fatalf("record does not encode: %v", err)
+	}
+	plistValue, _ := got.Data["plist"].(map[string]any)
+	values, _ := got.Data["plist_values"].(map[string]any)
+	if got.Data["keep_alive"] != "NaN" || plistValue["KeepAlive"] != "NaN" || plistValue["Other"] != "+Inf" || values["/KeepAlive"] == nil || values["/Other"] == nil {
+		t.Fatalf("record = keep_alive %v plist %v plist_values %v, want the stand-ins", got.Data["keep_alive"], plistValue, values)
+	}
+	if got.Data["evidence_partial"] != nil || got.Data["parse_error"] != nil {
+		t.Fatalf("record = %v, want no evidence_partial and no parse_error", got.Data)
 	}
 }
 

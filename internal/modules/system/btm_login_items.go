@@ -855,7 +855,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 		Archiver:    stringFromAny(archive["$archiver"]),
 		Version:     toInt64(archive["$version"]),
 		ObjectCount: len(objectsRaw),
-		Top:         normalizeArchiveMap(top, objectsRaw, 2),
+		Top:         normalizeArchiveMap(top, objectsRaw, map[int]bool{}),
 		FileSHA1:    sha1Sum(raw),
 		FileLength:  len(raw),
 	}
@@ -887,7 +887,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 			result.UnreconciledContainers = append(result.UnreconciledContainers, parsedBTMContainer{
 				ObjectIndex: -1,
 				Raw: map[string]any{
-					"unexpected_container_ref": normalizeArchiveValue(containerRef.Raw, objectsRaw, 2),
+					"unexpected_container_ref": normalizeArchiveValue(containerRef.Raw, objectsRaw, map[int]bool{}),
 				},
 			})
 			continue
@@ -902,7 +902,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 				// object it points at) rather than dropping it.
 				var raw any
 				if itemUID >= 0 && itemUID < len(objectsRaw) {
-					raw = normalizeArchiveValue(objectsRaw[itemUID], objectsRaw, 2)
+					raw = normalizeArchiveValue(objectsRaw[itemUID], objectsRaw, map[int]bool{itemUID: true})
 				}
 				result.UnresolvedRefs = append(result.UnresolvedRefs, parsedBTMUnresolvedRef{
 					Container: container,
@@ -1023,7 +1023,7 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 						UserUUID: userUUID,
 						Index:    j,
 						Reason:   "user bucket member is not an object",
-						Raw:      normalizeArchiveValue(itemRef.Value, objects, 2),
+						Raw:      normalizeArchiveValue(itemRef.Value, objects, map[int]bool{}),
 					})
 				}
 				continue
@@ -1440,7 +1440,7 @@ func loadBTMGeneratedUIDMap(ctx context.Context) (map[string]string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, dsclTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(callCtx, "dscl", ".", "-list", "/Users", "GeneratedUID")
+	cmd := exec.CommandContext(callCtx, "/usr/bin/dscl", ".", "-list", "/Users", "GeneratedUID")
 	// A buffer keeps all of stderr, as in the home discovery dscl call.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1490,7 +1490,7 @@ func parseBTMContainer(idx int, container map[string]any, objects []any) parsedB
 			continue
 		}
 		unexpectedRefs = append(unexpectedRefs, map[string]any{
-			"value": normalizeArchiveValue(ref.Raw, objects, 2),
+			"value": normalizeArchiveValue(ref.Raw, objects, map[int]bool{}),
 		})
 	}
 	raw := archiveObjectFields(idx, container, objects)
@@ -1686,8 +1686,9 @@ func archiveObjectFields(idx int, obj map[string]any, objects []any) map[string]
 	if className := classNameForObject(obj, objects); className != "" {
 		out["class_name"] = className
 	}
+	visited := map[int]bool{idx: true}
 	for _, key := range sortedKeys(obj) {
-		out[key] = normalizeArchiveValue(obj[key], objects, 2)
+		out[key] = normalizeArchiveValue(obj[key], objects, visited)
 	}
 	return out
 }
@@ -1698,33 +1699,30 @@ func classNameForObject(obj map[string]any, objects []any) string {
 	return name
 }
 
-func normalizeArchiveMap(in map[string]any, objects []any, depth int) map[string]any {
+func normalizeArchiveMap(in map[string]any, objects []any, visited map[int]bool) map[string]any {
 	out := make(map[string]any, len(in))
 	for _, key := range sortedKeys(in) {
-		out[key] = normalizeArchiveValue(in[key], objects, depth)
+		out[key] = normalizeArchiveValue(in[key], objects, visited)
 	}
 	return out
 }
 
-func normalizeArchiveValue(v any, objects []any, depth int) any {
+// normalizeArchiveValue returns the decoded view of an archive value. A UID
+// reference keeps its uid and class_name, and its resolved object in value
+// the first time the object is reached. visited holds the objects already
+// resolved in this view, so a cycle or a shared object ends at a uid
+// without value (loop guard, BOUNDS). Leaves pass through encodePayloadValue,
+// so a NaN or infinite real still encodes.
+func normalizeArchiveValue(v any, objects []any, visited map[int]bool) any {
 	if idx, ok := uidIndex(v); ok {
 		out := map[string]any{"uid": idx}
 		if idx >= 0 && idx < len(objects) {
 			if className := classNameForObject(objectMap(objects[idx]), objects); className != "" {
 				out["class_name"] = className
 			}
-			if depth > 0 {
-				resolved := objects[idx]
-				switch t := resolved.(type) {
-				case string, bool, int, int64, uint64, uint32, uint:
-					out["value"] = t
-				case []byte:
-					out["value"] = binaryDataMap(t)
-				case []any:
-					out["value"] = normalizeArchiveValue(t, objects, depth-1)
-				case map[string]any:
-					out["value"] = normalizeArchiveMap(t, objects, depth-1)
-				}
+			if !visited[idx] {
+				visited[idx] = true
+				out["value"] = normalizeArchiveValue(objects[idx], objects, visited)
 			}
 		}
 		return out
@@ -1736,13 +1734,13 @@ func normalizeArchiveValue(v any, objects []any, depth int) any {
 	case []any:
 		out := make([]any, 0, len(t))
 		for _, item := range t {
-			out = append(out, normalizeArchiveValue(item, objects, depth))
+			out = append(out, normalizeArchiveValue(item, objects, visited))
 		}
 		return out
 	case map[string]any:
-		return normalizeArchiveMap(t, objects, depth)
+		return normalizeArchiveMap(t, objects, visited)
 	default:
-		return t
+		return encodePayloadValue(t)
 	}
 }
 

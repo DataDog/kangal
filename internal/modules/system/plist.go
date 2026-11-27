@@ -8,12 +8,10 @@ package system
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 
-	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
 )
 
@@ -83,6 +81,9 @@ func normalizeRelaxedAppleXMLPlist(raw []byte) ([]byte, bool) {
 }
 
 // addPlistReadEvidence keeps failed reads separate from full-file hashes.
+// evidence_partial is true only when bytes are lost: a read that failed
+// after some bytes, or a failure that kept no bytes. A plist that does not
+// decode but whose bytes the record keeps whole is not partial (OUT-7).
 func addPlistReadEvidence(data map[string]any, field string, raw []byte, readErr error) {
 	var partial *partialFileReadError
 	if errors.As(readErr, &partial) {
@@ -99,24 +100,9 @@ func addPlistReadEvidence(data map[string]any, field string, raw []byte, readErr
 		if readErr != nil {
 			data[field+"_base64"] = base64.StdEncoding.EncodeToString(raw)
 		}
+		return
 	}
 	if readErr != nil {
 		data["evidence_partial"] = true
-	}
-}
-
-// keepPlistBytesForUnencodableValue keeps the file bytes when JSON cannot
-// encode the decoded plist, for example a NaN real: plist becomes null,
-// parse_error keeps the encoder error and plist_raw_base64 keeps the whole
-// file (OUT-7).
-func keepPlistBytesForUnencodableValue(record *types.Record, raw []byte) {
-	data := record.Data
-	if data["plist"] == nil {
-		return
-	}
-	if _, err := json.Marshal(data["plist"]); err != nil {
-		data["plist"] = nil
-		data["parse_error"] = err.Error()
-		data["plist_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
 	}
 }

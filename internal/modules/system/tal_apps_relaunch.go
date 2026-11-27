@@ -260,14 +260,17 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 
 	var entries []any
 	var keyName string
+	var notArray any
 	if parsed != nil {
 		if v, ok := parsed[talKey]; ok {
 			keyName = talKey
 			parsedEntries, sliceErr := anySlice(v)
 			if sliceErr != nil {
-				// The TAL key exists but is not an array, so every entry is dropped:
-				// this is an anomaly (corruption or tampering), not mere absence.
-				log.Debug().Err(sliceErr).Str("path", plistPath).Str("username", username).Str("key", keyName).Msg("tal_apps_relaunch: TAL key is not an array; entries dropped")
+				// The TAL key exists but is not an array: an anomaly
+				// (corruption or tampering). The file record keeps the value
+				// as found, in entries_value, and the plist bytes.
+				log.Debug().Err(sliceErr).Str("path", plistPath).Str("username", username).Str("key", keyName).Msg("tal_apps_relaunch: TAL key is not an array; value kept on the file record")
+				notArray = v
 				if parseErr == nil {
 					parseErr = fmt.Errorf("parse entries key %q: %w", keyName, sliceErr)
 				}
@@ -310,8 +313,11 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 			extras[k] = v
 		}
 		if len(extras) > 0 {
-			fileData["other_top_level"] = extras
+			addPlistValues(fileData, "other_top_level", extras)
 		}
+	}
+	if notArray != nil {
+		addPlistValues(fileData, "entries_value", notArray)
 	}
 	if len(integrityIssues) > 0 {
 		fileData["integrity_issues"] = integrityIssues
@@ -321,9 +327,9 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 		switch {
 		case read.readFailed:
 			addTALReadFailurePrefix(fileData, raw)
-		case parsed == nil && raw != nil:
-			// The plist does not decode, but the record keeps all of its
-			// bytes: no evidence is lost (R4).
+		case raw != nil:
+			// The plist does not decode, or its TAL key is not an array, but
+			// the record keeps all of its bytes: no evidence is lost (R4).
 			fileData["plist_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
 		case slices.Contains(integrityIssues, "symbolic_link"):
 			// A symbolic link is not followed by design. Its metadata is the
@@ -423,17 +429,10 @@ func buildTALEntry(entry map[string]any, uuid, plistPath, keyName string, index 
 		"entry_index": index,
 		// Shallow-copy so each record owns its file map; consumers may mutate Data.
 		"file": maps.Clone(fileMeta),
-		// The full decoded entry dict, preserving every key. KNOWN LIMITATION: a
-		// nested plist <data> value decodes to []byte and a <date> to time.Time,
-		// which the record encoder serializes as bare base64 / RFC3339 — NOT
-		// kangal's {hex,base64,length} / {value,formatted} convention. Deferred:
-		// these types are not observed in real TAL entry dicts (BundleID/Path are
-		// strings, Hide is boolean, BackgroundState is integer) and the values are
-		// reversible (lossless); detecting them would mean walking the decoded tree
-		// on every record. Documented in docs/system/tal_apps_relaunch.md. Same
-		// applies to other_top_level above.
-		"entry": maps.Clone(entry),
 	}
+	// The full decoded entry dict, preserving every key, with the FIELD
+	// stand-ins for bytes, dates and NaN or infinite reals in entry_values.
+	addPlistValues(data, "entry", entry)
 	// Promote the most forensically-relevant fields for easy querying. macOS
 	// writes BundleID/Path/Hide/BackgroundState into each entry dict.
 	if bundleID, ok := entry[talEntryBundleID].(string); ok && bundleID != "" {

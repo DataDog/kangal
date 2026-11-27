@@ -712,7 +712,7 @@ func emitFileRecord(rctx hookRecord, fi os.FileInfo, read plistReadResult, failu
 		}
 	}
 	if read.parsed != nil {
-		data["plist"] = sanitizePrefPlist(read.parsed)
+		addPlistValues(data, "plist", sanitizePrefPlist(read.parsed))
 		extractedPrefFields(data, read.parsed)
 	}
 	return fn(baseRecord(rctx, data))
@@ -741,7 +741,7 @@ func extractedPrefFields(data map[string]any, parsed map[string]any) {
 	extracted := make(map[string]any, len(prefExtractKeys))
 	for _, k := range prefExtractKeys {
 		if v, ok := parsed[k]; ok {
-			extracted[k] = sanitizeExtractedValue(k, v)
+			extracted[k] = encodePayloadValue(sanitizeExtractedValue(k, v))
 		}
 	}
 	if len(extracted) > 0 {
@@ -969,17 +969,21 @@ func malformedScriptRecord(rctx hookRecord, sourceType loginHookSourceType, scri
 	})
 }
 
+// scriptItemRecord promotes the scriptItemKeys and the filedata fields of
+// item to the record, and keeps every other key of item in
+// item_other_keys, so no key of the item is lost.
 func scriptItemRecord(rctx hookRecord, sourceType loginHookSourceType, scriptsKey string, index int, item map[string]any, state *hooksState) types.Record {
-	extra := make(map[string]any, len(scriptItemKeys)+1)
-	for _, k := range scriptItemKeys {
-		if v, ok := item[k]; ok {
-			extra[k] = v
+	extra := make(map[string]any, len(scriptItemKeys)+4)
+	other := map[string]any{}
+	for k, v := range sanitizeScriptItem(item) {
+		if slices.Contains(scriptItemKeys, k) || strings.HasPrefix(k, "filedata_") {
+			extra[k] = encodePayloadValue(v)
+			continue
 		}
+		other[k] = encodePayloadValue(v)
 	}
-	if filedata, ok := item["filedata"].([]byte); ok {
-		setBytesField(extra, "filedata", filedata)
-	} else if filedata, ok := item["filedata"]; ok {
-		extra["filedata_type_issue"] = fmt.Sprintf("unexpected filedata type %T", filedata)
+	if len(other) > 0 {
+		extra["item_other_keys"] = other
 	}
 	return managedScriptRecord(rctx, sourceType, scriptsKey, index, state, extra)
 }
@@ -1190,12 +1194,12 @@ func payloadProfileRecord(payload map[string]any, payloadType, walkPath string, 
 		"source_type":       string(sourceProfilePayload),
 		"record_kind":       string(kindProfile),
 		"PayloadType":       payloadType,
-		"payload":           bounded,
+		"payload":           encodePayloadValue(bounded),
 		"payload_walk_path": walkPath,
 	}
 	for _, k := range []string{"PayloadIdentifier", "PayloadUUID", "PayloadDisplayName"} {
 		if v, ok := bounded[k]; ok {
-			data[k] = v
+			data[k] = encodePayloadValue(v)
 		}
 	}
 	extractedPrefFields(data, bounded)
@@ -1237,14 +1241,14 @@ func sanitizeScriptArray(raw any) any {
 	return out
 }
 
+// sanitizeScriptItem returns a copy of a login script item with every key.
+// A []byte filedata becomes filedata_size, filedata_sha1 and
+// filedata_base64; a filedata of another type stays and gets
+// filedata_type_issue.
 func sanitizeScriptItem(item map[string]any) map[string]any {
-	out := make(map[string]any, len(scriptItemKeys)+1)
-	for _, k := range scriptItemKeys {
-		if v, ok := item[k]; ok {
-			out[k] = v
-		}
-	}
+	out := maps.Clone(item)
 	if filedata, ok := item["filedata"].([]byte); ok {
+		delete(out, "filedata")
 		setBytesField(out, "filedata", filedata)
 	} else if filedata, ok := item["filedata"]; ok {
 		out["filedata_type_issue"] = fmt.Sprintf("unexpected filedata type %T", filedata)

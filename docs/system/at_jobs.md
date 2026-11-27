@@ -32,7 +32,7 @@ One job spool entry or an unmatched queue entry. For malformed filenames, Kangal
 
 ### `atrun_daemon`
 
-One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` command result (`atq_command_*`, `atq_invoked_at`, `atq_jobs_parsed`, `atq_unparsed_lines`, `atq_output_raw`). Kangal writes it after the file stages. An error or a cancellation before that point stops the record.
+One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` command result (`atq_command_*`, `atq_invoked_at`, `atq_jobs_parsed`, `atq_unparsed_lines`, `atq_output_raw`, `atq_stderr`). Kangal writes it after the file stages. An error or a cancellation before that point stops the record.
 
 ### `collection_error`
 
@@ -64,6 +64,7 @@ This module adds:
 - `read`: Kangal found the file but could not read its content. The item record has `read_error`.
 - `at_c`: `at -c` failed for a job with no spool file content in the record. The job record has `at_c_command_error`.
 - `enrichment`: `at -c` failed for a job whose spool file content is in the record. The record keeps the spool file content, so no evidence is missing.
+- `stderr`: `atq` exited 0 and wrote stderr. The `atrun_daemon` record keeps it in `atq_stderr`, so no evidence is missing. This does not set `partial`.
 
 ## Data formatting
 
@@ -71,8 +72,8 @@ This module adds:
 - **Body parsing (phased):** Kangal parses the body in four phases. The first phase is the preamble: `#!`, `# atrun`, `# mail`, `umask`, and Apple `export VAR=value` lines with physical-line continuations. The second phase is the generated `cd … || { … }` wrapper, also with a multiline working directory. The third phase is the `OLDPWD` boilerplate after the wrapper. The last phase is the user command lines.
 - **Execution state:** derived from mode bits and decoded schedule (`queued`, `queued_due`, `processed`, `processed_pending_unlink`, `not_executable`).
 - **Reconciliation:** `seen_in_file` / `seen_in_atq` with fingerprint `queue|job_id` or POSIX `job_id|decimal` when queue is absent.
-- **Command enrichment:** `atq -v` once per run and `at -c` per job reference; failures captured without aborting collection. `at_c_job_ref` is the exact argument passed to `at -c` (usually the spool filename).
-- **Whole reads:** Kangal reads job, control and output spool files whole. It keeps all of the `atq` and `at -c` stdout, and all of their stderr in the error text.
+- **Command enrichment:** `/usr/bin/atq -v` once per run and `/usr/bin/at -c` per job reference; failures captured without aborting collection. `at_c_job_ref` is the exact argument passed to `at -c` (usually the spool filename).
+- **Whole reads:** Kangal reads job, control and output spool files whole. It keeps all of the `atq` and `at -c` stdout, and all of their stderr in the error text. The stderr of an `atq` run that exits 0 is in `atq_stderr`.
 - **`.SEQ` control file:** best-effort `seq_value_hex` / `seq_value_decimal` / `seq_parse_error`.
 
 ## Field reference
@@ -429,7 +430,7 @@ Number of possible file matches for an ambiguous POSIX job. Included when greate
 
 **Source:** `atq` output or command result
 
-Command provenance on `atrun_daemon` and file/command-only jobs, when available.
+Command provenance on `atrun_daemon` and file/command-only jobs, when available: `/usr/bin/atq -v`.
 
 ### `data.atq_command_error`
 
@@ -454,6 +455,12 @@ Queue-command invocation time. `atrun_daemon` only; not included when unavailabl
 **Source:** `atq` output or command result
 
 All non-empty queue-command output. `atrun_daemon` only.
+
+### `data.atq_stderr`, `data.atq_stderr_base64`
+
+**Source:** `atq` command result
+
+All stderr of an `atq` run that exited 0. `atq_stderr` holds valid UTF-8 text. `atq_stderr_base64` holds the bytes in base64 when they are not valid UTF-8. `atrun_daemon` only. Absent when stderr is empty or the run failed: a failed run keeps its stderr in `atq_command_error`.
 
 ### `data.atq_jobs_parsed`
 
@@ -483,7 +490,7 @@ Exact job argument passed to `at -c`. Uses the full spool filename when known, o
 
 **Source:** `at -c` command result
 
-Job-body command, when available.
+Job-body command, when available: `/usr/bin/at -c <job>`.
 
 ### `data.at_c_output`
 
@@ -598,7 +605,8 @@ Fallback override plist read error. This field is absent when it is empty.
 **Source:** Read of the atrun plist for the `Disabled` fallback
 
 Present when the fallback read or parse fails. `path` identifies the file.
-`parse_error` gives the error, and `evidence_partial` is `true`.
+`parse_error` gives the error. `evidence_partial` is `true` only when bytes are lost:
+the read failed after some bytes or kept no bytes.
 When the read fails, the `atrun_daemon` record and
 each `job` record set `data.evidence_partial` to `true`. The status
 `source_errors` also has an entry under the plist path. When the plist does not
@@ -662,7 +670,7 @@ From a live run as a user that is not root, on a host with no at jobs. `atrun` i
       "source": "launchctl print system/com.apple.atrun; plist fallback /System/Library/LaunchDaemons/com.apple.atrun.plist"
     },
     "atq_command_attempted": true,
-    "atq_command_invocation": "atq -v",
+    "atq_command_invocation": "/usr/bin/atq -v",
     "atq_invoked_at": "2026-11-20T22:42:41.46386Z"
   }
 }

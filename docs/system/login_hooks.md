@@ -267,15 +267,21 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** `com.apple.loginwindow.plist` or managed plist — selected script-entry conversion
 
-Decoded plist when parsing succeeds, with other top-level keys unchanged.
-Dictionary entries inside `loginscripts` and `logoutscripts` keep only the script keys listed below, plus converted `filedata`.
-Kangal does not include other script-entry keys. Non-dictionary members are unchanged.
+Decoded plist when parsing succeeds, with every key.
+Dictionary entries inside `loginscripts` and `logoutscripts` keep every key, with converted `filedata`. Non-dictionary members are unchanged.
+Bytes become base64 text, a date becomes its RFC 3339 text and a NaN or infinite real becomes its text, so the record always encodes as JSON. `plist_values` gives the details of each changed value.
+
+### `data.plist_values`
+
+**Source:** Decoded plist
+
+A map from the JSON Pointer of a changed value in `plist` (for example `/loginscripts/0/Weight`) to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
 
 ### `data.extracted`
 
 **Source:** Plist — selected keys
 
-Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and base64, not raw bytes. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
+Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and base64, not raw bytes. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
 
 Populated from the selected payload keys when they exist.
 
@@ -479,6 +485,12 @@ SHA-1 of the source `filedata` bytes. Included with `data.filedata_base64`.
 
 Unexpected type for `filedata` in the plist.
 
+### `data.item_other_keys`
+
+**Source:** Plist — script item
+
+Every key of the script item that the record does not promote, with its value. The promoted keys are `filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, `PayloadType` and the `filedata_*` fields. A non-byte `filedata` value is here too. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text. Absent when the item has no other key.
+
 ### `data.malformed`
 
 **Source:** Derived
@@ -509,7 +521,7 @@ Which loginwindow plist supplied the observed value.
 
 **Source:** Profile payload — copy of selected keys
 
-Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only.
+Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only. A value that JSON cannot carry becomes text: bytes become base64, a NaN or infinite real becomes its text (for example `NaN`), and a date outside the years 0–9999 becomes its RFC 3339 text.
 
 `data.extracted` copies only `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, and `logoutscripts`.
 Values can be string, number, boolean, null, array, or object. Kangal includes these keys only when they exist in the source.
@@ -519,13 +531,11 @@ Kangal does not include `data.extracted` itself when none of these keys occur.
 Kangal does not include other payload keys. Invalid profile script-array shapes become an object with string `scripts_parse_error`.
 Invalid preference script-array shapes are unchanged. Non-dictionary array members are unchanged in either path.
 
-Dictionary script entries in `data.plist`, `data.extracted`, and `data.payload` keep only these source keys:
-`filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, and `PayloadType`.
-The values can be string, number, boolean, null, array, or object. They occur only when their source key exists.
-Kangal does not include unknown script-entry keys. Kangal replaces byte `filedata` with these fields in that same script object:
+Dictionary script entries in `data.plist`, `data.extracted`, and `data.payload` keep every source key.
+The values can be string, number, boolean, null, array, or object. Kangal replaces byte `filedata` with these fields in that same script object:
 
 `filedata_size`, `filedata_sha1`, and `filedata_base64` occur together, including for an empty byte value.
-For a non-byte `filedata`, only `filedata_type_issue` occurs. Other source values keep their source types.
+A non-byte `filedata` stays, and `filedata_type_issue` is added. Other source values keep their source types.
 
 ### `data.payload_walk_path`
 

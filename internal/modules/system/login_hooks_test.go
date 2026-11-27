@@ -1838,3 +1838,43 @@ func TestLoginHooksStatusContract(t *testing.T) {
 	}
 	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }
+
+// A login script item keeps every key: the file record plist keeps the whole
+// item, and the managed_script record keeps the keys that it does not
+// promote in item_other_keys.
+func TestLoginHooksScriptItemKeepsEveryKey(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "com.apple.mcxloginscripts.plist")
+	writeBytes(t, managed, []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>loginscripts</key><array><dict>
+<key>filename</key><string>a.sh</string>
+<key>filedata</key><data>ZWNobyBoaQo=</data>
+<key>ExtraKey</key><string>kept</string>
+<key>Weight</key><real>nan</real>
+</dict></array></dict></plist>`))
+
+	recs := collectLoginHooks(t, testHooksModule(nil, []string{managed}, nil))
+	scripts := recordsByKind(recs, kindManagedScript)
+	if len(scripts) != 1 {
+		t.Fatalf("managed_script records = %d, want 1", len(scripts))
+	}
+	other, _ := scripts[0].Data["item_other_keys"].(map[string]any)
+	if scripts[0].Data["filename"] != "a.sh" || scripts[0].Data["filedata_sha1"] == nil || other["ExtraKey"] != "kept" || other["Weight"] != "NaN" {
+		t.Fatalf("managed_script record = %v, want filename, filedata fields and item_other_keys", scripts[0].Data)
+	}
+	files := recordsByKind(recs, kindFile)
+	if len(files) != 1 {
+		t.Fatalf("file records = %d, want 1", len(files))
+	}
+	plistValue, _ := files[0].Data["plist"].(map[string]any)
+	items, _ := plistValue["loginscripts"].([]any)
+	item, _ := items[0].(map[string]any)
+	if item["ExtraKey"] != "kept" || item["Weight"] != "NaN" || item["filedata_base64"] == nil {
+		t.Fatalf("file record plist item = %v, want every key", item)
+	}
+	for _, rec := range recs {
+		if _, err := rec.JSONLine(); err != nil {
+			t.Fatalf("record %v does not encode: %v", rec.Data["record_kind"], err)
+		}
+	}
+}

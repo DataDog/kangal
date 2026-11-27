@@ -962,8 +962,8 @@ func TestStatusContractTALAppsRelaunch(t *testing.T) {
 // decode keeps its raw bytes in the file record (R8), so it counts in
 // plist_unparsed_count and does not set partial (R4). A malformed entry
 // keeps its raw value, so it does not set partial. A TAL key that is not an
-// array loses its entries: the file record has evidence_partial, the record
-// counts in plist_errors, adds an issue and sets partial.
+// array keeps its value in entries_value and the plist bytes: it counts in
+// plist_unparsed_count and does not set partial.
 func TestTALAppsRelaunchStatusCounters(t *testing.T) {
 	good, bad, lost := t.TempDir(), t.TempDir(), t.TempDir()
 	writeTALPlist(t, good, talUUID, map[string]any{
@@ -1009,15 +1009,15 @@ func TestTALAppsRelaunchStatusCounters(t *testing.T) {
 
 	setTALHomes(t, lost)
 	recs, status = collectTALWithStatus(t)
-	if status.Data["plist_errors"] != 1 || status.Data["evidence_partial_emitted"] != 1 || status.Data["partial"] != true {
-		t.Errorf("lost home: status = %v, want plist_errors 1, evidence_partial_emitted 1, partial", status.Data)
+	if status.Data["plist_errors"] != 0 || status.Data["plist_unparsed_count"] != 1 || status.Data["partial"] != false {
+		t.Errorf("non-array home: status = %v, want plist_unparsed_count 1, plist_errors 0, not partial", status.Data)
 	}
-	issues, _ := status.Data["source_issues"].([]map[string]any)
-	if len(issues) != 1 || issues[0]["kind"] != "plist" || issues[0]["path"] != lostPath {
-		t.Errorf("lost home: source_issues = %v, want one plist issue for %s", issues, lostPath)
+	lostBytes, err := os.ReadFile(lostPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(recs) != 1 || recs[0].Data["evidence_partial"] != true {
-		t.Errorf("lost home: records = %v, want one file record with evidence_partial", recs)
+	if len(recs) != 1 || recs[0].Data["entries_value"] != "not-an-array" || recs[0].Data["plist_raw_base64"] != base64.StdEncoding.EncodeToString(lostBytes) || recs[0].Data["evidence_partial"] != nil {
+		t.Errorf("non-array home: records = %v, want one file record with entries_value and plist_raw_base64, not partial", recs)
 	}
 }
 

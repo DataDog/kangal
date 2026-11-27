@@ -109,11 +109,10 @@ Kangal reads only regular plist files and follows symlinks that point to regular
 It reads each plist whole, at any size.
 Devices and FIFOs cause a read error without a content read.
 
-A read that stops after some bytes keeps these bytes as a prefix. A failed parse keeps all bytes read.
-When JSON cannot encode the decoded plist (for example a NaN real), Kangal sets `plist` to `null`,
-keeps the whole file in `plist_raw_base64` and the encoder error in `parse_error`.
-No evidence is missing, so the record has no `evidence_partial`. The output writer splits a large record into
-[linked chunk events](../guide/output.md#large-output-records).
+A read that stops after some bytes keeps these bytes as a prefix, with `evidence_partial`.
+A failed parse keeps all bytes read. No evidence is missing, so the record has no `evidence_partial`.
+In `plist`, values that JSON cannot carry get a text stand-in (see `data.plist_values`).
+The output writer splits a large record into [linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -245,7 +244,13 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Full decoded `Info.plist`
 
-Full decoded `Info.plist`. Known keys include `CFBundleExecutable`, `OSBundleRequired`, and `IOKitPersonalities`. Kangal keeps unknown source keys. `null` on decode failure. Nested bytes use base64 and dates use RFC3339 strings. These values have no type tag to distinguish them from source text.
+Full decoded `Info.plist`. Known keys include `CFBundleExecutable`, `OSBundleRequired`, and `IOKitPersonalities`. Kangal keeps unknown source keys. `null` on decode failure. Bytes become base64 text, a date becomes its RFC 3339 text and a NaN or infinite real becomes its text (for example `NaN` or `+Inf`). So the record always encodes as JSON. `plist_values` gives the details of each changed value.
+
+### `data.plist_values`
+
+**Source:** Decoded plist
+
+A map from the JSON Pointer of a changed value in `plist` (for example `/IOKitPersonalities/0/IOProbeScore`) to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
 
 ### `data.plist_sha1`
 
@@ -548,7 +553,7 @@ Full collected anomaly row, with unknown source columns and any scan or parse di
 
 **Source:** Plist file read
 
-File bytes in base64, present on a failed read, a failed parse or a decoded plist that JSON cannot encode.
+File bytes in base64, present on a failed read or a failed parse.
 A read that stops after some bytes keeps these bytes. Otherwise the field holds the whole file.
 
 ### `data.plist_raw_sha1`
@@ -579,7 +584,7 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 **Source:** Plist read or parse error, or bundle-path `Lstat`
 
-`true` when Kangal cannot read or parse the full plist, and on a stat-failure placeholder.
+`true` when Kangal cannot read the full plist (the read stops after some bytes or keeps no bytes), and on a stat-failure placeholder. A plist that does not decode but whose bytes `plist_raw_base64` keeps whole does not set this field.
 An `Info.plist` that does not exist does not set this field: see `data.bundle_incomplete`.
 Splitting a full record into chunks does not set this field.
 
@@ -588,12 +593,6 @@ Splitting a full record into chunks does not set this field.
 **Source:** Plist file open and bundle `Lstat`
 
 `true` when the bundle has no `Info.plist` on disk. Some built-in kexts, for example `iPodDriver.kext`, have no `Info.plist`. A missing file is an observed fact, not lost evidence, so the record keeps `plist_error` and `load_status: "unknown"` without `evidence_partial`. Absent when the bundle has an `Info.plist`.
-
-### `data.parse_error`
-
-**Source:** JSON encoding of the record
-
-Error text when JSON cannot encode the decoded plist, for example a NaN real. Then `plist` is `null` and `plist_raw_base64` holds the whole file.
 
 Source: [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 

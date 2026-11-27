@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1584,5 +1585,36 @@ func TestReadBTMStoreWithMetadataSetsFileSHA1(t *testing.T) {
 	}
 	if got, want := meta.toMap()["sha1"], sha1Sum(content); got != want {
 		t.Errorf("file.sha1 = %v, want %s", got, want)
+	}
+}
+
+// The decoded archive view resolves nested references at any depth, ends a
+// cycle at a uid without value, and keeps a NaN leaf as text.
+func TestNormalizeArchiveValueVisitedSet(t *testing.T) {
+	objects := []any{
+		"$null",
+		map[string]any{"child": plist.UID(2)},
+		map[string]any{"child": plist.UID(3)},
+		map[string]any{"child": plist.UID(4), "weight": math.NaN()},
+		map[string]any{"back": plist.UID(1), "leaf": "deep"},
+	}
+	view := normalizeArchiveValue(plist.UID(1), objects, map[int]bool{})
+	level := view.(map[string]any)
+	for depth := 1; depth <= 4; depth++ {
+		value, ok := level["value"].(map[string]any)
+		if !ok {
+			t.Fatalf("depth %d: value = %v, want the resolved object", depth, level["value"])
+		}
+		if depth == 3 && value["weight"] != "NaN" {
+			t.Fatalf("weight = %v, want NaN text", value["weight"])
+		}
+		if depth == 4 {
+			back := value["back"].(map[string]any)
+			if value["leaf"] != "deep" || back["uid"] != 1 || back["value"] != nil {
+				t.Fatalf("depth 4 = %v, want leaf and a uid-only back reference", value)
+			}
+			return
+		}
+		level = value["child"].(map[string]any)
 	}
 }

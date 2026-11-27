@@ -8,6 +8,7 @@ package system
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -272,8 +273,8 @@ func TestParseAtqMacOSLineRejectsNonASCIIQueue(t *testing.T) {
 
 func TestCollectAtqRecordsAttemptedCommandError(t *testing.T) {
 	m := newAtJobsModule()
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", errors.New("permission denied")
 	}
 	got := m.collectAtq(t.Context())
 	if !got.Attempted {
@@ -604,8 +605,8 @@ func TestAtJobsReconciliationWithAtq(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqFixtureLine(), "atq (test)", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqFixtureLine(), "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -639,9 +640,9 @@ func TestAtJobsCommandOnlyRecord(t *testing.T) {
 	dir := t.TempDir()
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
-			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -686,9 +687,9 @@ func TestAtJobsCommandOnlyRecordIncludesAtCByDefault(t *testing.T) {
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
 	m.atCDisabled = false
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
-			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 	}
 	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
 		return "#!/bin/sh\necho from at -c\n", "at -c " + jobID, nil
@@ -726,8 +727,8 @@ func TestAtJobsEmitsUnparsedAtqLines(t *testing.T) {
 		"this is not a valid atq row\n"
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return atqStdout, "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return atqStdout, "", "atq -v", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -785,8 +786,8 @@ func TestAtJobsEmptyAtqSetsMismatchReason(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -843,8 +844,8 @@ func TestAtJobsAtqCommandError(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", errors.New("permission denied")
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -1077,8 +1078,8 @@ func TestAtJobsAtqErrorOnEmptyQueueInStatusRecord(t *testing.T) {
 	dir := t.TempDir()
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", errors.New("permission denied")
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -1300,10 +1301,10 @@ func TestAtJobsDuplicateAtqFingerprintEmitted(t *testing.T) {
 	dir := t.TempDir()
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
 			"Thu Apr 27 07:46:00 2021 jsmith a a0001a019bdcd2\n" +
-			"Fri May 26 12:00:00 2026 jsmith a a0001a019bdcd2\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith a a0001a019bdcd2\n", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2022,9 +2023,9 @@ func TestAtCDefaultAttemptsCommandOnlyAtqJob(t *testing.T) {
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
 	m.atCDisabled = false
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
-			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2128,8 +2129,8 @@ func macOSAtqDoneFixtureLine() string {
 
 func TestCollectAtqUsesVerboseInvocation(t *testing.T) {
 	m := newAtJobsModule()
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqDoneFixtureLine(), "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqDoneFixtureLine(), "", "atq -v", nil
 	}
 	res := m.collectAtq(t.Context())
 	if res.Invocation != "atq -v" {
@@ -2149,8 +2150,8 @@ func TestCollectAtqUsesVerboseInvocation(t *testing.T) {
 
 func TestCollectAtqPreservesStdoutOnError(t *testing.T) {
 	m := newAtJobsModule()
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqFixtureLine(), "atq -v", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqFixtureLine(), "", "atq -v", errors.New("permission denied")
 	}
 	res := m.collectAtq(t.Context())
 	if !strings.Contains(res.Err, "permission denied") {
@@ -2167,8 +2168,8 @@ func TestAtJobsCollectAtqErrorPreservesStdoutOnStatusRecord(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqFixtureLine(), "atq -v", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqFixtureLine(), "", "atq -v", errors.New("permission denied")
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2213,8 +2214,8 @@ func TestAtJobsPOSIXAtqUniqueFileMatch(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "26    Tue Apr 27 07:46:00 2021\n", "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "26    Tue Apr 27 07:46:00 2021\n", "", "atq -v", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2245,8 +2246,8 @@ func TestAtJobsPOSIXAtqAmbiguousJobIDEmitsCommandOnly(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "b0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "26    Tue Apr 27 07:46:00 2021\n", "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "26    Tue Apr 27 07:46:00 2021\n", "", "atq -v", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2508,8 +2509,8 @@ func TestAtJobsStatusContract(t *testing.T) {
 func TestAtJobsStatusRecordsAtqFailure(t *testing.T) {
 	m := newEmptyAtJobsModule(t)
 	m.atqDisabled = false
-	m.atqRunner = func(context.Context) (string, string, error) {
-		return "", "atq -v", errors.New("exit status 1: permission denied")
+	m.atqRunner = func(context.Context) (string, string, string, error) {
+		return "", "", "atq -v", errors.New("exit status 1: permission denied")
 	}
 	recs, err := collectSystemTestModule(t.Context(), m, nil)
 	if err != nil {
@@ -2619,8 +2620,8 @@ func TestAtJobsStatusAtrunPlistUnparsedKeepsEvidence(t *testing.T) {
 func TestAtJobsStatusAtqFailureWithOutput(t *testing.T) {
 	m := newEmptyAtJobsModule(t)
 	m.atqDisabled = false
-	m.atqRunner = func(context.Context) (string, string, error) {
-		return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", errors.New("exit status 1")
+	m.atqRunner = func(context.Context) (string, string, string, error) {
+		return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", errors.New("exit status 1")
 	}
 	recs, err := collectSystemTestModule(t.Context(), m, nil)
 	if err != nil {
@@ -2704,8 +2705,8 @@ func TestAtJobsStatusAtCFailure(t *testing.T) {
 				m.targetsResolver = func() atTargets { return atTargets{JobsDirs: []string{jobsDir}} }
 			} else {
 				m.atqDisabled = false
-				m.atqRunner = func(context.Context) (string, string, error) {
-					return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+				m.atqRunner = func(context.Context) (string, string, string, error) {
+					return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 				}
 			}
 			recs, err := collectSystemTestModule(t.Context(), m, nil)
@@ -2826,5 +2827,44 @@ func TestAtJobsFileObjectHasWholeContentSHA1(t *testing.T) {
 	}
 	if len(seen) < 4 {
 		t.Errorf("records with sha1 = %v, want a job, a spool control, an output spool and an access control record", seen)
+	}
+}
+
+// The stderr of an atq run that exits 0 is kept whole on the atrun_daemon
+// record, as base64 when it is not valid UTF-8, and is a stderr issue.
+func TestAtqStderrOnSuccessKept(t *testing.T) {
+	for _, tc := range []struct{ stderr, key string }{
+		{"atq: warning\n", "atq_stderr"},
+		{"atq: \xff\xfe", "atq_stderr_base64"},
+	} {
+		m := newEmptyAtJobsModule(t)
+		m.atqDisabled = false
+		m.atqRunner = func(context.Context) (string, string, string, error) {
+			return "", tc.stderr, "atq -v", nil
+		}
+		recs, err := collectSystemTestModule(t.Context(), m, nil)
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		want := tc.stderr
+		if tc.key == "atq_stderr_base64" {
+			want = base64.StdEncoding.EncodeToString([]byte(tc.stderr))
+		}
+		var daemon, status map[string]any
+		for _, r := range recs {
+			switch r.Data["record_kind"] {
+			case atKindAtrunDaemon:
+				daemon = r.Data
+			case collection.StatusRecordKind:
+				status = r.Data
+			}
+		}
+		if daemon[tc.key] != want {
+			t.Errorf("%s = %v, want %q", tc.key, daemon[tc.key], want)
+		}
+		issues, _ := status["source_issues"].([]map[string]any)
+		if len(issues) != 1 || issues[0]["kind"] != "stderr" || status["partial"] != false {
+			t.Errorf("status = %v, want one stderr issue and partial false", status)
+		}
 	}
 }

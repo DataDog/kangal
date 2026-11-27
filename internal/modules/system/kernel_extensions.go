@@ -1052,7 +1052,7 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 	// when there is nothing to report.
 	// Explicit nil (not typed-nil map) so interface comparison works correctly.
 	if plistData != nil {
-		data["plist"] = plistData
+		addPlistValues(data, "plist", plistData)
 	} else {
 		data["plist"] = nil
 	}
@@ -1092,7 +1092,6 @@ func emitKextRecord(ctx context.Context, kextPath, canonicalBundlePath string, b
 		ToolVersion:   types.Version,
 		Data:          data,
 	}
-	keepPlistBytesForUnencodableValue(&rec, plistRaw)
 	return true, fn(rec)
 }
 

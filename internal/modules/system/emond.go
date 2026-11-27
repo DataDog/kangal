@@ -415,7 +415,7 @@ func normalizeEmondValue(v any) any {
 	case time.Time:
 		return t.UTC().Format(time.RFC3339Nano)
 	default:
-		return v
+		return encodePayloadValue(v)
 	}
 }
 

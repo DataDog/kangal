@@ -56,7 +56,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `entries_emitted`: `entry` records, malformed members included.
 - `malformed_entries_emitted`: `entry` records for a member that is not a dictionary. The record keeps the source value, so this counter does not set `partial`.
 - `plist_errors`: `file` records with `plist_error` and `evidence_partial`. Each one is also a `plist` issue in `source_issues`.
-- `plist_unparsed_count`: `file` records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
+- `plist_unparsed_count`: `file` records for a plist that does not decode, or whose `TALAppsToRelaunchAtLogin` value is not an array. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
 - `symlinks_excluded`: `file` records for a symbolic link. Kangal does not follow a symbolic link, by design. The `file` record has `plist_error`. This counter does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 - `data_vaults_excluded` and `protected_by_macos_excluded`: homes and ByHost directories that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
@@ -66,10 +66,10 @@ In the field reference, "Always" means on every `file` and `entry` record.
 ## Data formatting
 
 `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
-`data.entry` and `data.other_top_level` keep unknown source keys. Nested plist
-bytes become bare base64 strings. Dates become bare RFC3339 strings. The output
-has no source-type tag for these values. Ordinary text can look like base64 or
-a date. Do not identify bytes or dates from their appearance alone.[^source]
+`data.entry`, `data.other_top_level` and `data.entries_value` keep unknown source keys.
+Nested plist bytes become base64 text, dates become RFC 3339 text and a NaN or
+infinite real becomes its text. So the record always encodes as JSON. The
+`<field>_values` map gives the source type of each changed value.[^source]
 
 ## Field reference
 
@@ -163,7 +163,7 @@ Stat, integrity, read, decode, or array-type diagnostic. Only on failure.
 
 **Source:** ByHost login-window plist bytes
 
-All bytes of a plist that does not decode, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
+All bytes of a plist that does not decode, or whose relaunch value is not an array, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
 
 ### `data.plist_raw_sha1`, `data.plist_raw_original_length` and `data.plist_raw_truncated`
 
@@ -175,7 +175,7 @@ Only on a `file` record of a read that stops after some bytes. `plist_raw_sha1` 
 
 **Source:** Kangal derivation
 
-`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
+`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, or a failed read. A relaunch value that is not an array does not set it: the record keeps the value in `entries_value` and all bytes in `plist_raw_base64`. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
 
 ### `data.integrity_issues`
 
@@ -188,6 +188,24 @@ Only on a `file` record of a read that stops after some bytes. `plist_raw_sha1` 
 **Source:** Source plist outside `TALAppsToRelaunchAtLogin`
 
 Decoded top-level dictionary without the TAL array. Only when other keys exist. Kangal keeps unknown keys.
+
+### `data.other_top_level_values`
+
+**Source:** Kangal derivation from `other_top_level`
+
+A map from the JSON Pointer of a changed value in `other_top_level` to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
+
+### `data.entries_value`
+
+**Source:** Source plist `TALAppsToRelaunchAtLogin`
+
+The relaunch value as found, when it is not an array. Only on `file` records. The record also has `plist_error`, and `entry_count` is 0.
+
+### `data.entries_value_values`
+
+**Source:** Kangal derivation from `entries_value`
+
+A map from the JSON Pointer of a changed value in `entries_value` to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
 
 ### `data.bundle_identifier`
 
@@ -279,6 +297,12 @@ Source plist path. Always on entries.
 **Source:** Source relaunch-array member
 
 Full decoded member dictionary, with unknown keys. Only dictionary members.
+
+### `data.entry_values`
+
+**Source:** Kangal derivation from `entry`
+
+A map from the JSON Pointer of a changed value in `entry` to its details. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when no value changed.
 
 ### `data.entry_parse_error`
 
