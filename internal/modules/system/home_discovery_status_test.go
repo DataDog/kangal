@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -177,43 +176,5 @@ func TestEmitHomeDiscoveryFailuresSinkError(t *testing.T) {
 	var sinkErr *collection.SinkError
 	if !errors.As(err, &sinkErr) || !errors.Is(err, sentinel) {
 		t.Errorf("err = %v, want *SinkError wrapping the sink error", err)
-	}
-}
-
-func TestEmitPluginRecordThroughStatusCountsChunks(t *testing.T) {
-	var recs []types.Record
-	st := newTestStatus(func(r types.Record) error { recs = append(recs, r); return nil })
-	small := types.Record{Module: "launch_items", Data: map[string]any{"record_kind": "bundle"}}
-	if err := emitPluginRecord(context.Background(), st, small); err != nil {
-		t.Fatal(err)
-	}
-	big := types.Record{Module: "launch_items", Data: map[string]any{"record_kind": "bundle", "blob": strings.Repeat("x", 2*pluginRecordLimit)}}
-	if err := emitPluginRecord(context.Background(), st, big); err != nil {
-		t.Fatal(err)
-	}
-	data := finishTestStatus(t, st, &recs)
-	chunks := 0
-	for _, rec := range recs {
-		if rec.Data["record_kind"] == "evidence_chunk" {
-			chunks++
-		}
-	}
-	if chunks == 0 || data["chunks_emitted"] != chunks {
-		t.Errorf("chunks_emitted = %v, want %d evidence_chunk records", data["chunks_emitted"], chunks)
-	}
-	if data["records_emitted"] != len(recs)-1 {
-		t.Errorf("records_emitted = %v, want %d", data["records_emitted"], len(recs)-1)
-	}
-}
-
-func TestEmitPluginRecordThroughStatusSinkError(t *testing.T) {
-	sentinel := errors.New("sink")
-	calls := 0
-	st := newTestStatus(func(types.Record) error { calls++; return sentinel })
-	big := types.Record{Data: map[string]any{"record_kind": "bundle", "blob": strings.Repeat("x", 2*pluginRecordLimit)}}
-	err := emitPluginRecord(context.Background(), st, big)
-	var sinkErr *collection.SinkError
-	if !errors.As(err, &sinkErr) || calls != 1 {
-		t.Errorf("err = %v, calls = %d, want *SinkError after one call", err, calls)
 	}
 }

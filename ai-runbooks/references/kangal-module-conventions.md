@@ -56,10 +56,8 @@ deviations that new code must not reuse:
   phases (use OUT-7's provider-failure rule);
 - the per-root `source_status` data records of the `system` plugin-bundle
   modules: data records, not a second status record (OUT-4);
-- module-written chunk records in `execution/process.go`,
-  `execution/shell_history.go`, `network/wireless.go`,
-  `system/connected_devices.go`, and `system/plugin_records.go` with its
-  callers (emit each record whole; the output writer splits it, BOUNDS).
+- module-written chunk records in `execution/process.go` (emit each record
+  whole; the output writer splits it, BOUNDS).
 
 ## FIELD: field naming
 

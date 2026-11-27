@@ -50,19 +50,6 @@ func TestPluginAccountHomesMalformedEvidence(t *testing.T) {
 	}
 }
 
-func TestPluginHomeDiscoveryOutputBound(t *testing.T) {
-	buffer := &pluginHomeOutput{}
-	if _, err := buffer.Write([]byte(strings.Repeat("x", 8<<20))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := buffer.Write([]byte("extra")); err == nil {
-		t.Error("Write past the 8 MiB cap returned nil, want error")
-	}
-	if buffer.Len() != 8<<20 {
-		t.Errorf("buffer.Len() = %d, want %d", buffer.Len(), 8<<20)
-	}
-}
-
 func TestPluginAccountHomesMixedTypesRemainCoverageEvidence(t *testing.T) {
 	accounts := []map[string]any{{"dsAttrTypeStandard:UniqueID": []any{"501"}, "dsAttrTypeStandard:RecordName": []any{"fixture", false}, "dsAttrTypeStandard:NFSHomeDirectory": []any{"/Users/fixture", uint64(7), "/Volumes/Users/fixture"}}}
 	raw, err := plist.Marshal(accounts, plist.BinaryFormat)

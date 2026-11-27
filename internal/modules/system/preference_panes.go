@@ -73,7 +73,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		snapshot = run.Snapshot()
 	}
 	st := collection.NewStatus(collection.StatusEnvelope{Module: m.Name(), Category: m.Category(), Hostname: snapshot.Hostname(), CollectionID: snapshot.CollectionID()}, emit)
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "enrichment_failed_count", "symlinks_excluded", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "enrichment_failed_count", "symlinks_excluded", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -84,7 +84,7 @@ func (m preferencePanesModule) Stream(ctx context.Context, run *collection.Run, 
 		delete(data, "bundle_path") // The record envelope owns the source path.
 		data["record_kind"], data["scope"] = kind, root.Scope
 		r := types.Record{Module: m.Name(), Category: m.Category(), CollectionID: snapshot.CollectionID(), Hostname: snapshot.Hostname(), Username: root.Username, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: description, SourcePath: path, Tool: "kangal", ToolVersion: types.Version, Data: data}
-		return emitPluginRecord(ctx, st, r)
+		return st.Emit(r)
 	}
 	if err := ctx.Err(); err != nil {
 		return err

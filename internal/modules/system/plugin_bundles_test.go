@@ -209,8 +209,8 @@ func TestSharedPluginExecutableLinkObservation(t *testing.T) {
 // TestSharedPluginBundleDecodesLargePlist checks that the plugin-bundle
 // reader (directory_service_plugins, preference_panes, spotlight_importers
 // and quicklook_plugins) reads and decodes the whole Info.plist, with no size
-// cap: a 9 MiB valid plist is decoded and is not partial. The output writer
-// splits the large record into linked chunks.
+// cap: a 9 MiB valid plist is decoded and is not partial. The module emits
+// the record whole; the output writer splits a large record.
 func TestSharedPluginBundleDecodesLargePlist(t *testing.T) {
 	root := prefTestRoot(t)
 	values := prefTestValues()
@@ -225,11 +225,7 @@ func TestSharedPluginBundleDecodesLargePlist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parent := prefTestData(records)[0]
-	if parent.Data["evidence_chunked"] != true {
-		t.Errorf("parent evidence_chunked = %v, want true", parent.Data["evidence_chunked"])
-	}
-	data := pluginTestReconstructData(t, records, parent)
+	data := prefTestData(records)[0].Data
 	if data["evidence_partial"] != false || data["info_plist_sha1"] != sha1Sum(raw) || data["info_plist_raw"] != nil {
 		t.Errorf("evidence_partial = %v, want false; info_plist_sha1 = %v, want %v; info_plist_raw present = %v, want false", data["evidence_partial"], data["info_plist_sha1"], sha1Sum(raw), data["info_plist_raw"] != nil)
 	}

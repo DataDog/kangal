@@ -4,7 +4,7 @@
 **Evidence type**: Native and legacy module bundles, property lists, reported signing, and current loaded-module diagnostics<br>
 **Default paths**: `/System/Library/OpenDirectory/Modules/`, `/Library/OpenDirectory/Modules/`, `/Library/DirectoryServices/PlugIns/`<br>
 **Source code**: `internal/modules/system/directory_service_plugins.go`, `internal/modules/system/directory_modules_report.go`, `internal/modules/system/plugin_bundles.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -53,24 +53,19 @@ This module adds:
 | `evidence_partial_emitted` | `bundle` and `loaded_modules_report` records with `evidence_partial: true`. Kangal counts these records when it writes them. A value above 0 sets `partial`. |
 | `source_read_errors` | Root open, descriptor, directory read, close and final root identity failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
 | `loaded_reports_emitted` | `loaded_modules_report` records written. |
-| `command_errors` | odutil reports marked partial because of a command, capture, truncation or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
-| `chunks_emitted` | `evidence_chunk` records written for large records. The other counters count the original records. |
+| `command_errors` | odutil reports marked partial because of a command, capture or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
 | `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
 | `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
-### `evidence_chunk`
-
-A linked part of a large record. The parent summary keeps the original record type.
-
 ## Data formatting
 
-- `record_kind` distinguishes bundle evidence, the raw loaded-module report, source status, failed sources, final collection status, and linked `evidence_chunk` records.
+- `record_kind` distinguishes bundle evidence, the raw loaded-module report, source status, failed sources, and final collection status.
 - `info_plist` keeps the complete decoded source structure. Unknown and nested keys remain present. Source keys cannot replace Kangal envelope fields.
 - Plist byte values become Base64 strings. Ordinary plist dates become timestamp strings.
   A date outside JSON years 0000–9999 becomes an object with string `type: plist_date` and string `value`.
 - Timestamps use UTC and RFC3339Nano. File times are in the file metadata objects, as `<name>_time` and `<name>_time_raw`.
 - SHA-1 values use lowercase hexadecimal for evidence correlation. SHA-1 does not prove authenticity.
-- Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. A very large record is written as [linked chunk records](../guide/output.md#large-output-records).
+- Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a very large record into [linked chunk records](../guide/output.md#large-output-records).
 - Non-finite plist reals use a tagged `plist_real` map with the reported value and decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
 - Unavailable values are `null`. An available zero is still zero. Output order is unspecified.
 
@@ -96,9 +91,9 @@ Label for the selected [event time](#event_time). For a bundle without entry met
 
 **Source:** Derived
 
-Record kind from [Record kinds](#record-kinds), including linked `evidence_chunk` records.
+Record kind from [Record kinds](#record-kinds).
 
-Check status, counters and errors before you interpret zero bundle records. Reconstruct all chunks and check their integrity before you use chunked evidence.
+Check status, counters and errors before you interpret zero bundle records.
 
 ### `data.scope`
 
@@ -285,90 +280,6 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
 
-### `data.evidence_chunked`
-
-**Source:** Record encoder
-
-True on a large-record summary
-
-Records whose complete serialized line exceeds 920 KiB use a summary and linked chunks. The summary keeps the standard record envelope, original `record_kind` and `scope`, and `evidence_chunked: true`. `evidence_id` is SHA-256 of the original full JSON line. `evidence_sha256` identifies the original JSON-encoded `data`; `evidence_bytes` is its length and `evidence_chunks` is the expected number of child records. `evidence_encoding` is `json;base64`.
-
-Each child uses `record_kind: evidence_chunk` and retains `original_record_kind`, `scope`, `evidence_id`, and `evidence_sha256`. It has zero-based `chunk_index`, `chunk_offset`, `chunk_count`, `data_base64`, `data_length`, and `data_total_length`. Each chunk contains at most 192 KiB of the original JSON data bytes. Decode Base64, order by index, concatenate, check offsets and total length, then verify SHA-256 and parse JSON. This restores the complete original data, including every decoded plist key and retained raw command byte. No large decoded field or raw prefix is silently removed.
-
-Callback failure stops further delivery. An incomplete chunk set is incomplete evidence, even if its summary arrived. The final counter reports successfully delivered chunk records; it does not replace the expected child count in each summary.
-
-### `data.evidence_id`
-
-**Source:** Record encoder
-
-Identifier for the full record on a summary.
-
-### `data.evidence_sha256`
-
-**Source:** Record encoder
-
-Digest of the original JSON data on a summary.
-
-### `data.evidence_encoding`
-
-**Source:** Record encoder
-
-Encoding on a summary: json;base64.
-
-### `data.evidence_bytes`
-
-**Source:** Record encoder
-
-Original data length in bytes.
-
-### `data.evidence_chunks`
-
-**Source:** Record encoder
-
-Expected number of child records.
-
-### `data.original_record_kind`
-
-**Source:** Record encoder
-
-Original record kind on a child record.
-
-### `data.data_base64`
-
-**Source:** Record encoder
-
-Encoded chunk bytes on a child record.
-
-### `data.chunk_index`
-
-**Source:** Record encoder
-
-Zero-based chunk position.
-
-### `data.chunk_offset`
-
-**Source:** Record encoder
-
-Offset of the chunk in the original data bytes.
-
-### `data.chunk_count`
-
-**Source:** Record encoder
-
-Expected number of chunks.
-
-### `data.data_length`
-
-**Source:** Record encoder
-
-Length of this chunk in bytes.
-
-### `data.data_total_length`
-
-**Source:** Record encoder
-
-Total original data length in bytes.
-
 ### `data.source_entry.name`
 
 **Source:** Bundle, source observation or odutil report
@@ -474,12 +385,6 @@ UTC collection interval for this diagnostic.
 
 Five-second context timeout.
 
-### `data.retention_limit`
-
-**Source:** Bundle, source observation or odutil report
-
-Combined stdout and stderr retention budget: 8 MiB. Streams continue to be hashed after retention fills.
-
 ### `data.command_file`
 
 **Source:** odutil report
@@ -514,73 +419,49 @@ Separate captured streams, or null when acquisition or safety validation prevent
 
 **Source:** Bundle, source observation or odutil report
 
-Captured output as text. Invalid UTF-8 can be replaced in JSON text; use `base64` for exact bytes.
+All captured output as text. Invalid UTF-8 can be replaced in JSON text; use `base64` for exact bytes.
 
 ### `data.stderr.text`
 
 **Source:** Bundle, source observation or odutil report
 
-Captured output as text. Invalid UTF-8 can be replaced in JSON text; use `base64` for exact bytes.
+All captured output as text. Invalid UTF-8 can be replaced in JSON text; use `base64` for exact bytes.
 
 ### `data.stdout.base64`
 
 **Source:** Bundle, source observation or odutil report
 
-Exact captured raw bytes.
+All captured raw bytes, exact.
 
 ### `data.stderr.base64`
 
 **Source:** Bundle, source observation or odutil report
 
-Exact captured raw bytes.
-
-### `data.stdout.retained_length`
-
-**Source:** Bundle, source observation or odutil report
-
-Number of bytes kept in this stream.
-
-### `data.stderr.retained_length`
-
-**Source:** Bundle, source observation or odutil report
-
-Number of bytes kept in this stream.
+All captured raw bytes, exact.
 
 ### `data.stdout.stream_length`
 
 **Source:** Bundle, source observation or odutil report
 
-Number of stdout bytes received, including bytes beyond the capture limit. On interruption, this counts only the received prefix.
+Number of stdout bytes received. Kangal keeps all of them. On interruption, this counts only the received prefix.
 
 ### `data.stderr.stream_length`
 
 **Source:** Bundle, source observation or odutil report
 
-Number of stderr bytes received, including bytes beyond the capture limit. On interruption, this counts only the received prefix.
+Number of stderr bytes received. Kangal keeps all of them. On interruption, this counts only the received prefix.
 
 ### `data.stdout.stream_sha1`
 
 **Source:** Bundle, source observation or odutil report
 
-Hexadecimal SHA-1 of all stdout bytes received, including bytes beyond the capture limit. On interruption, this hashes only the received prefix.
+Hexadecimal SHA-1 of all stdout bytes received. On interruption, this hashes only the received prefix.
 
 ### `data.stderr.stream_sha1`
 
 **Source:** Bundle, source observation or odutil report
 
-Hexadecimal SHA-1 of all stderr bytes received, including bytes beyond the capture limit. On interruption, this hashes only the received prefix.
-
-### `data.stdout.truncated`
-
-**Source:** Bundle, source observation or odutil report
-
-Received output exceeded the bytes kept for this stream.
-
-### `data.stderr.truncated`
-
-**Source:** Bundle, source observation or odutil report
-
-Received output exceeded the bytes kept for this stream.
+Hexadecimal SHA-1 of all stderr bytes received. On interruption, this hashes only the received prefix.
 
 ### `data.stdout.capture_completed`
 
@@ -825,27 +706,22 @@ The bundle and report records are full records from a live run on macOS 26.7.2 a
     "finished_at": "2026-11-24T11:52:01.866835Z",
     "interpretation": "current reported loaded-module snapshot; not execution or historical load proof",
     "record_kind": "loaded_modules_report",
-    "retention_limit": 8388608,
     "scope": "loaded_snapshot",
     "source": "odutil show modules",
     "started_at": "2026-11-24T11:52:01.821989Z",
     "stderr": {
       "base64": "",
       "capture_completed": true,
-      "retained_length": 0,
       "stream_length": 0,
       "stream_sha1": "da39a3ee5e6b4b0d3255bfef95601890afd80709",
-      "text": "",
-      "truncated": false
+      "text": ""
     },
     "stdout": {
       "base64": "TW9kdWxlczoKCk5hbWUgICAgICAgICAgICBDYXBhYmlsaXRpZXMgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIEV4dGVybmFsIFBhdGggICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAKLS0tLS0tLS0tLS0tLS0tIC0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0gLS0tLS0tLS0gLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tIApBY3RpdmVEaXJlY3RvcnkgQ29ubmVjdGlvbiwgRGlzY292ZXJ5LCBRdWVyeSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAvU3lzdGVtL0xpYnJhcnkvT3BlbkRpcmVjdG9yeS9Nb2R1bGVzL0FjdGl2ZURpcmVjdG9yeS5idW5kbGUgClBsYXRmb3JtU1NPICAgICBBdXRoZW50aWNhdGlvbiwgQ29ubmVjdGlvbiwgTW9kaWZpY2F0aW9uLCBRdWVyeSAgICAgICAgICAgICAgICAgICAgIC9TeXN0ZW0vTGlicmFyeS9PcGVuRGlyZWN0b3J5L01vZHVsZXMvUGxhdGZvcm1TU08uYnVuZGxlICAgICAKUGxpc3RGaWxlICAgICAgIEF1dGhlbnRpY2F0aW9uLCBDb25uZWN0aW9uLCBNb2RpZmljYXRpb24sIFF1ZXJ5ICAgICAgICAgICAgICAgICAgICAgL1N5c3RlbS9MaWJyYXJ5L09wZW5EaXJlY3RvcnkvTW9kdWxlcy9QbGlzdEZpbGUuYnVuZGxlICAgICAgIApTeXN0ZW1DYWNoZSAgICAgVW5zcGVjaWZpZWQgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAvU3lzdGVtL0xpYnJhcnkvT3BlbkRpcmVjdG9yeS9Nb2R1bGVzL1N5c3RlbUNhY2hlLmJ1bmRsZSAgICAgCmNvbmZpZ3VyZSAgICAgICBBdXRoZW50aWNhdGlvbiwgQ29ubmVjdGlvbiwgUXVlcnkgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC9TeXN0ZW0vTGlicmFyeS9PcGVuRGlyZWN0b3J5L01vZHVsZXMvY29uZmlndXJlLmJ1bmRsZSAgICAgICAKa2V5Y2hhaW4gICAgICAgIENvbm5lY3Rpb24gICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgL1N5c3RlbS9MaWJyYXJ5L09wZW5EaXJlY3RvcnkvTW9kdWxlcy9rZXljaGFpbi5idW5kbGUgICAgICAgIApsZGFwICAgICAgICAgICAgQXV0aGVudGljYXRpb24sIENvbm5lY3Rpb24sIERpc2NvdmVyeSwgTW9kaWZpY2F0aW9uLCBRdWVyeSAgICAgICAgICAvU3lzdGVtL0xpYnJhcnkvT3BlbkRpcmVjdG9yeS9Nb2R1bGVzL2xkYXAuYnVuZGxlICAgICAgICAgICAgCnNlYXJjaCAgICAgICAgICBDb25uZWN0aW9uLCBRdWVyeSAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC9TeXN0ZW0vTGlicmFyeS9PcGVuRGlyZWN0b3J5L01vZHVsZXMvc2VhcmNoLmJ1bmRsZSAgICAgICAgICAKCg==",
       "capture_completed": true,
-      "retained_length": 1471,
       "stream_length": 1471,
       "stream_sha1": "4229934eea13f2720b37a7998a032bf2a9db8ee2",
-      "text": "Modules:\n\nName            Capabilities                                               External Path                                                         \n--------------- ---------------------------------------------------------- -------- ------------------------------------------------------------ \nActiveDirectory Connection, Discovery, Query                                        /System/Library/OpenDirectory/Modules/ActiveDirectory.bundle \nPlatformSSO     Authentication, Connection, Modification, Query                     /System/Library/OpenDirectory/Modules/PlatformSSO.bundle     \nPlistFile       Authentication, Connection, Modification, Query                     /System/Library/OpenDirectory/Modules/PlistFile.bundle       \nSystemCache     Unspecified                                                         /System/Library/OpenDirectory/Modules/SystemCache.bundle     \nconfigure       Authentication, Connection, Query                                   /System/Library/OpenDirectory/Modules/configure.bundle       \nkeychain        Connection                                                          /System/Library/OpenDirectory/Modules/keychain.bundle        \nldap            Authentication, Connection, Discovery, Modification, Query          /System/Library/OpenDirectory/Modules/ldap.bundle            \nsearch          Connection, Query                                                   /System/Library/OpenDirectory/Modules/search.bundle          \n\n",
-      "truncated": false
+      "text": "Modules:\n\nName            Capabilities                                               External Path                                                         \n--------------- ---------------------------------------------------------- -------- ------------------------------------------------------------ \nActiveDirectory Connection, Discovery, Query                                        /System/Library/OpenDirectory/Modules/ActiveDirectory.bundle \nPlatformSSO     Authentication, Connection, Modification, Query                     /System/Library/OpenDirectory/Modules/PlatformSSO.bundle     \nPlistFile       Authentication, Connection, Modification, Query                     /System/Library/OpenDirectory/Modules/PlistFile.bundle       \nSystemCache     Unspecified                                                         /System/Library/OpenDirectory/Modules/SystemCache.bundle     \nconfigure       Authentication, Connection, Query                                   /System/Library/OpenDirectory/Modules/configure.bundle       \nkeychain        Connection                                                          /System/Library/OpenDirectory/Modules/keychain.bundle        \nldap            Authentication, Connection, Discovery, Modification, Query          /System/Library/OpenDirectory/Modules/ldap.bundle            \nsearch          Connection, Query                                                   /System/Library/OpenDirectory/Modules/search.bundle          \n\n"
     },
     "timeout_seconds": 5
   }
@@ -865,7 +741,6 @@ The bundle and report records are full records from a live run on macOS 26.7.2 a
   "tool_version": "dev",
   "data": {
     "bundles_emitted": 16,
-    "chunks_emitted": 0,
     "command_errors": 0,
     "entries_count": 16,
     "evidence_partial_emitted": 0,

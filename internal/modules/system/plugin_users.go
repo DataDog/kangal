@@ -108,8 +108,8 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	command := exec.CommandContext(callCtx, "/usr/bin/dscl", pluginAccountQuery...)
 	command.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "LANG=C"}
-	output := &pluginHomeOutput{}
-	command.Stdout = output
+	var output bytes.Buffer
+	command.Stdout = &output
 	commandErr := command.Run()
 	cancel()
 	if commandErr != nil {
@@ -239,15 +239,4 @@ func parseAccountHomes(raw []byte) ([]pluginHome, []pluginDiscoveryIssue) {
 		}
 	}
 	return homes, issues
-}
-
-// Bound account-discovery output before parsing. A failed or truncated result is
-// an explicit coverage error; local-home discovery still supplies visible roots.
-type pluginHomeOutput struct{ bytes.Buffer }
-
-func (b *pluginHomeOutput) Write(raw []byte) (int, error) {
-	if b.Len()+len(raw) > 8<<20 {
-		return 0, errors.New("account discovery output exceeds 8 MiB")
-	}
-	return b.Buffer.Write(raw)
 }
