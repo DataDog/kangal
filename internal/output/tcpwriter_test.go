@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -25,7 +26,7 @@ func TestTCPWriterPreservesNestedDescriptorArrays(t *testing.T) {
 		_ = client.Close()
 		_ = server.Close()
 	})
-	writer := &tcpWriter{conn: client, w: bufio.NewWriter(client)}
+	writer := &tcpWriter{conn: client, w: bufio.NewWriterSize(client, jsonBufferSize)}
 	record := types.Record{
 		Module: "process",
 		Data: map[string]any{
@@ -55,6 +56,8 @@ func TestTCPWriterPreservesNestedDescriptorArrays(t *testing.T) {
 	case err := <-errCh:
 		t.Fatalf("read TCP record: %v", err)
 	case line = <-lineCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the record did not reach the receiver")
 	}
 	var got types.Record
 	if err := json.Unmarshal(bytes.TrimSpace(line), &got); err != nil {
@@ -223,5 +226,89 @@ func TestTCPWriterFailsWhenReceiverStopsReading(t *testing.T) {
 	}
 	if got := accepted.Load(); got != 1 {
 		t.Errorf("connections = %d, want 1 (no reconnect after the timeout)", got)
+	}
+}
+
+// A record that waits in the buffer reaches the receiver from the flush
+// timer, so a live viewer sees an idle run without a Flush or Close.
+func TestTCPWriterFlushTimerSendsIdleRecord(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	writer := &tcpWriter{conn: client, w: bufio.NewWriterSize(client, jsonBufferSize)}
+	t.Cleanup(func() { _ = writer.Close() })
+
+	lineCh := make(chan []byte, 1)
+	go func() {
+		line, err := bufio.NewReader(server).ReadBytes('\n')
+		if err == nil {
+			lineCh <- line
+		}
+	}()
+	if err := writer.Write(t.Context(), types.Record{Module: "idle"}); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	select {
+	case line := <-lineCh:
+		if !bytes.Contains(line, []byte(`"module":"idle"`)) {
+			t.Errorf("line = %s, want the idle record", line)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the flush timer did not send the buffered record")
+	}
+}
+
+// A buffered record that the receiver does not get makes Flush and Close
+// fail, so collect reports the loss. A failed timer flush reaches the next
+// Flush.
+func TestTCPWriterReportsFailedBufferedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		finish func(*testing.T, *tcpWriter) error
+	}{
+		{"flush", func(_ *testing.T, w *tcpWriter) error { return w.Flush() }},
+		{"close", func(_ *testing.T, w *tcpWriter) error { return w.Close() }},
+		{"timer then flush", func(t *testing.T, w *tcpWriter) error {
+			waitForTimerFlush(t, w)
+			return w.Flush()
+		}},
+		{"timer then close", func(t *testing.T, w *tcpWriter) error {
+			waitForTimerFlush(t, w)
+			return w.Close()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close() })
+			writer := &tcpWriter{conn: client, w: bufio.NewWriterSize(client, jsonBufferSize)}
+			if err := writer.Write(t.Context(), types.Record{Module: "lost"}); err != nil {
+				t.Fatalf("Write() error = %v, want a buffered write", err)
+			}
+			_ = server.Close() // the receiver goes away before the record is sent
+			if err := tc.finish(t, writer); !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("error = %v, want %v", err, io.ErrClosedPipe)
+			}
+		})
+	}
+}
+
+// waitForTimerFlush waits until the failed timer flush closed the connection,
+// so the error that follows comes from flushErr.
+func waitForTimerFlush(t *testing.T, w *tcpWriter) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		w.mu.Lock()
+		closed := w.conn == nil
+		w.mu.Unlock()
+		if closed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the flush timer did not run")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

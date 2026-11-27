@@ -194,10 +194,10 @@ var collectCmd = &cobra.Command{
 			log.Error().Err(startedWriteErr).Msg("failed to write or flush started manifest")
 		}
 
-		// Writer goroutine for module records. Counts reflect records that
-		// were actually written, not merely emitted — a failed write does not
-		// increment the count, so the manifest's total_records is a
-		// delivered-records figure rather than an attempted-records figure.
+		// Writer goroutine for module records. Counts include only the records
+		// that the writer accepted. A failed write does not increment the
+		// count. Thus the manifest's total_records counts accepted records,
+		// not attempted records.
 		recordsCh := make(chan types.Record, 1024)
 		done := make(chan struct{})
 		var writeErr error
@@ -293,11 +293,10 @@ func newCollectionSnapshot(collectionID string) collection.Snapshot {
 
 // writeStartedManifest writes the started manifest and flushes Kangal's
 // userspace buffers for process-interruption recovery. A successful Write may
-// still leave the record buffered (e.g. in a bufio.Writer), so Flush is what
-// pushes it toward the file or stdout; its error is joined with the write error
-// and returned so a lost started manifest affects status classification and the
-// command result. Writers that do not implement Flush (e.g. the TCP writer)
-// skip the flush step.
+// still leave the record buffered (e.g. in a bufio.Writer). Flush sends it to
+// the file or the TCP receiver. The flush error is joined with the write error
+// and returned. Thus a lost started manifest affects status classification and
+// the command result. Writers that do not implement Flush skip the flush step.
 func writeStartedManifest(ctx context.Context, w output.Writer, rec types.Record) error {
 	var errs error
 	if err := w.Write(ctx, rec); err != nil {

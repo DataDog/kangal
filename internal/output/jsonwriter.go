@@ -7,7 +7,6 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,9 +27,9 @@ const jsonCompressionLevel = gzip.BestSpeed
 type jsonWriter struct {
 	mu                      sync.Mutex
 	w                       *bufio.Writer
-	enc                     *json.Encoder
 	compressor              *gzip.Writer
-	compressionErr          error // Terminal member-close failure; reject later writes.
+	compressed              *bufio.Writer // batches gzip output for out; nil without compression
+	compressionErr          error         // Terminal member-close failure; reject later writes.
 	compressorDirty         bool
 	compressedMemberWritten bool
 	out                     io.WriteCloser
@@ -50,22 +49,22 @@ func newJSONWriter(path string, compress bool) (*jsonWriter, error) {
 func newJSONWriterTo(out io.WriteCloser, compress bool) (*jsonWriter, error) {
 	var destination io.Writer = out
 	var compressor *gzip.Writer
+	var compressed *bufio.Writer
 	if compress {
+		// Gzip writes small blocks; the lower buffer batches them into out.
+		compressed = bufio.NewWriterSize(out, jsonBufferSize)
 		var err error
-		compressor, err = gzip.NewWriterLevel(out, jsonCompressionLevel)
+		compressor, err = gzip.NewWriterLevel(compressed, jsonCompressionLevel)
 		if err != nil {
 			return nil, errors.Join(err, out.Close())
 		}
 		destination = compressor
 	}
 
-	w := bufio.NewWriterSize(destination, jsonBufferSize)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
 	return &jsonWriter{
-		w:          w,
-		enc:        enc,
+		w:          bufio.NewWriterSize(destination, jsonBufferSize),
 		compressor: compressor,
+		compressed: compressed,
 		out:        out,
 	}, nil
 }
@@ -76,13 +75,16 @@ func (j *jsonWriter) Write(ctx context.Context, r types.Record) error {
 	if j.compressionErr != nil {
 		return j.compressionErr
 	}
-	// Set this before Encode because a large record can flush the buffer and
-	// send bytes to the compressor before Encode returns.
+	// Set this before the write because a large record can flush the buffer
+	// and send bytes to the compressor before the write returns.
 	if j.compressor != nil {
 		j.compressorDirty = true
 	}
 	return writeRecordLines(ctx, r, func(line []byte) error {
-		return j.enc.Encode(json.RawMessage(line))
+		if _, err := j.w.Write(line); err != nil {
+			return err
+		}
+		return j.w.WriteByte('\n')
 	})
 }
 
@@ -98,7 +100,7 @@ func (j *jsonWriter) Flush() error {
 		return bufferErr
 	}
 
-	compressionErr := j.compressor.Close()
+	compressionErr := j.closeMember()
 	j.compressionErr = compressionErr
 	if compressionErr == nil {
 		j.compressorDirty = false
@@ -107,9 +109,18 @@ func (j *jsonWriter) Flush() error {
 		// readers concatenate members, and every explicit flush point remains
 		// a complete, recoverable stream. Reset after every clean compressor
 		// close so its state does not depend on the buffer's error state.
-		j.compressor.Reset(j.out)
+		j.compressor.Reset(j.compressed)
 	}
 	return errors.Join(bufferErr, compressionErr)
+}
+
+// closeMember ends the current gzip member and writes it to out. A failed
+// compressor close writes nothing more.
+func (j *jsonWriter) closeMember() error {
+	if err := j.compressor.Close(); err != nil {
+		return err
+	}
+	return j.compressed.Flush()
 }
 
 func (j *jsonWriter) Close() error {
@@ -121,17 +132,12 @@ func (j *jsonWriter) Close() error {
 	if compressionErr == nil {
 		bufferErr = j.w.Flush()
 	}
-	if compressionErr == nil && j.compressor != nil && j.compressorDirty {
-		compressionErr = j.compressor.Close()
+	// A compressed destination must remain a valid gzip stream even when no
+	// records were written.
+	if compressionErr == nil && j.compressor != nil && (j.compressorDirty || !j.compressedMemberWritten) {
+		compressionErr = j.closeMember()
 		if compressionErr == nil {
 			j.compressorDirty = false
-			j.compressedMemberWritten = true
-		}
-	} else if compressionErr == nil && j.compressor != nil && !j.compressedMemberWritten {
-		// A compressed destination must remain a valid gzip stream even when
-		// no records were written.
-		compressionErr = j.compressor.Close()
-		if compressionErr == nil {
 			j.compressedMemberWritten = true
 		}
 	}

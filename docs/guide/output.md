@@ -17,7 +17,7 @@ output is gzip-compressed by default. The destination is chosen by these flags:
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
 With `--tcp`, Kangal connects before the run and stops if no receiver
 listens. If the receiver stops reading for 30 seconds, Kangal stops sending.
-It reports how many records it did not write, and exits with status 1.
+It reports the minimum number of records that it did not send, and exits with status 1.
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
 Kangal deletes the local file only when S3 confirms it stored the same bytes.
@@ -152,8 +152,10 @@ See [large output records](#large-output-records) for chunk fields and reassembl
 ## Output strategies
 
 File output is streaming gzip by default; `--no-compression` selects plain JSONL.
-TCP uses plain JSONL. Each TCP write must finish within 30 seconds. After a
-write times out, Kangal writes no more records to the connection. `--out`
+TCP uses plain JSONL. Kangal sends TCP records in batches, so it can keep a
+record in a buffer for up to 200 ms before it sends the record. Kangal must
+send each batch in 30 seconds or less. If it cannot, Kangal sends no more
+records on the connection. `--out`
 selects one file for all records. Without `--out` or `--tcp`, Kangal makes a
 timestamped directory with category subdirectories and files for each module.
 The directory name is `YYYYMMDD-HHMMSS-<host>-kangal`: the UTC start time and
