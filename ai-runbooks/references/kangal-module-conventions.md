@@ -255,10 +255,8 @@ The helper cannot make these decisions:
 
 ### OUT-5 Whole values
 
-Emit each value whole. Do not cap, cut or preview a value (BOUNDS). The
-output writer splits a large record with no loss (`writeRecordLines` in
-`internal/output/record_chunks.go`). Do not add a record-size check or your
-own chunking.
+Emit each value whole. Do not cap, cut or preview a value, and do not add a
+record-size check or your own chunking (BOUNDS).
 
 Until a change removes an existing cap (BOUNDS), a value that the cap cuts
 keeps these keys: `<field>_truncated: true` and `evidence_partial: true` on
@@ -275,9 +273,7 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   `<field>_original_length`. When the bytes are valid UTF-8 text, also add the
   printable `<field>`; this is the only second encoding allowed.
 - Do not add `hex`, `value` or a nested object.
-- Emit raw bytes whole, in one record. Do not cut or chunk them. The output
-  writer splits a large record with no loss into one `evidence_manifest`
-  record and linked `evidence_chunk` records (BOUNDS).
+- Emit raw bytes whole, in one record. Do not cut or chunk them (BOUNDS).
 
 ### OUT-7 Errors as evidence
 
@@ -367,20 +363,17 @@ files.
 collects: artifact files, records, values, items, nested structures and
 subprocess output. Do not put a size, count or depth limit on evidence:
 
-- Read and decode an artifact file whole. A large file that decodes is not
-  partial.
+- Read and decode an artifact file whole, also a large or planted file. A
+  large file that decodes is not partial.
 - Keep all subprocess stdout and stderr (OUT-7).
 - Emit each record whole. The output writer splits a large record with no
   loss: `writeRecordLines` in `internal/output/record_chunks.go` writes one
   `evidence_manifest` record and linked `evidence_chunk` records
   ([large output records](../../docs/guide/output.md#large-output-records)).
   Do not add a record-size check, a preview or your own chunking.
-- A large or planted file is not a reason for a limit. Keep the evidence
-  whole.
 
-**Permitted limits.** A limit on evidence is never permitted. Any other limit
-outside this list needs a user decision (below). These limits are permitted,
-and each one keeps all evidence:
+**Permitted limits.** These limits are permitted. Each one keeps all
+evidence:
 
 - internal sizes: a read buffer, a queue, a batch, a worker count, a cache
   that reads the source again on a miss, or the output writer's event and

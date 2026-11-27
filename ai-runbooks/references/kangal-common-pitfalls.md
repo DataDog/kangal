@@ -314,8 +314,7 @@ in this runtime review reference.
   ±Inf (SQLite `REAL`, a plist real, or a JSON number the module converts to
   `float64`).
 - **Not a smell:** a large record. The output writer splits it with no loss
-  (`writeRecordLines` in `internal/output/record_chunks.go`; BOUNDS). A
-  module record-size check or module chunking is B7.
+  (BOUNDS). A module record-size check or module chunking is B7.
 - **Why:** the writer drops a record that fails to encode, while the status
   record still counts it (W4). Its evidence is lost without a marker, and a
   forged value can hide exactly the row an analyst needs.
