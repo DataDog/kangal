@@ -113,9 +113,8 @@ Module-specific live cases:
 
 - `ide_automation`: a safe `hooks.json` or `tasks.json` under a reachable home
   path; JSONC, malformed input, a matching symlink (target not read), and a file
-  over 8 MiB. Its 8 MiB cap is an existing cap (BOUNDS): a change to this
-  reader removes it, and the file is then read and decoded whole. Until then,
-  check `_truncated`, `_original_length` and the whole-file `_sha1`.
+  over 8 MiB. Make sure that the module reads and decodes the large file whole
+  and that the record has no `_truncated` field.
 - `git_hooks`: directory, pointer-file, linked-worktree, and safe `.git`
   symlink seeds. Compare hook paths, executable state, preview, and whole-file
   SHA-1 with read-only commands. A hook read, hook-directory, submodule-walk,

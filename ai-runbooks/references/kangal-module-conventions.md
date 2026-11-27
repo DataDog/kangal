@@ -452,9 +452,9 @@ change.
     is the whole check.
 - Read an artifact file whole, with no read limit (BOUNDS).
 - To read one user-writable file as root, use `internal/safefile`:
-  `OpenRegularNoFollow` and a whole read, or `ReadRegularSame` (by path) or
-  `ReadRegularAt` (by directory descriptor) with the size that the module
-  observed as the limit. These helpers return a `*safefile.TruncatedError`
+  `ReadRegularNoFollow` (by path) or `ReadAllAt` (by directory descriptor) for
+  a whole read. `ReadRegularSame` and `ReadRegularAt` take the size that the
+  module observed as the limit. These helpers return a `*safefile.TruncatedError`
   when the file grew after the observation. Map that error to
   `safefile.ErrFileChanged`, as `readReceipt` in `install_history.go` does.
   Do not keep the cut bytes as truncated evidence.

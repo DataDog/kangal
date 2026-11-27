@@ -183,8 +183,7 @@ These are calibration anchors — the kind and shape of finding you must produce
   Fix: a stat or read failure is an item failure: emit the file's record with
   an inline `stat_error` or `read_error` with `evidence_partial` (OUT-7); a
   decode failure keeps `parse_error` and the raw bytes in full (not partial).
-  The 32 MiB Preferences cap is an existing cap (BOUNDS): a change that
-  touches this reader removes it and reads the file whole.
+  The module reads the Preferences file whole, with no size cap.
 - `leveldb.go:121-130 / :154-183` — CRC-mismatch `continue` and oversized-fragment
   `discard` abandon records silently or with only a log. **Principle 1, rows
   #1/#4/#7.** Fix: emit a placeholder carrying the raw payload (OUT-6) + a
