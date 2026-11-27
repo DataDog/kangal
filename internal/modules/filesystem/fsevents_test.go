@@ -658,8 +658,8 @@ func TestInvalidUUID(t *testing.T) {
 	if uuidRecord.Data["valid"] != false || !hasDigest || digest == "" {
 		t.Fatalf("UUID record = %#v, want invalid record with raw SHA-256", uuidRecord.Data)
 	}
-	if uuidRecord.Data["parse_error"] == nil || uuidRecord.Data["raw_preview_b64"] == nil || uuidRecord.Data["evidence_partial"] != nil {
-		t.Errorf("UUID record = %#v, want parse_error and raw_preview_b64 without evidence_partial", uuidRecord.Data)
+	if uuidRecord.Data["parse_error"] == nil || uuidRecord.Data["raw_b64"] == nil || uuidRecord.Data["evidence_partial"] != nil {
+		t.Errorf("UUID record = %#v, want parse_error and raw_b64 without evidence_partial", uuidRecord.Data)
 	}
 	if status.Data["store_errors"] != 0 || status.Data["uuid_unparsed_count"] != 1 || status.Data["partial"] != false {
 		t.Errorf("status = %#v, want store_errors 0, uuid_unparsed_count 1 and partial false", status.Data)
@@ -1904,7 +1904,7 @@ func TestParseIssueRawKeptOrCut(t *testing.T) {
 	store := &storeInfo{Path: "/Volumes/X/.fseventsd", VolumeRoot: "/Volumes/X"}
 	journal := &journalInfo{Path: "/Volumes/X/.fseventsd/0000000000000001", Name: "0000000000000001"}
 	kept := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 3}
-	cut := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 9000, RawTruncated: true}
+	cut := parseIssue{RecordKind: "malformed_record", Stage: "record", Message: "bad record", Raw: []byte("abc"), RawTotalLength: 9000}
 	for _, issue := range []parseIssue{kept, cut} {
 		if err := c.recordParseIssue(store, journal, issue, "event_collection", nil); err != nil {
 			t.Fatalf("recordParseIssue() error = %v", err)
@@ -1983,16 +1983,10 @@ func gzipFailureJournals(t *testing.T, minSize int) map[string][]byte {
 }
 
 // largeGZIPFailureJournals returns journals larger than the parser's first
-// buffered read and smaller than the raw diagnostic excerpt limit.
+// buffered read and larger than the removed 64 KiB raw diagnostic excerpt.
 func largeGZIPFailureJournals(t *testing.T) map[string][]byte {
 	t.Helper()
-	journals := gzipFailureJournals(t, 2*fseventsPreviewLimit)
-	for name, content := range journals {
-		if len(content) >= fseventsRawExcerptLimit {
-			t.Fatalf("%s journal is %d bytes, want less than %d", name, len(content), fseventsRawExcerptLimit)
-		}
-	}
-	return journals
+	return gzipFailureJournals(t, 64<<10+1000)
 }
 
 // collectGZIPFailure parses one journal and returns the status and the
@@ -2026,9 +2020,8 @@ func collectGZIPFailure(t *testing.T, stage string, size int64, source io.Reader
 }
 
 // TestGZIPFailureKeepsWholeJournal checks that a gzip_header or gzip_stream
-// diagnostic keeps every byte of a journal larger than the first parser read
-// and within the raw diagnostic excerpt limit, so the record is complete
-// evidence and partial stays false (R4).
+// diagnostic keeps every byte of a journal larger than 64 KiB, so the record
+// is complete evidence and partial stays false (R4).
 func TestGZIPFailureKeepsWholeJournal(t *testing.T) {
 	for stage, content := range largeGZIPFailureJournals(t) {
 		t.Run(stage, func(t *testing.T) {
@@ -2040,65 +2033,20 @@ func TestGZIPFailureKeepsWholeJournal(t *testing.T) {
 					data["raw_b64"] != base64.StdEncoding.EncodeToString(content) {
 					t.Errorf("diagnostic raw_length = %v, want journal size %d with whole-journal raw_b64 and raw_sha256", data["raw_length"], len(content))
 				}
-				if data["raw_preview_length"] != fseventsPreviewLimit || data["raw_preview_truncated"] != true {
-					t.Errorf("preview length/truncated = %v/%v, want %d/true", data["raw_preview_length"], data["raw_preview_truncated"], fseventsPreviewLimit)
+				for _, key := range []string{"raw_preview_b64", "raw_preview_length", "raw_preview_truncated"} {
+					if _, ok := data[key]; ok {
+						t.Errorf("%s present, want removed", key)
+					}
 				}
 				if data["evidence_partial"] != nil {
 					t.Errorf("evidence_partial = %v, want absent", data["evidence_partial"])
 				}
 			}
-			if status.Data["partial"] != false || status.Data["malformed_truncated_skipped"] != 0 {
-				t.Errorf("partial/malformed_truncated_skipped = %v/%v, want false/0", status.Data["partial"], status.Data["malformed_truncated_skipped"])
+			if status.Data["partial"] != false || status.Data["malformed_truncated_skipped"] != 0 || status.Data["source_issues"] != nil {
+				t.Errorf("partial/malformed_truncated_skipped/source_issues = %v/%v/%v, want false/0/absent",
+					status.Data["partial"], status.Data["malformed_truncated_skipped"], status.Data["source_issues"])
 			}
 		})
-	}
-}
-
-// TestGZIPFailureKeepsBoundedExcerpt checks that a gzip_header or gzip_stream
-// diagnostic of a journal larger than the raw diagnostic excerpt limit keeps
-// the first fseventsRawExcerptLimit bytes and is partial, with an issue that
-// names the unread byte count.
-func TestGZIPFailureKeepsBoundedExcerpt(t *testing.T) {
-	for stage, content := range gzipFailureJournals(t, fseventsRawExcerptLimit+1000) {
-		t.Run(stage, func(t *testing.T) {
-			status, diagnostics := collectGZIPFailure(t, stage, int64(len(content)), bytes.NewReader(content))
-			excerpt := content[:fseventsRawExcerptLimit]
-			sum := sha256.Sum256(excerpt)
-			for _, record := range diagnostics {
-				data := record.Data
-				if data["raw_length"] != int64(fseventsRawExcerptLimit) || data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
-					data["raw_b64"] != base64.StdEncoding.EncodeToString(excerpt) || data["file"].(map[string]any)["logical_size"] != int64(len(content)) {
-					t.Errorf("diagnostic raw_length/file.logical_size = %v/%v, want the first %d bytes of %d", data["raw_length"], data["file"], fseventsRawExcerptLimit, len(content))
-				}
-				if data["evidence_partial"] != true || data["raw_preview_truncated"] != true {
-					t.Errorf("evidence_partial/raw_preview_truncated = %v/%v, want true/true", data["evidence_partial"], data["raw_preview_truncated"])
-				}
-			}
-			if status.Data["partial"] != true || status.Data["malformed_truncated_skipped"] != 2 {
-				t.Errorf("partial/malformed_truncated_skipped = %v/%v, want true/2", status.Data["partial"], status.Data["malformed_truncated_skipped"])
-			}
-			unread := fmt.Sprintf("%d bytes are not read", len(content)-fseventsRawExcerptLimit)
-			if issues := fmt.Sprint(status.Data["source_issues"]); !strings.Contains(issues, unread) || !strings.Contains(issues, "malformed_record_raw_truncated") {
-				t.Errorf("source_issues = %v, want malformed_record_raw_truncated with %q", issues, unread)
-			}
-		})
-	}
-}
-
-// TestGZIPFailureExcerptReadIsBounded checks that the diagnostic of a large
-// journal never reads past the raw diagnostic excerpt limit: the source fails
-// any read past it, and the record still keeps the excerpt without that error.
-func TestGZIPFailureExcerptReadIsBounded(t *testing.T) {
-	content := bytes.Repeat([]byte("not a gzip journal "), 4*fseventsRawExcerptLimit/19)
-	source := tailFailReader{source: bytes.NewReader(content), limit: fseventsRawExcerptLimit}
-	status, diagnostics := collectGZIPFailure(t, "gzip_header", int64(len(content)), source)
-	for _, record := range diagnostics {
-		if record.Data["raw_length"] != int64(fseventsRawExcerptLimit) || record.Data["evidence_partial"] != true {
-			t.Errorf("raw_length/evidence_partial = %v/%v, want %d/true", record.Data["raw_length"], record.Data["evidence_partial"], fseventsRawExcerptLimit)
-		}
-	}
-	if issues := fmt.Sprint(status.Data["source_issues"]); strings.Contains(issues, "tail read failure") {
-		t.Errorf("source_issues = %v, want no read past the excerpt limit", issues)
 	}
 }
 
@@ -2113,7 +2061,9 @@ func TestGZIPFailureTailReadError(t *testing.T) {
 	})
 	journal := journalInfo{Path: "journal", Meta: testJournalMeta(t, int64(len(content)))}
 	store := storeInfo{}
-	source := tailFailReader{source: bytes.NewReader(content), limit: fseventsPreviewLimit}
+	// The source fails after the first 4 KiB, the size of the parser's first
+	// buffered read, so the parse itself sees the same bytes.
+	source := tailFailReader{source: bytes.NewReader(content), limit: 4 << 10}
 	if _, err := c.parseJournal(t.Context(), &store, &journal, nil, source); err != nil {
 		t.Fatal(err)
 	}
@@ -2125,14 +2075,17 @@ func TestGZIPFailureTailReadError(t *testing.T) {
 		t.Fatalf("malformed records = %d, want one per pass", len(byKind["malformed_record"]))
 	}
 	for _, record := range byKind["malformed_record"] {
-		if record.Data["evidence_partial"] != true || record.Data["raw_b64"] != nil {
-			t.Errorf("evidence_partial/raw_b64 present = %v/%t, want true/false", record.Data["evidence_partial"], record.Data["raw_b64"] != nil)
+		read := content[:4<<10]
+		sum := sha256.Sum256(read)
+		if record.Data["evidence_partial"] != true || record.Data["raw_length"] != int64(len(read)) ||
+			record.Data["raw_sha256"] != hex.EncodeToString(sum[:]) || record.Data["raw_b64"] != base64.StdEncoding.EncodeToString(read) {
+			t.Errorf("evidence_partial/raw_length = %v/%v, want true and the %d bytes read before the failure", record.Data["evidence_partial"], record.Data["raw_length"], len(read))
 		}
 	}
 	if status.Data["partial"] != true || status.Data["malformed_truncated_skipped"] != 2 {
 		t.Errorf("partial/malformed_truncated_skipped = %v/%v, want true/2", status.Data["partial"], status.Data["malformed_truncated_skipped"])
 	}
-	if !strings.Contains(fmt.Sprint(status.Data["source_issues"]), "tail read failure") {
+	if issues := fmt.Sprint(status.Data["source_issues"]); !strings.Contains(issues, "tail read failure") || !strings.Contains(issues, "malformed_record_raw_truncated") {
 		t.Errorf("source_issues = %v, want the tail read error", status.Data["source_issues"])
 	}
 }

@@ -472,7 +472,6 @@ func TestTerminalDLSFailureStillEnumeratesGZIPMembers(t *testing.T) {
 	if tail.DecompressedOffset != int64(len(undersized)) ||
 		tail.RawTotalLength != int64(len(secondPayload)) ||
 		tail.RawSHA256 != hex.EncodeToString(sum[:]) ||
-		tail.RawTruncated ||
 		!bytes.Equal(tail.Raw, secondPayload) {
 		t.Fatalf("unparsed tail = %#v, want exact later-member evidence at offset %d", tail, len(undersized))
 	}
@@ -481,9 +480,9 @@ func TestTerminalDLSFailureStillEnumeratesGZIPMembers(t *testing.T) {
 	}
 }
 
-func TestTerminalDLSFailureBoundsLongTailEvidence(t *testing.T) {
+func TestTerminalDLSFailureKeepsLongTail(t *testing.T) {
 	undersized := makeUndersizedTestPage()
-	tailRaw := bytes.Repeat([]byte{0xa5}, fseventsPreviewLimit+123)
+	tailRaw := bytes.Repeat([]byte{0xa5}, 64<<10+123)
 	compressed := append(gzipForTest(t, undersized), gzipForTest(t, tailRaw)...)
 
 	_, _, issues, _, stats, err := parseBytes(t, compressed)
@@ -498,9 +497,8 @@ func TestTerminalDLSFailureBoundsLongTailEvidence(t *testing.T) {
 	if tail.DecompressedOffset != int64(len(undersized)) ||
 		tail.RawTotalLength != int64(len(tailRaw)) ||
 		tail.RawSHA256 != hex.EncodeToString(sum[:]) ||
-		!tail.RawTruncated ||
-		!bytes.Equal(tail.Raw, tailRaw[:fseventsPreviewLimit]) {
-		t.Fatalf("unparsed tail = %#v, want full hash, length, and bounded preview", tail)
+		!bytes.Equal(tail.Raw, tailRaw) {
+		t.Fatalf("unparsed tail length/raw = %d/%d, want all %d tail bytes", tail.RawTotalLength, len(tail.Raw), len(tailRaw))
 	}
 	if stats.DecompressedBytes != int64(len(undersized)+len(tailRaw)) {
 		t.Fatalf("DecompressedBytes = %d, want %d", stats.DecompressedBytes, len(undersized)+len(tailRaw))
@@ -772,8 +770,8 @@ func TestIncompleteTail(t *testing.T) {
 		t.Fatalf("Malformed = %d, want 1 (not double-counted)", stats.Malformed)
 	}
 	// Raw must be anchored at the suppressed partial record, not the page
-	// start, so a large leading run of complete records doesn't crowd it
-	// out of the preview.
+	// start, so the record does not repeat complete records already emitted
+	// as events.
 	wantOffset := int64(dlsHeaderSize + len(record))
 	if issues[0].DecompressedOffset != wantOffset || !bytes.Equal(issues[0].Raw, partial) {
 		t.Fatalf("issue = %#v, want DecompressedOffset %d and Raw %x", issues[0], wantOffset, partial)
@@ -807,79 +805,6 @@ func TestInvalidSize(t *testing.T) {
 	}
 }
 
-func TestOversizedPages(t *testing.T) {
-	for _, test := range []struct {
-		name        string
-		complete    bool
-		badChecksum bool
-	}{
-		{name: "truncated source"},
-		{name: "complete source", complete: true},
-		{name: "truncated source with checksum error", badChecksum: true},
-		{name: "complete source with checksum error", complete: true, badChecksum: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			size := dlsHeaderSize
-			if test.complete {
-				size = fseventsPageLimit + 1
-			}
-			raw := make([]byte, size)
-			copy(raw, "1SLD")
-			binary.LittleEndian.PutUint32(raw[8:12], fseventsPageLimit+1)
-			compressed := gzipForTest(t, raw)
-			if test.badChecksum {
-				// Change the gzip trailer CRC without changing the page bytes.
-				compressed[len(compressed)-8] ^= 1
-			}
-			var pages []parsedPage
-			var issues []parseIssue
-			stats, err := parseGZIPDLS(t.Context(), bytes.NewReader(compressed), parserCallbacks{
-				OnPage: func(page *parsedPage) error {
-					pages = append(pages, *page)
-					return nil
-				},
-				OnIssue: func(issue parseIssue) error {
-					issues = append(issues, issue)
-					return nil
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(pages) != 1 || pages[0].Complete != test.complete || pages[0].AvailableSize != size {
-				t.Errorf("pages = %+v, want one page with Complete=%t and AvailableSize=%d", pages, test.complete, size)
-			}
-			if len(issues) != 1 || issues[0].RecordKind != "unsupported_page" || issues[0].RawTruncated != test.complete {
-				t.Fatalf("issues = %#v, want one unsupported_page with preview truncated=%t", issues, test.complete)
-			}
-			if issues[0].Stage != "page_size" || strings.Contains(issues[0].Message, gzip.ErrChecksum.Error()) != test.badChecksum {
-				t.Errorf("issue = %#v, want page_size diagnostic with checksum error=%t", issues[0], test.badChecksum)
-			}
-			sum := sha256.Sum256(raw)
-			if issues[0].RawTotalLength != int64(size) || issues[0].RawSHA256 != hex.EncodeToString(sum[:]) ||
-				!bytes.Equal(issues[0].Raw, raw[:min(size, fseventsPreviewLimit)]) {
-				t.Fatalf("raw evidence = %#v, want length %d, full SHA-256, and bounded preview", issues[0], size)
-			}
-			if stats.Pages != 1 || stats.Unsupported != 1 || stats.Malformed != 0 || stats.DecompressedBytes != int64(size) {
-				t.Fatalf("stats = %#v, want one unsupported page, no malformed records, and %d bytes", stats, size)
-			}
-		})
-	}
-}
-
-type endingReader struct {
-	*bytes.Reader
-	err error
-}
-
-func (r endingReader) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	if r.Len() == 0 {
-		return n, r.err
-	}
-	return n, err
-}
-
 type cancelingReader struct {
 	r      io.Reader
 	cancel context.CancelFunc
@@ -889,36 +814,6 @@ func (r cancelingReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
 	r.cancel()
 	return n, err
-}
-
-func TestDrainCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	r := cancelingReader{r: bytes.NewReader([]byte("abc")), cancel: cancel}
-	evidence, err := consumeRawEvidence(ctx, r, 10, nil)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want context.Canceled", err)
-	}
-	sum := sha256.Sum256([]byte("abc"))
-	if evidence.totalLength != 3 || !bytes.Equal(evidence.preview, []byte("abc")) || evidence.sha256 != hex.EncodeToString(sum[:]) {
-		t.Errorf("evidence = %+v, want three captured bytes and their hash", evidence)
-	}
-}
-
-func TestOversizedCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	r := cancelingReader{r: bytes.NewReader([]byte("abc")), cancel: cancel}
-	var stats parserStats
-	page := parsedPage{DeclaredSize: fseventsPageLimit + 1, AvailableSize: dlsHeaderSize}
-	calls := 0
-	stop, err := handleOversizedPage(ctx, parserCallbacks{
-		OnPage:  func(*parsedPage) error { calls++; return nil },
-		OnIssue: func(parseIssue) error { calls++; return nil },
-	}, &stats, r, &page, make([]byte, dlsHeaderSize))
-	if !stop || !errors.Is(err, context.Canceled) || calls != 0 || stats.Pages != 0 || stats.Unsupported != 0 {
-		t.Fatalf("stop/error/callbacks/stats = %t/%v/%d/%+v, want cancellation without callbacks", stop, err, calls, stats)
-	}
 }
 
 func TestUnknownCancellation(t *testing.T) {
@@ -940,32 +835,6 @@ func TestUnknownCancellation(t *testing.T) {
 	}
 }
 
-func TestEvidenceEOF(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		content string
-		readErr error
-		wantErr error
-	}{
-		{name: "exact final bytes with EOF", content: "abc", readErr: io.EOF},
-		{name: "short final bytes with EOF", content: "ab", readErr: io.EOF, wantErr: io.EOF},
-		{name: "exact final bytes with checksum error", content: "abc", readErr: gzip.ErrChecksum, wantErr: gzip.ErrChecksum},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			r := endingReader{Reader: bytes.NewReader([]byte(test.content)), err: test.readErr}
-			got, err := consumeRawEvidence(t.Context(), r, 3, []byte("header"))
-			if !errors.Is(err, test.wantErr) {
-				t.Errorf("error = %v, want %v", err, test.wantErr)
-			}
-			want := []byte("header" + test.content)
-			sum := sha256.Sum256(want)
-			if got.totalLength != int64(len(want)) || !bytes.Equal(got.preview, want) || got.sha256 != hex.EncodeToString(sum[:]) {
-				t.Errorf("evidence = %+v, want complete captured bytes %q and their SHA-256", got, want)
-			}
-		})
-	}
-}
-
 func TestBadGZIP(t *testing.T) {
 	var issues []parseIssue
 	stats, err := parseGZIPDLS(t.Context(), bytes.NewReader([]byte("not gzip")), parserCallbacks{
@@ -980,8 +849,47 @@ func TestBadGZIP(t *testing.T) {
 	if len(issues) != 1 || issues[0].Stage != "gzip_header" || stats.Malformed != 1 {
 		t.Fatalf("issues/stats = %#v/%#v, want one gzip_header issue and Malformed=1", issues, stats)
 	}
-	if issues[0].RawTotalLength == 0 || issues[0].RawSHA256 == "" || len(issues[0].Raw) == 0 {
-		t.Fatalf("gzip raw evidence = %#v, want non-empty raw bytes, length, and SHA-256", issues[0])
+	// The compressed-stream reader keeps only a length and a hash. The
+	// collector reads the whole journal again for gzip diagnostics.
+	sum := sha256.Sum256([]byte("not gzip"))
+	if issues[0].RawTotalLength != int64(len("not gzip")) || issues[0].RawSHA256 != hex.EncodeToString(sum[:]) || issues[0].Raw != nil {
+		t.Fatalf("gzip raw evidence = %#v, want length and SHA-256 of the consumed bytes and no buffered bytes", issues[0])
+	}
+}
+
+// TestCompressedStreamNotBuffered proves that the reader of the compressed
+// stream keeps no bytes on the success path, so a large journal is not held in
+// memory twice.
+func TestCompressedStreamNotBuffered(t *testing.T) {
+	var payload []byte
+	for i := range 2000 {
+		payload = appendTestEvent(payload, fmt.Sprintf("Users/alice/file-%04d", i), uint64(i+1))
+	}
+	compressed := gzipForTest(t, makeTestPage("2SLD", payload))
+	reader := newEvidenceReader(bytes.NewReader(compressed))
+	if _, err := io.Copy(io.Discard, reader); err != nil {
+		t.Fatal(err)
+	}
+	var issue parseIssue
+	reader.issueEvidence(&issue)
+	sum := sha256.Sum256(compressed)
+	if issue.Raw != nil || issue.RawTotalLength != int64(len(compressed)) || issue.RawSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("evidence raw/length = %d/%d, want no bytes and length %d with its SHA-256", len(issue.Raw), issue.RawTotalLength, len(compressed))
+	}
+}
+
+// TestMalformedRecordKeepsWholeRaw proves that a malformed record above the
+// removed 4 KiB preview keeps all of its raw bytes.
+func TestMalformedRecordKeepsWholeRaw(t *testing.T) {
+	raw := bytes.Repeat([]byte("p"), 64<<10)
+	_, _, issues, _, _, err := parseBytes(t, gzipForTest(t, makeTestPage("1SLD", raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	if len(issues) != 1 || issues[0].Stage != "record_path" || !bytes.Equal(issues[0].Raw, raw) ||
+		issues[0].RawTotalLength != int64(len(raw)) || issues[0].RawSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("issues = %d, want one record_path issue with all %d raw bytes", len(issues), len(raw))
 	}
 }
 
@@ -1058,24 +966,6 @@ func TestGZIPMemberCallbackRejection(t *testing.T) {
 				t.Fatalf("other callbacks/stats = %d/%#v, want no false parser output and one member", otherCallbacks, stats)
 			}
 		})
-	}
-}
-
-func TestGZIPMemberCallbackRejectionWhileSkippingOversizedPage(t *testing.T) {
-	sentinel := errors.New("reject gzip member")
-	var stats parserStats
-	page := parsedPage{DeclaredSize: fseventsPageLimit + 1, AvailableSize: dlsHeaderSize}
-	callbacks := 0
-	stop, err := handleOversizedPage(t.Context(), parserCallbacks{
-		OnPage:  func(*parsedPage) error { callbacks++; return nil },
-		OnIssue: func(parseIssue) error { callbacks++; return nil },
-	}, &stats, endingReader{
-		Reader: bytes.NewReader(nil),
-		err:    memberCallbackError{Err: sentinel},
-	}, &page, make([]byte, dlsHeaderSize))
-	if !stop || !errors.Is(err, sentinel) || callbacks != 0 || stats != (parserStats{}) {
-		t.Fatalf("stop/error/callbacks/stats = %t/%v/%d/%#v, want callback rejection without parser output",
-			stop, err, callbacks, stats)
 	}
 }
 
