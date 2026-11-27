@@ -69,9 +69,11 @@ A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` o
   non-empty value; source values such as `"0"` remain strings.
 - `file_descriptors` is a JSON array of objects. It is never flattened into
   repeated process fields, truncated, or split within one descriptor object.
-- The module emits no binary data.
 - A diagnostic `raw` value is the full source line or token. Kangal does not
   truncate it.
+- JSON output changes bytes that are not valid UTF-8 to U+FFFD. When `raw`,
+  `command`, or `ps_comm` has such bytes, the record also has
+  `<field>_base64` with the exact bytes.
 
 **Collection and coverage**
 
@@ -330,11 +332,23 @@ Elapsed time in ps format
 
 Source-reported command identity, preserved verbatim; may be a path or a name and is not a verified executable path
 
+### `data.ps_comm_base64`
+
+**Source:** `ps comm`
+
+Base64 of the exact `ps_comm` bytes. Present only when `ps_comm` is not valid UTF-8.
+
 ### `data.command`
 
 **Source:** `ps args`
 
 Full rendered command line; may contain sensitive data
+
+### `data.command_base64`
+
+**Source:** `ps args`
+
+Base64 of the exact `command` bytes. Present only when `command` is not valid UTF-8.
 
 ### `data.command_association_state`
 
@@ -618,6 +632,12 @@ Where required, data fields keep the full raw token or line.
 **Source:** Source token or line
 
 The full malformed source line or token. It keeps the evidence, so the diagnostic counts in `parse_unparsed_count`. On a `*_truncated_tail` diagnostic, it is the unterminated tail of a failed tool, and the diagnostic counts in `parse_errors`.
+
+### `data.raw_base64`
+
+**Source:** Source token or line
+
+Base64 of the exact `raw` bytes. Present only when `raw` is not valid UTF-8.
 
 ### `data.evidence_partial`
 

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1605,7 +1606,7 @@ func newProcessRecord(
 		"elapsed_time":       core.etime,
 	}
 	if commandMatched {
-		data["command"] = command
+		putProcessText(data, "command", command)
 	}
 	data["command_association_state"] = commandAssociation.state
 	data["command_association_reason"] = commandAssociation.reason
@@ -1614,7 +1615,7 @@ func newProcessRecord(
 		// ps comm is source-reported command identity. It may be a path, a
 		// basename, or another kernel-supplied label; it is not a verified
 		// executable path.
-		data["ps_comm"] = core.comm
+		putProcessText(data, "ps_comm", core.comm)
 	}
 	var eventTime time.Time
 	var eventDesc string
@@ -1930,6 +1931,9 @@ func newProcessDiagnosticRecord(state *processRunState, source, class, message s
 	for _, m := range extra {
 		maps.Copy(data, m)
 	}
+	if raw, ok := data["raw"].(string); ok {
+		putProcessText(data, "raw", raw)
+	}
 	return types.Record{
 		Module:        processModuleName,
 		Category:      processCategory,
@@ -2024,10 +2028,10 @@ func newMinimalProcessRecord(state *processRunState, pid int, evidence minimalPr
 	data := map[string]any{
 		"record_kind":        processKindProcess,
 		"process_id":         pid,
-		"command":            evidence.command,
 		"association_state":  evidence.association.state,
 		"association_reason": evidence.association.reason,
 	}
+	putProcessText(data, "command", evidence.command)
 	if evidence.effectiveUIDOK {
 		data["ps_args_effective_uid"] = evidence.effectiveUID
 	} else if evidence.effectiveUIDRaw != "" {
@@ -2071,6 +2075,16 @@ func splitUnterminatedTail(out []byte, sep byte, trailingFraming string) ([]byte
 
 	idx := bytes.LastIndexByte(out[:terminatedEnd], sep)
 	return out[:idx+1], out[idx+1:], true
+}
+
+// putProcessText writes value under key. When value is not valid UTF-8, it
+// also writes the exact bytes to key + "_base64", because JSON output
+// replaces those bytes with U+FFFD.
+func putProcessText(data map[string]any, key, value string) {
+	data[key] = value
+	if !utf8.ValidString(value) {
+		data[key+"_base64"] = base64.StdEncoding.EncodeToString([]byte(value))
+	}
 }
 
 // truncateRunes caps s at max bytes without splitting a UTF-8 rune, so a

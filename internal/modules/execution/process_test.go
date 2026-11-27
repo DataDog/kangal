@@ -7,6 +7,7 @@ package execution
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -3088,4 +3089,57 @@ func TestStatusContractProcess(t *testing.T) {
 func TestStatusContractProcessSinkFailure(t *testing.T) {
 	m := minimalProcessModule()
 	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+}
+
+// TestProcess_InvalidUTF8KeepsExactBytes checks that ps bytes that are not
+// valid UTF-8 keep their exact bytes in <field>_base64, because JSON output
+// replaces those bytes with U+FFFD.
+func TestProcess_InvalidUTF8KeepsExactBytes(t *testing.T) {
+	badLine := "  300 \xff\xfe short"
+	badComm := "/tmp/a\xffb"
+	badArgs := "/tmp/a\xffb --x \xc3"
+	psA := "  100     1     0     0     0     0     0     0 root root Ss   Fri Jul 31 10:00:00 2026     18-06:00:00 " + badComm + "\n" +
+		badLine + "\n"
+	m := processModule{
+		psStructuredRunner: runnerFrom(psA),
+		psArgsRunner:       runnerFrom(psArgsRow(100, 0, "Fri Jul 31 10:00:00 2026", badArgs)),
+		lsofRunner:         runnerFrom(""),
+	}
+	byKind := collectAll(t, m)
+	wantBase64 := func(data map[string]any, key, want string) {
+		t.Helper()
+		if data[key] != want {
+			t.Errorf("%s = %q, want %q", key, data[key], want)
+		}
+		got, _ := data[key+"_base64"].(string)
+		raw, err := base64.StdEncoding.DecodeString(got)
+		if err != nil || string(raw) != want {
+			t.Errorf("%s_base64 = %q, want the exact bytes %q", key, got, want)
+		}
+	}
+	found := false
+	for _, e := range byKind[processKindDiagnostic] {
+		if e.Data["class"] == "ps_line_too_short" {
+			found = true
+			wantBase64(e.Data, "raw", badLine)
+		}
+	}
+	if !found {
+		t.Fatal("want a ps_line_too_short diagnostic")
+	}
+	procs := byKind[processKindProcess]
+	if len(procs) != 1 {
+		t.Fatalf("want 1 process record, got %d", len(procs))
+	}
+	wantBase64(procs[0].Data, "command", badArgs)
+	wantBase64(procs[0].Data, "ps_comm", badComm)
+}
+
+// TestPutProcessText_ValidUTF8 checks that valid UTF-8 gets no base64 copy.
+func TestPutProcessText_ValidUTF8(t *testing.T) {
+	data := map[string]any{}
+	putProcessText(data, "raw", "/bin/zsh -c 'é'")
+	if _, ok := data["raw_base64"]; ok || data["raw"] != "/bin/zsh -c 'é'" {
+		t.Errorf("data = %v, want only raw", data)
+	}
 }
