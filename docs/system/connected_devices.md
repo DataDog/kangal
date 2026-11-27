@@ -78,11 +78,11 @@ One focused-query summary.
 
 ### `malformed_entry`
 
-A source value has an unexpected shape. The record keeps the complete value and does not set `partial`. Only a log line that the Unified Log provider cut has `evidence_partial: true`.
+A source value has an unexpected shape. The record keeps the complete value and does not set `partial`. Only a log line that the Unified Log provider cut has `evidence_partial: true`. `event_time` is the collection time, also for a display-history value.
 
 ### `source_evidence`
 
-The evidence that the module holds for a failed source: the raw command output, or the metadata and the raw bytes of a display-history plist. The record has `source`, `stage` when known, and the raw or file fields. It comes right before the `collection_error` record of the same source.
+The evidence that the module holds for a failed source: the raw command output, or the metadata and the raw bytes of a display-history plist. The record has `source`, `stage` when known, and the raw or file fields. It comes right before the `collection_error` record of the same source. When a display-history plist read fails, the record keeps the bytes read before the error and has `evidence_partial: true`.
 
 ### `excluded_entry`
 
@@ -211,7 +211,7 @@ For example, an external display connected over USB-C may appear as:
   result set. **Access:** requires the privileges needed to read the unified log
   (root in practice). **Retention:** limited to the on-device store.
 
-Each source runs and fails independently: a hard source failure emits a `collection_error` record and the others still run. If the shared `log show` fails in any phase, routed retained-log records are kept. The failure is recorded only in `collection_status.source_errors.unified_log`, not as a `collection_error`. A shared-handle Consume error emits a `collection_error` with the source `unified_log`. The orchestrator also marks each module that required the failed shared source as failed in the final collection statistics. Live records use the collection time as `event_time`. Display-history semantic records use the source plist's mtime. Display-history integrity and decode errors use the collection time. They keep the plist metadata, with its mtime, in `data.file` when it is available. `device_log_event` records use the log entry's own timestamp. One trailing `collection_status` record summarises per-source counts on every exit. On cancellation, the module returns the context cause. The status record does not reach output when the callback rejects records.
+Each source runs and fails independently: a hard source failure emits a `collection_error` record and the others still run. If the shared `log show` fails in any phase, routed retained-log records are kept. The failure is recorded only in `collection_status.source_errors.unified_log`, not as a `collection_error`. A shared-handle Consume error emits a `collection_error` with the source `unified_log`. The orchestrator also marks each module that required the failed shared source as failed in the final collection statistics. Live records use the collection time as `event_time`. Display-history semantic records use the source plist's mtime. Display-history integrity, read and decode errors and display-history `malformed_entry` records use the collection time. The error records keep the plist metadata, with its mtime, in `data.file` when it is available. `device_log_event` records use the log entry's own timestamp. One trailing `collection_status` record summarises per-source counts on every exit. On cancellation, the module returns the context cause. The status record does not reach output when the callback rejects records.
 
 ## Field reference
 
@@ -1007,7 +1007,7 @@ Malformed log line only. The retained line bytes.
 
 **Source:** Derived — set when the record does not keep all of its evidence
 
-Included only when true. The record does not keep all of its evidence. Only a malformed log line that the Unified Log provider cut has it, with `raw_truncated`. Such a record sets the status `partial` to `true`.
+Included only when true. The record does not keep all of its evidence. A malformed log line that the Unified Log provider cut has it, with `raw_truncated`. A display-history `source_evidence` record of a failed read also has it. Such a record sets the status `partial` to `true`.
 
 ### `data.raw_truncated`
 
@@ -1153,7 +1153,7 @@ Status only. Included when home discovery ran. Count of discovered homes outside
 
 Live records use collection time. Display-history semantic records use the source plist modification time. `device_log_event` records use the log timestamp, or collection time when that timestamp cannot be parsed. `device_log_stream_trailer` records use collection time.
 
-Display-history integrity and decode errors use collection time; the available source modification time stays in `data.file.modified_time`.
+Display-history integrity, read and decode errors and display-history `malformed_entry` records use collection time. The source modification time stays in the `display_history` summary or in `data.file.modified_time`.
 
 ### `event_time_desc`
 

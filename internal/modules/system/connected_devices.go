@@ -562,9 +562,10 @@ func displayHistoryDirFailure(ctx context.Context, err error, dir string, uh use
 // Test seams of the macOS protected-path rule for the ByHost directories.
 // displayHistoryReadDir lists one directory. connectedDevicesEntryFlags and
 // connectedDevicesRootWithFullDiskAccess run only after an EPERM
-// (collection.MacOSProtectionFor).
+// (collection.MacOSProtectionFor). displayHistoryReadAll reads one plist.
 var (
 	displayHistoryReadDir                  = readDisplayHistoryDirNoFollow
+	displayHistoryReadAll                  = io.ReadAll
 	connectedDevicesEntryFlags             = collection.EntryFlags
 	connectedDevicesRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 )
@@ -705,7 +706,7 @@ func openedDisplayHistoryFileIntegrityIssues(lstat, opened displayHistoryFileSta
 // collectDisplayHistory parses the windowserver display-history plist(s). Each
 // plist emits a concise source summary plus semantic display/config/mapping
 // records instead of one giant plist blob. event_time is the plist's mtime (last
-// display-config change).
+// display-config change). malformed_entry records use the collection time.
 func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	paths, dirErrs, issues, homesSkipped := m.resolveDisplayHistoryPaths(ctx)
 	if ctx.Err() != nil {
@@ -775,10 +776,12 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 		}
 		eventTime := fi.ModTime().UTC()
 		file := collection.FileObjectFromInfo(path, fileSource, fi, collection.FileObjectOptions{})
-		raw, readErr := io.ReadAll(f)
+		raw, readErr := displayHistoryReadAll(f)
 		closeDisplayHistoryFile(f, path)
 		if readErr != nil {
-			if e := m.sourceFailure(path, path, "read", readErr, raw, map[string]any{"file": file}, at, stats, fn); e != nil {
+			// raw keeps the bytes read before the error; the rest is lost.
+			fields := map[string]any{"file": file, "evidence_partial": true}
+			if e := m.sourceFailure(path, path, "read", readErr, raw, fields, at, stats, fn); e != nil {
 				return e
 			}
 			continue
@@ -824,11 +827,11 @@ type displayHistoryIdentity struct {
 // row per display set's non-config fields, and one row per saved config.
 // file is the file metadata object of the plist that root comes from.
 func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path string, file map[string]any, root map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	sets, setErr := m.displayHistorySets(path, eventTime, root, stats, fn)
+	sets, setErr := m.displayHistorySets(path, at, root, stats, fn)
 	if setErr != nil {
 		return setErr
 	}
-	displays, identities, identityErr := m.displayHistoryInventory(path, eventTime, root, sets, stats, fn)
+	displays, identities, identityErr := m.displayHistoryInventory(path, at, root, sets, stats, fn)
 	if identityErr != nil {
 		return identityErr
 	}
@@ -918,7 +921,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 	return nil
 }
 
-func (m connectedDevicesModule) displayHistorySets(path string, eventTime time.Time, root map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) ([]displayHistorySet, error) {
+func (m connectedDevicesModule) displayHistorySets(path string, at time.Time, root map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) ([]displayHistorySet, error) {
 	var sets []displayHistorySet
 	for _, name := range []string{"DisplayAnyUserSets", "DisplaySets"} {
 		raw, ok := root[name]
@@ -927,7 +930,7 @@ func (m connectedDevicesModule) displayHistorySets(path string, eventTime time.T
 		}
 		setMap, ok := raw.(map[string]any)
 		if !ok {
-			if err := m.malformed(path, "display_history."+name, raw, eventTime, stats, fn); err != nil {
+			if err := m.malformed(path, "display_history."+name, raw, at, stats, fn); err != nil {
 				return nil, err
 			}
 			continue
@@ -935,14 +938,14 @@ func (m connectedDevicesModule) displayHistorySets(path string, eventTime time.T
 		fields := encodeFieldsExcept(setMap, "Configs")
 		configs, err := anySlice(setMap["Configs"])
 		if err != nil {
-			if e := m.malformed(path, "display_history."+name+".Configs", setMap["Configs"], eventTime, stats, fn); e != nil {
+			if e := m.malformed(path, "display_history."+name+".Configs", setMap["Configs"], at, stats, fn); e != nil {
 				return nil, e
 			}
 		}
 		validConfigs := make([]any, 0, len(configs))
 		for i, cfg := range configs {
 			if _, ok := cfg.(map[string]any); !ok {
-				if err := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d]", name, i), cfg, eventTime, stats, fn); err != nil {
+				if err := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d]", name, i), cfg, at, stats, fn); err != nil {
 					return nil, err
 				}
 				continue
@@ -954,7 +957,7 @@ func (m connectedDevicesModule) displayHistorySets(path string, eventTime time.T
 	return sets, nil
 }
 
-func (m connectedDevicesModule) displayHistoryInventory(path string, eventTime time.Time, root map[string]any, sets []displayHistorySet, stats *connectedDevicesStats, fn func(types.Record) error) (map[string]*displayHistoryDisplay, []displayHistoryIdentity, error) {
+func (m connectedDevicesModule) displayHistoryInventory(path string, at time.Time, root map[string]any, sets []displayHistorySet, stats *connectedDevicesStats, fn func(types.Record) error) (map[string]*displayHistoryDisplay, []displayHistoryIdentity, error) {
 	displays := map[string]*displayHistoryDisplay{}
 	ensure := func(uuid string) *displayHistoryDisplay {
 		d := displays[uuid]
@@ -969,27 +972,27 @@ func (m connectedDevicesModule) displayHistoryInventory(path string, eventTime t
 	if raw, ok := root["DisplayUUIDMappings_v3"]; ok {
 		mappings, ok := raw.(map[string]any)
 		if !ok {
-			if err := m.malformed(path, "display_history.DisplayUUIDMappings_v3", raw, eventTime, stats, fn); err != nil {
+			if err := m.malformed(path, "display_history.DisplayUUIDMappings_v3", raw, at, stats, fn); err != nil {
 				return nil, nil, err
 			}
 		} else {
 			used, err := anySlice(mappings["UsedUUIDs"])
 			if err != nil {
-				if e := m.malformed(path, "display_history.DisplayUUIDMappings_v3.UsedUUIDs", mappings["UsedUUIDs"], eventTime, stats, fn); e != nil {
+				if e := m.malformed(path, "display_history.DisplayUUIDMappings_v3.UsedUUIDs", mappings["UsedUUIDs"], at, stats, fn); e != nil {
 					return nil, nil, e
 				}
 			}
 			for i, u := range used {
 				uuid, ok := u.(string)
 				if !ok || uuid == "" {
-					if err := m.malformed(path, fmt.Sprintf("display_history.DisplayUUIDMappings_v3.UsedUUIDs[%d]", i), u, eventTime, stats, fn); err != nil {
+					if err := m.malformed(path, fmt.Sprintf("display_history.DisplayUUIDMappings_v3.UsedUUIDs[%d]", i), u, at, stats, fn); err != nil {
 						return nil, nil, err
 					}
 					continue
 				}
 				ensure(uuid).SeenInUsedUUID = true
 			}
-			ids, err := m.displayHistoryIdentities(path, eventTime, mappings, ensure, stats, fn)
+			ids, err := m.displayHistoryIdentities(path, at, mappings, ensure, stats, fn)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -998,42 +1001,42 @@ func (m connectedDevicesModule) displayHistoryInventory(path string, eventTime t
 	}
 
 	for _, set := range sets {
-		if err := m.addDisplayHistorySetDisplays(path, eventTime, set, ensure, stats, fn); err != nil {
+		if err := m.addDisplayHistorySetDisplays(path, at, set, ensure, stats, fn); err != nil {
 			return nil, nil, err
 		}
 	}
 	return displays, identities, nil
 }
 
-func (m connectedDevicesModule) addDisplayHistorySetDisplays(path string, eventTime time.Time, set displayHistorySet, ensure func(string) *displayHistoryDisplay, stats *connectedDevicesStats, fn func(types.Record) error) error {
+func (m connectedDevicesModule) addDisplayHistorySetDisplays(path string, at time.Time, set displayHistorySet, ensure func(string) *displayHistoryDisplay, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	for cfgIdx, cfg := range set.Configs {
 		cfgMap, _ := cfg.(map[string]any)
 		rawDisplays, err := anySlice(cfgMap["DisplayConfig"])
 		if err != nil {
-			if e := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d].DisplayConfig", set.Name, cfgIdx), cfgMap["DisplayConfig"], eventTime, stats, fn); e != nil {
+			if e := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d].DisplayConfig", set.Name, cfgIdx), cfgMap["DisplayConfig"], at, stats, fn); e != nil {
 				return e
 			}
 			continue
 		}
-		if err := m.addDisplayHistoryConfigDisplays(path, eventTime, set.Name, cfgIdx, rawDisplays, ensure, stats, fn); err != nil {
+		if err := m.addDisplayHistoryConfigDisplays(path, at, set.Name, cfgIdx, rawDisplays, ensure, stats, fn); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (m connectedDevicesModule) addDisplayHistoryConfigDisplays(path string, eventTime time.Time, setName string, cfgIdx int, rawDisplays []any, ensure func(string) *displayHistoryDisplay, stats *connectedDevicesStats, fn func(types.Record) error) error {
+func (m connectedDevicesModule) addDisplayHistoryConfigDisplays(path string, at time.Time, setName string, cfgIdx int, rawDisplays []any, ensure func(string) *displayHistoryDisplay, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	for dispIdx, rawDisplay := range rawDisplays {
 		displayMap, ok := rawDisplay.(map[string]any)
 		if !ok {
-			if err := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d].DisplayConfig[%d]", setName, cfgIdx, dispIdx), rawDisplay, eventTime, stats, fn); err != nil {
+			if err := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d].DisplayConfig[%d]", setName, cfgIdx, dispIdx), rawDisplay, at, stats, fn); err != nil {
 				return err
 			}
 			continue
 		}
 		uuid, _ := displayMap["UUID"].(string)
 		if uuid == "" {
-			if err := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d].DisplayConfig[%d].UUID", setName, cfgIdx, dispIdx), displayMap["UUID"], eventTime, stats, fn); err != nil {
+			if err := m.malformed(path, fmt.Sprintf("display_history.%s.Configs[%d].DisplayConfig[%d].UUID", setName, cfgIdx, dispIdx), displayMap["UUID"], at, stats, fn); err != nil {
 				return err
 			}
 			continue
@@ -1048,14 +1051,14 @@ func (m connectedDevicesModule) addDisplayHistoryConfigDisplays(path string, eve
 	return nil
 }
 
-func (m connectedDevicesModule) displayHistoryIdentities(path string, eventTime time.Time, mappings map[string]any, ensure func(string) *displayHistoryDisplay, stats *connectedDevicesStats, fn func(types.Record) error) ([]displayHistoryIdentity, error) {
+func (m connectedDevicesModule) displayHistoryIdentities(path string, at time.Time, mappings map[string]any, ensure func(string) *displayHistoryDisplay, stats *connectedDevicesStats, fn func(types.Record) error) ([]displayHistoryIdentity, error) {
 	raw, ok := mappings["UUIDEntryMap"]
 	if !ok {
 		return nil, nil
 	}
 	entryMap, ok := raw.(map[string]any)
 	if !ok {
-		if err := m.malformed(path, "display_history.DisplayUUIDMappings_v3.UUIDEntryMap", raw, eventTime, stats, fn); err != nil {
+		if err := m.malformed(path, "display_history.DisplayUUIDMappings_v3.UUIDEntryMap", raw, at, stats, fn); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -1064,7 +1067,7 @@ func (m connectedDevicesModule) displayHistoryIdentities(path string, eventTime 
 	for _, key := range sortedKeys(entryMap) {
 		list, err := anySlice(entryMap[key])
 		if err != nil {
-			if e := m.malformed(path, "display_history.DisplayUUIDMappings_v3.UUIDEntryMap."+key, entryMap[key], eventTime, stats, fn); e != nil {
+			if e := m.malformed(path, "display_history.DisplayUUIDMappings_v3.UUIDEntryMap."+key, entryMap[key], at, stats, fn); e != nil {
 				return nil, e
 			}
 			continue
@@ -1072,7 +1075,7 @@ func (m connectedDevicesModule) displayHistoryIdentities(path string, eventTime 
 		for i, rawTuple := range list {
 			tuple, err := anySlice(rawTuple)
 			if err != nil || len(tuple) < 2 {
-				if e := m.malformed(path, fmt.Sprintf("display_history.DisplayUUIDMappings_v3.UUIDEntryMap.%s[%d]", key, i), rawTuple, eventTime, stats, fn); e != nil {
+				if e := m.malformed(path, fmt.Sprintf("display_history.DisplayUUIDMappings_v3.UUIDEntryMap.%s[%d]", key, i), rawTuple, at, stats, fn); e != nil {
 					return nil, e
 				}
 				continue
@@ -1080,7 +1083,7 @@ func (m connectedDevicesModule) displayHistoryIdentities(path string, eventTime 
 			identity, _ := tuple[0].(string)
 			uuid, _ := tuple[1].(string)
 			if uuid == "" {
-				if e := m.malformed(path, fmt.Sprintf("display_history.DisplayUUIDMappings_v3.UUIDEntryMap.%s[%d].uuid", key, i), rawTuple, eventTime, stats, fn); e != nil {
+				if e := m.malformed(path, fmt.Sprintf("display_history.DisplayUUIDMappings_v3.UUIDEntryMap.%s[%d].uuid", key, i), rawTuple, at, stats, fn); e != nil {
 					return nil, e
 				}
 				continue

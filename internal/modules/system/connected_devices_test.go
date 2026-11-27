@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -1123,7 +1124,8 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 		},
 	}
 
-	err := m.emitDisplayHistory(at, at, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), root, stats, func(r types.Record) error {
+	mtime := at.Add(-time.Hour)
+	err := m.emitDisplayHistory(at, mtime, "/tmp/display-history.plist", collection.FileObjectNotObserved("/tmp/display-history.plist"), root, stats, func(r types.Record) error {
 		recs = append(recs, r)
 		return nil
 	})
@@ -1134,6 +1136,9 @@ func TestConnectedDevicesDisplayHistoryMalformedSubtreesAreSurfaced(t *testing.T
 	for _, rec := range cdRecordsByKind(recs, "malformed_entry") {
 		contexts[fmt.Sprint(rec.Data["context"])] = true
 		assertClassification(t, rec.Data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
+		if !rec.Collected.Equal(at) || !rec.EventTime.Equal(at) {
+			t.Errorf("malformed_entry collected/event_time = %v/%v, want collection time %v", rec.Collected, rec.EventTime, at)
+		}
 	}
 	for _, want := range []string{
 		"display_history.DisplayUUIDMappings_v3.UsedUUIDs",
@@ -1303,6 +1308,47 @@ func TestConnectedDevicesDisplayHistoryLargeInvalidSourceKeepsWholeRaw(t *testin
 		return
 	}
 	t.Fatalf("expected source_evidence for large invalid display-history source, got %v", cdRecordsByKind(recs, "source_evidence"))
+}
+
+// A display-history read that fails partway keeps the bytes read so far
+// and marks the record evidence_partial.
+func TestConnectedDevicesDisplayHistoryPartialReadIsPartial(t *testing.T) {
+	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
+	path := filepath.Join(t.TempDir(), "com.apple.windowserver.displays.plist")
+	if err := os.WriteFile(path, []byte("partial plist bytes and more"), 0o600); err != nil {
+		t.Fatalf("write plist: %v", err)
+	}
+	m.displayHistoryPaths = func(context.Context) ([]string, map[string]error, []dsclDiscoveryIssue, int) {
+		return []string{path}, nil, nil, 0
+	}
+	old := displayHistoryReadAll
+	t.Cleanup(func() { displayHistoryReadAll = old })
+	displayHistoryReadAll = func(r io.Reader) ([]byte, error) {
+		buf := make([]byte, len("partial plist bytes"))
+		n, _ := io.ReadFull(r, buf)
+		return buf[:n], errors.New("read failed")
+	}
+
+	recs, err := collectConnectedDevices(t, t.Context(), m)
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	rec, ok := cdSourceEvidence(recs, path)
+	if !ok {
+		t.Fatalf("expected source_evidence for %s, got %v", path, cdRecordsByKind(recs, "source_evidence"))
+	}
+	if rec.Data["stage"] != "read" || rec.Data["evidence_partial"] != true {
+		t.Fatalf("stage/evidence_partial = %v/%v, want read/true", rec.Data["stage"], rec.Data["evidence_partial"])
+	}
+	if want := []byte("partial plist bytes"); rec.Data["raw_length"] != len(want) || rec.Data["raw_b64"] != base64.StdEncoding.EncodeToString(want) {
+		t.Fatalf("raw_length/raw_b64 = %v/%v, want the %d bytes read", rec.Data["raw_length"], rec.Data["raw_b64"], len(want))
+	}
+	if !cdHasSourceFailure(recs, path) {
+		t.Fatalf("expected collection_error for %s", path)
+	}
+	if status := cdStatus(t, recs); status.Data["partial"] != true {
+		t.Fatalf("status partial = %v, want true", status.Data["partial"])
+	}
 }
 
 func TestConnectedDevicesSourceFailureKeepsRaw(t *testing.T) {
