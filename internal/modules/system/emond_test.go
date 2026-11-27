@@ -663,3 +663,25 @@ func TestEmondNaNRuleEncodes(t *testing.T) {
 		t.Fatalf("rule = %v partial = %v, want the float text and partial false", rule, status.Data["partial"])
 	}
 }
+
+// A rule plist <data> blob larger than 1 MiB keeps its whole base64.
+func TestEmondLargeDataBlobKeptWhole(t *testing.T) {
+	rulesDir := t.TempDir()
+	blob := bytes.Repeat([]byte{0x01, 0xfe}, 1<<19+3)
+	writeEmondPlist(t, rulesDir, "blob.plist", []any{map[string]any{"name": "r", "payload": blob}})
+	setEmondDirs(t, rulesDir, t.TempDir())
+
+	_, files := splitEmondRecords(t, collectEmond(t))
+	if len(files) != 1 {
+		t.Fatalf("records = %v, want one", files)
+	}
+	rules, _ := files[0].Data["plist"].([]any)
+	rule, _ := rules[0].(map[string]any)
+	field, _ := rule["payload"].(map[string]any)
+	if field["base64"] != base64.StdEncoding.EncodeToString(blob) || field["length"] != len(blob) || field["sha1"] != sha1Sum(blob) {
+		t.Fatalf("payload = length %v, want the whole %d-byte blob", field["length"], len(blob))
+	}
+	if _, ok := field["truncated"]; ok {
+		t.Error("truncated present, want absent")
+	}
+}

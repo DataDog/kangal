@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -234,7 +233,7 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 	// and plist_error on the file record, and no entry records.
 	read := talPlistRead{integrityIssues: []string{"opened_file_mismatch"}, err: fmt.Errorf("plist %s changed after lstat; content not read: %w", plistPath, linkChanged)}
 	if linkChanged == nil {
-		read = classifyTALRead(plistPath, fi, readTALPlist)
+		read = classifyTALRead(plistPath, fi, safefile.ReadAllSame)
 	}
 	raw, integrityIssues, parseErr := read.raw, read.integrityIssues, read.err
 	if parseErr != nil {
@@ -326,7 +325,7 @@ func processTALPlist(ctx context.Context, st *collection.Status, plistPath, user
 		fileData["plist_error"] = parseErr.Error()
 		switch {
 		case read.readFailed:
-			addTALReadFailurePrefix(fileData, raw)
+			addTALReadFailurePrefix(fileData, raw, read.size)
 		case raw != nil:
 			// The plist does not decode, or its TAL key is not an array, but
 			// the record keeps all of its bytes: no evidence is lost (R4).
@@ -498,16 +497,12 @@ type talPlistRead struct {
 	integrityIssues []string
 	err             error
 	readFailed      bool
+	size            int64 // the fstat size of a read that failed
 }
 
 // talReadFunc reads the whole plist at path. baseline is the Lstat of the
-// caller. Production uses readTALPlist.
+// caller. Production uses safefile.ReadAllSame.
 type talReadFunc = func(path string, baseline os.FileInfo) ([]byte, os.FileInfo, error)
-
-// readTALPlist reads the whole plist at path with safefile.ReadRegularSame.
-func readTALPlist(path string, baseline os.FileInfo) ([]byte, os.FileInfo, error) {
-	return safefile.ReadRegularSame(path, baseline, math.MaxInt64)
-}
 
 // classifyTALRead reads the plist at path with read and applies the
 // integrity gate (R18). fi is the Lstat baseline of the caller. read checks
@@ -533,7 +528,11 @@ func classifyTALRead(path string, fi os.FileInfo, read talReadFunc) talPlistRead
 	case errors.As(readErr, &notRegular):
 		return talPlistRead{integrityIssues: []string{"non_regular_file"}, err: fmt.Errorf("plist %s is not a regular file; content not read", path)}
 	case readErr != nil:
-		return talPlistRead{raw: raw, err: fmt.Errorf("read %s: %w", path, readErr), readFailed: true}
+		size := fi.Size()
+		if opened != nil {
+			size = opened.Size()
+		}
+		return talPlistRead{raw: raw, err: fmt.Errorf("read %s: %w", path, readErr), readFailed: true, size: size}
 	}
 	return talPlistRead{raw: raw}
 }
@@ -541,10 +540,7 @@ func classifyTALRead(path string, fi os.FileInfo, read talReadFunc) talPlistRead
 // addTALReadFailurePrefix keeps on fileData the bytes that Kangal read
 // before a read error (R16). The content is not complete, so
 // evidence_partial is true.
-func addTALReadFailurePrefix(fileData map[string]any, raw []byte) {
-	if len(raw) > 0 {
-		safefile.AddUnparsedBytes(fileData, "plist_raw", raw, nil)
-		fileData["plist_raw_truncated"] = true
-	}
+func addTALReadFailurePrefix(fileData map[string]any, raw []byte, size int64) {
+	addReadFailurePrefix(fileData, "plist_raw", &partialFileReadError{cause: errors.New("read failed"), raw: raw, originalLength: size})
 	fileData["evidence_partial"] = true
 }

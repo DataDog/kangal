@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -641,6 +642,9 @@ func TestLoginHooksLargePlistDecodes(t *testing.T) {
 	}
 	if files[0].Data["read_error"] != nil || files[0].Data["plist_error"] != nil || files[0].Data["plist"] == nil {
 		t.Fatalf("file record = read_error %v plist_error %v, want the decoded plist", files[0].Data["read_error"], files[0].Data["plist_error"])
+	}
+	if decoded, _ := files[0].Data["plist"].(map[string]any); decoded["Padding"] != padding {
+		t.Fatalf("decoded Padding is not the whole %d-byte value", len(padding))
 	}
 	status := firstRecordByKind(t, recs, kindStatus)
 	if status.Data["files_parsed_count"] != 1 {
@@ -1876,5 +1880,46 @@ func TestLoginHooksScriptItemKeepsEveryKey(t *testing.T) {
 		if _, err := rec.JSONLine(); err != nil {
 			t.Fatalf("record %v does not encode: %v", rec.Data["record_kind"], err)
 		}
+	}
+}
+
+// A preference plist read that fails after some bytes keeps them on the file
+// record as a prefix, and the record and the status are partial.
+func TestLoginHooksPlistReadFailureKeepsPrefix(t *testing.T) {
+	dir := t.TempDir()
+	pref := filepath.Join(dir, "prefs.plist")
+	writeBytes(t, pref, buildLoginHookPlist("LoginHook", "/tmp/hook.sh"))
+	prefix := []byte("<?xml version=")
+	oldRead := loginHooksReadFile
+	t.Cleanup(func() { loginHooksReadFile = oldRead })
+	loginHooksReadFile = func(p string, _ os.FileInfo) ([]byte, []string, error) {
+		return nil, nil, &partialFileReadError{cause: fmt.Errorf("read %s: %w", p, syscall.EIO), raw: prefix, originalLength: 512}
+	}
+
+	recs := collectLoginHooks(t, testHooksModule([]string{pref}, nil, nil))
+	files := recordsByKind(recs, kindFile)
+	if len(files) != 1 {
+		t.Fatalf("file records = %d, want 1", len(files))
+	}
+	d := files[0].Data
+	if d["read_error"] == nil || d["plist_raw_base64"] != base64.StdEncoding.EncodeToString(prefix) || d["plist_raw_prefix_sha1"] != sha1Sum(prefix) ||
+		d["plist_raw_original_length"] != int64(512) || d["plist_raw_truncated"] != true || d["evidence_partial"] != true {
+		t.Fatalf("file record = %v, want read_error and the plist_raw prefix fields with evidence_partial", d)
+	}
+	if status := firstRecordByKind(t, recs, kindStatus); status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true", status.Data["partial"])
+	}
+}
+
+// profiles stderr larger than 1 MiB is kept whole on the profiles_output
+// record.
+func TestLoginHooksLargeProfilesStderrKeptWhole(t *testing.T) {
+	stderr := strings.Repeat("warning: padding\n", (1<<20)/17+1)
+	m := newProfilesOnlyModule(func(context.Context) profilesCommandResult {
+		return profilesCommandResult{Attempted: true, Stderr: stderr}
+	})
+	out := firstRecordByKind(t, collectLoginHooks(t, m), kindProfiles)
+	if out.Data["profiles_command_stderr"] != strings.TrimSpace(stderr) {
+		t.Fatalf("profiles_command_stderr = %d bytes, want all %d bytes", len(fmt.Sprint(out.Data["profiles_command_stderr"])), len(strings.TrimSpace(stderr)))
 	}
 }

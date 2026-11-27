@@ -144,11 +144,11 @@ Spool control basename: `.SEQ` or `.lockfile`. These are control artifacts, not 
 
 Access-control usernames parsed from full newline-terminated entries. Null when no accepted users exist.
 
-### `data.content_raw`
+### `data.content_raw`, `data.content_raw_base64`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-All content, read with no error. Not included on read error.
+All content, read with no error. `content_raw` holds valid UTF-8 text. `content_raw_base64` holds the bytes in base64 when they are not valid UTF-8. Not included on read error.
 
 ### `data.sha1`
 
@@ -450,11 +450,11 @@ Command failure on `atrun_daemon` or file-backed jobs. Command-only jobs do not 
 
 Queue-command invocation time. `atrun_daemon` only; not included when unavailable.
 
-### `data.atq_output_raw`
+### `data.atq_output_raw`, `data.atq_output_raw_base64`
 
 **Source:** `atq` output or command result
 
-All non-empty queue-command output. `atrun_daemon` only.
+All non-empty queue-command output. `atq_output_raw` holds valid UTF-8 text. `atq_output_raw_base64` holds the bytes in base64 when they are not valid UTF-8. `atrun_daemon` only.
 
 ### `data.atq_stderr`, `data.atq_stderr_base64`
 
@@ -492,11 +492,11 @@ Exact job argument passed to `at -c`. Uses the full spool filename when known, o
 
 Job-body command, when available: `/usr/bin/at -c <job>`.
 
-### `data.at_c_output`
+### `data.at_c_output`, `data.at_c_output_base64`
 
 **Source:** `at -c` command result
 
-All job-body command output. Can contain full commands and environment values.
+All job-body command output. Can contain full commands and environment values. `at_c_output` holds valid UTF-8 text. `at_c_output_base64` holds the bytes in base64 when they are not valid UTF-8.
 
 ### `data.at_c_command_error`
 

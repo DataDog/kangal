@@ -14,7 +14,7 @@ Shell startup files can hold commands for persistence. File content does not pro
 
 ### What Kangal collects
 
-Kangal reads system and user startup candidates and follows selected static references without executing commands. It does not model shell conditionals or inherited environment state. Kangal reads each file whole. It has no limit on the depth or the number of references. Each path goes into the queue one time only, so a cycle of references stops.
+Kangal reads system and user startup candidates and follows selected static references without executing commands. It does not model shell conditionals or inherited environment state. Kangal reads each file whole. It has no limit on the depth or the number of references. Each path goes into the queue one time only, so a cycle of references stops. A chain of links whose paths keep growing stops at the system link limit (`ELOOP`) or the path length limit, as a read error.
 
 The separate `ZDOTDIR` lookup reads the whole regular file. It follows dotfile symlinks that point to regular files. Kangal emits a `collection_error` record with the stage `zdotdir_lookup` for a device or a FIFO. Kangal keeps the previous directory for that lookup and does not parse incomplete bytes.
 

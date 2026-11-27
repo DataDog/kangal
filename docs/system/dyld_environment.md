@@ -583,7 +583,7 @@ Info.plist files inspected.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Shell files with available content.
+Shell files with all of their content. A nested record with `read_error` is not counted, also when it keeps a prefix in `content_base64`. That file is a failed source: one `collection_error` record of stage `read`.
 
 ### `data.launchctl_variables_checked_count`
 

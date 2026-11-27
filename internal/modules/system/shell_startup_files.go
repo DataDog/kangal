@@ -547,7 +547,8 @@ func (w *shellStartupWalk) enqueueRef(t shellTarget) {
 // queue grows as referenced files themselves source further files; w.enqueued
 // deduplicates so a path is queued at most once. This is the loop guard:
 // a cycle of source directives or symbolic links ends when it reaches a path
-// that is already queued.
+// that is already queued. A chain of links whose paths keep growing ends at
+// the system link limit (ELOOP) or path length limit, as a read error.
 func (w *shellStartupWalk) drainReferences(ctx context.Context) error {
 	// Index loop (not range): processTarget → emitFileRecord appends newly
 	// discovered references to w.refQueue mid-drain, and re-evaluating

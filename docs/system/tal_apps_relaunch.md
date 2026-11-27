@@ -165,11 +165,11 @@ Stat, integrity, read, decode, or array-type diagnostic. Only on failure.
 
 All bytes of a plist that does not decode, or whose relaunch value is not an array, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
 
-### `data.plist_raw_sha1`, `data.plist_raw_original_length` and `data.plist_raw_truncated`
+### `data.plist_raw_prefix_sha1`, `data.plist_raw_original_length` and `data.plist_raw_truncated`
 
 **Source:** Kangal derivation
 
-Only on a `file` record of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`, and `plist_error` gives the read error.
+Only on a `file` record of a read that stops after some bytes. `plist_raw_prefix_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the file size from `fstat`. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`, and `plist_error` gives the read error.
 
 ### `data.evidence_partial`
 

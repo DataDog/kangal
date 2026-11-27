@@ -273,6 +273,10 @@ func TestLaunchdLargePlistKeptWhole(t *testing.T) {
 	if got.Data["plist_raw_sha1"] != sha1Sum(raw) || got.Data["plist_raw_prefix_sha1"] != nil || got.Data["plist_raw_truncated"] != nil {
 		t.Fatalf("launchd record = sha1 %v prefix %v truncated %v, want the whole-file SHA-1", got.Data["plist_raw_sha1"], got.Data["plist_raw_prefix_sha1"], got.Data["plist_raw_truncated"])
 	}
+	encoded, _ := got.Data["plist_raw_base64"].(string)
+	if kept, err := base64.StdEncoding.DecodeString(encoded); err != nil || !bytes.Equal(kept, raw) {
+		t.Fatalf("plist_raw_base64 = %d bytes (%v), want all %d bytes", len(kept), err, len(raw))
+	}
 }
 
 func TestPlistErrorStopsOnCallbackFailure(t *testing.T) {

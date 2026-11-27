@@ -621,10 +621,9 @@ func readPreferencePlist(path string, fi os.FileInfo) plistReadResult {
 			err:             fmt.Errorf("preference plist %s: %w", path, errPrefNotRegular),
 		}
 	}
-	// readAtJobFileNoFollow opens with O_RDONLY|O_NOFOLLOW but without O_NONBLOCK.
-	// That asymmetry vs readHookTarget (which adds O_NONBLOCK) is intentional: preference
-	// plists live at fixed, root-owned paths where planting a blocking FIFO already requires
-	// root, so the extra guard provides no meaningful defence here.
+	// readAtJobFileNoFollow opens with O_NOFOLLOW and O_NONBLOCK and reads
+	// only a regular file: a per-user preference plist is in a user-writable
+	// home.
 	content, openIssues, err := loginHooksReadFile(path, fi)
 	if err != nil {
 		// Chain both sentinels so callers can unwrap either the domain wrapper or
@@ -749,8 +748,9 @@ func extractedPrefFields(data map[string]any, parsed map[string]any) {
 	}
 }
 
-// sanitizePrefPlist returns a shallow copy of parsed with loginscripts/logoutscripts
-// sanitized so file records do not emit uncapped raw filedata in data.plist.
+// sanitizePrefPlist returns a shallow copy of parsed with each loginscripts
+// and logoutscripts item through sanitizeScriptItem: every key is kept, and
+// filedata bytes become the filedata_* fields.
 func sanitizePrefPlist(parsed map[string]any) map[string]any {
 	if parsed == nil {
 		return nil
@@ -1308,10 +1308,10 @@ func addProfilesStatus(data map[string]any, commandDisabled bool, res profilesCo
 		data["profiles_command_error"] = res.err.Error()
 	}
 	if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
-		data["profiles_command_stderr"] = stderr
+		setTextField(data, "profiles_command_stderr", stderr)
 	}
 	if stdout := strings.TrimSpace(res.Stdout); stdout != "" {
-		data["profiles_output_raw"] = stdout
+		setTextField(data, "profiles_output_raw", stdout)
 	}
 }
 

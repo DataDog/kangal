@@ -1620,6 +1620,13 @@ func TestLaunchItemsStatusCounters(t *testing.T) {
 	if err := os.WriteFile(badPath, []byte("not a plist"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A NaN real decodes and gets a stand-in: it is neither unparsed nor an
+	// error, and its record encodes.
+	nan := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>com.example.nan</string><key>KeepAlive</key><real>nan</real></dict></plist>`
+	if err := os.WriteFile(filepath.Join(agents, "com.example.nan.plist"), []byte(nan), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	absent := filepath.Join(t.TempDir(), "absent")
 	setLaunchdFixture(t, []string{agents}, []string{absent}, nil, nil)
 	overridePath := filepath.Join(launchdOverridesDir, "com.apple.launchd", "overrides.plist")
@@ -1635,7 +1642,7 @@ func TestLaunchItemsStatusCounters(t *testing.T) {
 		t.Fatalf("collect: %v", err)
 	}
 	want := map[string]any{
-		"directories_count": 2, "directories_excluded": 1, "items_emitted": 2,
+		"directories_count": 2, "directories_excluded": 1, "items_emitted": 3,
 		"plist_errors": 0, "plist_unparsed_count": 1,
 		"partial": true, "termination": "completed",
 	}
@@ -1651,11 +1658,16 @@ func TestLaunchItemsStatusCounters(t *testing.T) {
 	if _, present := status.Data["source_issues"]; present {
 		t.Errorf("source_issues = %v, want none", status.Data["source_issues"])
 	}
-	if len(recs) != 4 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != overridePath ||
-		recs[3].Data["record_kind"] != "excluded_entry" || recs[3].Data["path"] != absent {
-		t.Fatalf("records = %v, want the override collection_error, two items, then the excluded_entry of %s", recs, absent)
+	if len(recs) != 5 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != overridePath ||
+		recs[4].Data["record_kind"] != "excluded_entry" || recs[4].Data["path"] != absent {
+		t.Fatalf("records = %v, want the override collection_error, three items, then the excluded_entry of %s", recs, absent)
 	}
-	for _, rec := range recs[1:3] {
+	for _, rec := range recs {
+		if _, err := rec.JSONLine(); err != nil {
+			t.Errorf("record %v does not encode: %v", rec.Data["path"], err)
+		}
+	}
+	for _, rec := range recs[1:4] {
 		if rec.SourcePath == badPath && (rec.Data["plist_raw_base64"] == nil || rec.Data["evidence_partial"] != nil) {
 			t.Errorf("bad plist record = %v, want plist_raw_base64 and no evidence_partial", rec.Data)
 		}

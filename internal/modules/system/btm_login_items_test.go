@@ -1282,9 +1282,12 @@ func TestBTMLoginItemsLargeStoreReadWhole(t *testing.T) {
 	}
 	setBTMLegacyHomeFixture(t, home)
 
-	recs, _ := collectBTMWithTimeout(t)
+	recs, status := collectBTMWithTimeout(t)
 	if len(recs) != 1 {
 		t.Fatalf("records = %#v, want one file record", recs)
+	}
+	if status.Data["partial"] != false || status.Data["stores_unparsed_count"] != 1 {
+		t.Errorf("status partial/stores_unparsed_count = %v/%v, want false/1", status.Data["partial"], status.Data["stores_unparsed_count"])
 	}
 	data := recs[0].Data
 	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {

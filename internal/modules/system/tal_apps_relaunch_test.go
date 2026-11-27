@@ -1076,7 +1076,7 @@ func TestClassifyTALReadSymlinkAfterLstatIsMismatch(t *testing.T) {
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
 	}
-	got := classifyTALRead(path, fi, readTALPlist)
+	got := classifyTALRead(path, fi, safefile.ReadAllSame)
 	if !slices.Equal(got.integrityIssues, []string{"opened_file_mismatch"}) || got.err == nil || got.raw != nil {
 		t.Fatalf("classifyTALRead() = %+v, want opened_file_mismatch with no bytes", got)
 	}
@@ -1097,7 +1097,7 @@ func TestClassifyTALReadRemovedAfterLstatIsMismatch(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	got := classifyTALRead(path, fi, readTALPlist)
+	got := classifyTALRead(path, fi, safefile.ReadAllSame)
 	if !slices.Equal(got.integrityIssues, []string{"opened_file_mismatch"}) || got.err == nil || got.raw != nil || got.readFailed {
 		t.Fatalf("classifyTALRead() = %+v, want opened_file_mismatch with no bytes", got)
 	}
@@ -1122,8 +1122,9 @@ func TestClassifyTALReadKeepsPrefixOnReadError(t *testing.T) {
 		t.Fatalf("classifyTALRead() = %+v, want a read failure that keeps the prefix", got)
 	}
 	data := map[string]any{}
-	addTALReadFailurePrefix(data, got.raw)
-	if data["plist_raw_base64"] != base64.StdEncoding.EncodeToString(prefix) || data["plist_raw_original_length"] != len(prefix) {
+	addTALReadFailurePrefix(data, got.raw, got.size)
+	if data["plist_raw_base64"] != base64.StdEncoding.EncodeToString(prefix) || data["plist_raw_prefix_sha1"] != sha1Sum(prefix) ||
+		data["plist_raw_original_length"] != fi.Size() || data["plist_raw_sha1"] != nil {
 		t.Fatalf("plist_raw fields = %v", data)
 	}
 	if data["plist_raw_truncated"] != true || data["evidence_partial"] != true {
@@ -1148,7 +1149,7 @@ func TestClassifyTALReadReplacedSymlinkIsMismatch(t *testing.T) {
 	if err := os.Symlink("second", path); err != nil {
 		t.Fatal(err)
 	}
-	got := classifyTALRead(path, fi, readTALPlist)
+	got := classifyTALRead(path, fi, safefile.ReadAllSame)
 	if !slices.Equal(got.integrityIssues, []string{"opened_file_mismatch"}) || got.raw != nil {
 		t.Fatalf("classifyTALRead() = %+v, want opened_file_mismatch", got)
 	}

@@ -585,3 +585,29 @@ func TestSpotlightKeepsDirectoryOrderWithWorkers(t *testing.T) {
 	}
 	work.assertOrder(t, paths, readDirOrder(t, root))
 }
+
+// A sink that rejects a later record stops the run there: Stream returns the
+// sink error after exactly that call, and no status record follows.
+func TestSpotlightCallbackRejectsLaterRecord(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	for _, name := range []string{"A.mdimporter", "B.mdimporter", "C.mdimporter", "D.mdimporter"} {
+		writeDocumentPluginFixture(t, root, name, plist.XMLFormat, documentPluginFixtureValues())
+	}
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "local"}}
+	sentinel := errors.New("later record rejected")
+	calls := 0
+	err := m.Stream(t.Context(), newSystemTestRun(m, newDocumentPluginTestHandles()), func(r types.Record) error {
+		calls++
+		if r.Data["record_kind"] == "collection_status" {
+			t.Error("status record emitted after the sink failure")
+		}
+		if calls == 3 {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) || calls != 3 {
+		t.Fatalf("Stream = %v after %d calls, want the sink error after 3 calls", err, calls)
+	}
+}

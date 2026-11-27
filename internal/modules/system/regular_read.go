@@ -7,10 +7,12 @@ package system
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -26,6 +28,16 @@ type partialFileReadError struct {
 
 func (e *partialFileReadError) Error() string { return e.cause.Error() }
 func (e *partialFileReadError) Unwrap() error { return e.cause }
+
+// setTextField writes text to data[field] when it is valid UTF-8, and its
+// bytes to data[field+"_base64"] when it is not, so no byte is lost.
+func setTextField(data map[string]any, field, text string) {
+	if utf8.ValidString(text) {
+		data[field] = text
+		return
+	}
+	data[field+"_base64"] = base64.StdEncoding.EncodeToString([]byte(text))
+}
 
 // addReadFailurePrefix keeps on data the bytes of a read that failed after
 // some bytes (OUT-7): <field>_base64, <field>_prefix_sha1,

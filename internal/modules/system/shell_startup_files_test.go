@@ -1231,3 +1231,32 @@ func TestShellStartupFilesStatusContract(t *testing.T) {
 	statustest.Completed(t, "shell_startup_files", m, newTestCollectionRun(m))
 	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
 }
+
+// walkDir below the root does not follow a directory that is a symbolic
+// link: it emits one link record, queues the target as a referenced file,
+// and reads nothing below the link.
+func TestShellStartupWalkDirLinkBelowRootNotFollowed(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "real")
+	writeShellFile(t, filepath.Join(target, "inside.sh"), []byte("inside\n"))
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	walk, recs := newShellStartupTestWalk()
+	walk.seen = map[string]struct{}{}
+	walk.enqueued = map[string]struct{}{}
+	tmpl := shellTarget{scope: "system", sourceType: shellStartupSourceSystemFile}
+	if err := walk.walkDir(t.Context(), link, tmpl, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(*recs) != 1 || (*recs)[0].Data["path"] != link {
+		t.Fatalf("records = %v, want one record for the link", *recs)
+	}
+	if issues, _ := (*recs)[0].Data["integrity_issues"].([]string); !slices.Contains(issues, "symbolic_link") {
+		t.Errorf("link record = %v, want a symbolic_link entry", (*recs)[0].Data)
+	}
+	if len(walk.refQueue) != 1 || walk.refQueue[0].path != target {
+		t.Errorf("reference queue = %v, want the link target %s", walk.refQueue, target)
+	}
+}

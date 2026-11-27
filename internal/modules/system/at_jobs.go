@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +22,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -179,7 +177,7 @@ func emitAtDaemonFailures(st *collection.Status, daemon *atDaemonStatus) error {
 }
 
 // emitAtqOutcome records a failed atq command under source_errors["atq"],
-// and a cut atq output as an issue. A failed atq with no usable output also
+// and the stderr of an atq run that exited 0 as an issue. A failed atq with no usable output also
 // gets a collection_error record. A failed atq that printed job lines gets
 // only the source_errors entry, because the module parses those lines (R2).
 // An atq run that the cancellation stopped is not a source failure (R12):
@@ -384,7 +382,7 @@ func streamAtACL(ctx context.Context, st *collection.Status, files []string, col
 				addReadFailurePrefix(data, "content", err)
 				atAddReadError(st, path, err)
 			} else {
-				data["content_raw"] = string(content)
+				setTextField(data, "content_raw", string(content))
 				data["sha1"] = sha1Sum(content)
 				if len(openIssues) == 0 {
 					setFileObjectSHA1(data, "file", data["sha1"].(string))
@@ -475,7 +473,7 @@ func emitJobSpoolControlFile(ctx context.Context, st *collection.Status, path st
 			addReadFailurePrefix(data, "content", readErr)
 			atAddReadError(st, path, readErr)
 		} else {
-			data["content_raw"] = string(content)
+			setTextField(data, "content_raw", string(content))
 			data["sha1"] = sha1Sum(content)
 			if len(openIssues) == 0 {
 				setFileObjectSHA1(data, "file", data["sha1"].(string))
@@ -1515,14 +1513,10 @@ func addAtqCommandStatusFields(data map[string]any, commandDisabled bool, atqRes
 		data["atq_unparsed_lines"] = len(atqRes.UnparsedLines)
 	}
 	if atqRes.Stderr != "" {
-		if utf8.ValidString(atqRes.Stderr) {
-			data["atq_stderr"] = atqRes.Stderr
-		} else {
-			data["atq_stderr_base64"] = base64.StdEncoding.EncodeToString([]byte(atqRes.Stderr))
-		}
+		setTextField(data, "atq_stderr", atqRes.Stderr)
 	}
 	if strings.TrimSpace(atqRes.Raw) != "" {
-		data["atq_output_raw"] = atqRes.Raw
+		setTextField(data, "atq_output_raw", atqRes.Raw)
 	}
 }
 
@@ -1581,7 +1575,7 @@ func buildAtJobRecord(entry *atFileEntry, daemon *atDaemonStatus, collectedAt ti
 			addReadFailurePrefix(data, "content", entry.readErr)
 		}
 	} else {
-		data["content_raw"] = entry.Body.ContentRaw
+		setTextField(data, "content_raw", entry.Body.ContentRaw)
 		data["sha1"] = sha1Sum(entry.Content)
 		if entry.ContentMatchesStat {
 			setFileObjectSHA1(data, "file", data["sha1"].(string))
@@ -1776,7 +1770,7 @@ func atqFields(data map[string]any, line atqLine) {
 const atCEnrichmentIssueKind = "enrichment"
 
 // enrichWithAtC adds the at -c output to a job record. spoolRead is true
-// when the record keeps the content of the spool file. Then a failed or cut
+// when the record keeps the content of the spool file. Then a failed
 // at -c output loses no evidence: it is an enrichment issue. Otherwise the
 // at -c output is the only job content, and the record gets evidence_partial.
 func (m atJobsModule) enrichWithAtC(ctx context.Context, st *collection.Status, rec *types.Record, jobRef string, jobID int64, recordIneligible, spoolRead bool) {
@@ -1798,7 +1792,7 @@ func (m atJobsModule) enrichWithAtC(ctx context.Context, st *collection.Status, 
 	}
 	path := cmp.Or(inv, "at -c "+jobRef)
 	if atcOut != "" {
-		rec.Data["at_c_output"] = atcOut
+		setTextField(rec.Data, "at_c_output", atcOut)
 	}
 	if err != nil {
 		rec.Data["at_c_command_error"] = err.Error()
@@ -1920,7 +1914,9 @@ func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo) ([]byte, []string
 		return nil, nil, fmt.Errorf("missing lstat metadata for %s", path)
 	}
 
-	fd, err := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// O_NONBLOCK: a FIFO that replaced the file after the lstat does not
+	// block the open. The fstat check below then refuses it.
+	fd, err := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", path, err)
 	}
@@ -1935,6 +1931,9 @@ func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo) ([]byte, []string
 	fstatInfo, err := f.Stat()
 	if err != nil {
 		return nil, nil, fmt.Errorf("fstat %s: %w", path, err)
+	}
+	if !fstatInfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("open %s: the opened entry is not a regular file", path)
 	}
 	openedSnap, ok := atFileStatSnapshotFrom(fstatInfo)
 	if !ok {
@@ -2081,7 +2080,7 @@ func streamAtOutputSpool(ctx context.Context, st *collection.Status, dirs []stri
 					addReadFailurePrefix(data, "content", readErr)
 					atAddReadError(st, path, readErr)
 				} else {
-					data["content_raw"] = string(content)
+					setTextField(data, "content_raw", string(content))
 					data["sha1"] = sha1Sum(content)
 					if len(openIssues) == 0 {
 						setFileObjectSHA1(data, "file", data["sha1"].(string))

@@ -1804,3 +1804,60 @@ func TestDyldEnvironmentLaunchctlKeepsScopeOrderWithWorkers(t *testing.T) {
 		t.Errorf("launchctl_scopes_checked = %d, want 8", got)
 	}
 }
+
+// A nested shell startup record whose read failed after some bytes is a
+// failed source: one collection_error, and the file is not counted as
+// checked, although the record keeps the prefix in content_base64.
+func TestDyldEnvironmentPartialShellReadIsFailure(t *testing.T) {
+	var recs []types.Record
+	w := &dyldEnvironmentWalk{
+		stats: &dyldEnvironmentStats{},
+		st: collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(r types.Record) error {
+			recs = append(recs, r)
+			return nil
+		}),
+	}
+	r := types.Record{SourcePath: "/Users/alice/.zshrc", Username: "alice", Data: map[string]any{
+		"record_kind": shellStartupKindFile, "source_type": "user_startup_file", "scope": "user",
+		"read_error": "read /Users/alice/.zshrc: input/output error", "evidence_partial": true,
+		"content_base64": base64.StdEncoding.EncodeToString([]byte("export DYLD_INSERT_LIBRARIES=/x\n")), "content_truncated": true,
+	}}
+	if err := w.inspectShellRecord(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	if errs := dyldErrorRecords(recs); len(errs) != 1 || errs[0].Data["source"] != r.SourcePath {
+		t.Fatalf("records = %#v, want one collection_error for %s", recs, r.SourcePath)
+	}
+	if w.stats.shellFilesChecked != 0 || len(dyldVariableRecords(recs)) != 0 {
+		t.Errorf("shell files checked = %d, variables = %d, want 0 and 0", w.stats.shellFilesChecked, len(dyldVariableRecords(recs)))
+	}
+}
+
+// A launchd EnvironmentVariables block with NaN and infinite reals still
+// encodes: the reals become their text in environment_variables.
+func TestDyldEnvironmentNaNEnvironmentEncodes(t *testing.T) {
+	root, overrides := prepareDyldEnvironmentTest(t)
+	plistPath := filepath.Join(root, "com.example.nan.plist")
+	content := `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.nan</string>` +
+		`<key>EnvironmentVariables</key><dict><key>DYLD_INSERT_LIBRARIES</key><string>/tmp/x.dylib</string>` +
+		`<key>WEIGHT</key><real>nan</real><key>DYLD_PRINT_LIBRARIES</key><real>inf</real></dict></dict></plist>`
+	if err := os.WriteFile(plistPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overrides.launchdPlists = []string{plistPath}
+	overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "current_bootstrap"}}
+	recs := collectDyldEnvironment(t, overrides)
+	variables := dyldVariableRecords(recs)
+	if len(variables) != 2 {
+		t.Fatalf("variables = %d, want 2", len(variables))
+	}
+	for _, rec := range recs {
+		if _, err := rec.JSONLine(); err != nil {
+			t.Fatalf("record %v does not encode: %v", rec.Data["record_kind"], err)
+		}
+	}
+	env, _ := variables[0].Data["environment_variables"].(map[string]any)
+	if env["WEIGHT"] != "NaN" {
+		t.Errorf("environment_variables = %v, want WEIGHT as NaN text", env)
+	}
+}

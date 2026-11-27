@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -2865,6 +2866,85 @@ func TestAtqStderrOnSuccessKept(t *testing.T) {
 		issues, _ := status["source_issues"].([]map[string]any)
 		if len(issues) != 1 || issues[0]["kind"] != "stderr" || status["partial"] != false {
 			t.Errorf("status = %v, want one stderr issue and partial false", status)
+		}
+	}
+}
+
+// atq output larger than 1 MiB is kept whole on the atrun_daemon record.
+func TestAtqLargeOutputKeptWhole(t *testing.T) {
+	out := "Date                 Owner Queue Job#\n" + strings.Repeat("this is not a valid atq row\n", (1<<20)/28+1)
+	m := newEmptyAtJobsModule(t)
+	m.atqDisabled = false
+	m.atqRunner = func(context.Context) (string, string, string, error) {
+		return out, "", "atq -v", nil
+	}
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindAtrunDaemon {
+			if r.Data["atq_output_raw"] != out {
+				t.Fatalf("atq_output_raw = %d bytes, want all %d bytes", len(fmt.Sprint(r.Data["atq_output_raw"])), len(out))
+			}
+			return
+		}
+	}
+	t.Fatal("missing atrun_daemon record")
+}
+
+// at -c output larger than 1 MiB is kept whole on the job record.
+func TestAtCLargeOutputKeptWhole(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+	out := "#!/bin/sh\n" + strings.Repeat("/usr/bin/logger padding\n", (1<<20)/24+1)
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = false
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		return out, "at -c " + jobID, nil
+	}
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindJob {
+			if r.Data["at_c_output"] != out {
+				t.Fatalf("at_c_output = %d bytes, want all %d bytes", len(fmt.Sprint(r.Data["at_c_output"])), len(out))
+			}
+			return
+		}
+	}
+	t.Fatal("missing job record")
+}
+
+// runAtCommand keeps more than 1 MiB of stderr whole: in the error when the
+// command fails, and in the returned stderr when it exits 0.
+func TestRunAtCommandKeepsWholeStderr(t *testing.T) {
+	const size = 1<<20 + 7
+	want := strings.Repeat("E", size)
+	script := fmt.Sprintf("head -c %d /dev/zero | tr '\\000' E >&2; exit $0", size)
+	for _, exit := range []string{"1", "0"} {
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script, exit)
+		_, stderr, err := runAtCommand(cmd)
+		if stderr != want {
+			t.Fatalf("exit %s: stderr = %d bytes, want all %d bytes", exit, len(stderr), size)
+		}
+		switch exit {
+		case "1":
+			if err == nil || !strings.HasSuffix(err.Error(), ": "+want) {
+				t.Fatalf("exit 1: error does not hold all of stderr (%d bytes)", len(fmt.Sprint(err)))
+			}
+		case "0":
+			if err != nil {
+				t.Fatalf("exit 0: err = %v", err)
+			}
 		}
 	}
 }

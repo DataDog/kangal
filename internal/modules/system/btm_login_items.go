@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -782,7 +781,7 @@ func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 	case !lstat.Mode().IsRegular():
 		return nil, &btmStoreNotReadError{Issue: "non_regular_file", Reason: fmt.Sprintf("store %s is not a regular file; content not read", path)}
 	}
-	raw, fi, err := safefile.ReadRegularSame(path, lstat, math.MaxInt64)
+	raw, fi, err := safefile.ReadAllSame(path, lstat)
 	return checkBTMStoreRead(path, lstat, raw, fi, err)
 }
 

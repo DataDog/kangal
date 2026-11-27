@@ -673,3 +673,59 @@ func TestDirectoryPluginsKeepDirectoryOrderWithWorkers(t *testing.T) {
 	}
 	work.assertOrder(t, paths, readDirOrder(t, root))
 }
+
+// A sink that rejects the record after the first bundle stops the run:
+// Stream returns the sink error after exactly that call, with no status.
+func TestDirectoryPluginsCallbackRejectsLaterRecord(t *testing.T) {
+	root := pluginTestRoot(t)
+	for _, name := range []string{"a.bundle", "b.bundle", "c.bundle"} {
+		pluginTestBundle(t, root, name, pluginTestValues(), plist.XMLFormat)
+	}
+	m := pluginFixtureModule(root)
+	sentinel := errors.New("later record rejected")
+	calls := 0
+	err := m.Stream(t.Context(), pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{}), func(r types.Record) error {
+		calls++
+		if r.Data["record_kind"] == "collection_status" {
+			t.Error("status record emitted after the sink failure")
+		}
+		if calls == 2 {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) || calls != 2 {
+		t.Fatalf("Stream = %v after %d calls, want the sink error after 2 calls", err, calls)
+	}
+}
+
+// A cancel after the first bundle record ends the run with the cause: the
+// status record says cancelled and partial.
+func TestDirectoryPluginsCancelAfterFirstBundle(t *testing.T) {
+	root := pluginTestRoot(t)
+	for _, name := range []string{"a.bundle", "b.bundle", "c.bundle"} {
+		pluginTestBundle(t, root, name, pluginTestValues(), plist.XMLFormat)
+	}
+	m := pluginFixtureModule(root)
+	cause := errors.New("fixture cancel")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	var records []types.Record
+	err := m.Stream(ctx, pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{}), func(r types.Record) error {
+		records = append(records, r)
+		if len(records) == 1 {
+			cancel(cause)
+		}
+		return nil
+	})
+	if !errors.Is(err, cause) {
+		t.Fatalf("Stream = %v, want the cancel cause", err)
+	}
+	status := pluginTestStatus(t, records)
+	if status["termination"] != "cancelled" || status["partial"] != true {
+		t.Fatalf("status = %v, want cancelled and partial", status)
+	}
+	if status["bundles_emitted"] == 3 {
+		t.Errorf("bundles_emitted = 3, want the run to stop before the last bundle")
+	}
+}

@@ -215,17 +215,17 @@ Command line, e.g. `/usr/bin/profiles show -type configuration -output stdout-xm
 
 Error string when `profiles` exits non-zero (stdout may still be present). The status `source_errors["profiles"]` has the same text after `run: `.
 
-### `data.profiles_command_stderr`
+### `data.profiles_command_stderr`, `data.profiles_command_stderr_base64`
 
 **Source:** Derived
 
-All of the `profiles` stderr, with leading and trailing white space removed.
+All of the `profiles` stderr, with leading and trailing white space removed. `profiles_command_stderr` holds valid UTF-8 text. `profiles_command_stderr_base64` holds the bytes in base64 when they are not valid UTF-8.
 
-### `data.profiles_output_raw`
+### `data.profiles_output_raw`, `data.profiles_output_raw_base64`
 
 **Source:** Derived
 
-All of the XML or text stdout, with leading and trailing white space removed, on the **`profiles_output` record only** (not duplicated on payload records).
+All of the XML or text stdout, with leading and trailing white space removed, on the **`profiles_output` record only** (not duplicated on payload records). `profiles_output_raw` holds valid UTF-8 text. `profiles_output_raw_base64` holds the bytes in base64 when they are not valid UTF-8.
 
 ### `data.profiles_output_plist_error`
 

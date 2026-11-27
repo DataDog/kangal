@@ -663,95 +663,104 @@ func (w *dyldEnvironmentWalk) scanShellStartupFiles(ctx context.Context) error {
 		resolver = func(context.Context) shellStartupTargets { return targets }
 	}
 	shellStartup := shellStartupModule{targetsResolver: resolver}
-	err := shellStartup.Stream(ctx, w.run, func(r types.Record) error {
-		if r.Data == nil {
-			return nil
-		}
-		if r.Data["record_kind"] == collection.StatusRecordKind {
-			// Keep the nested status also after cancellation.
-			w.stats.shellStartupStatus = cloneMapAny(r.Data)
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch r.Data["record_kind"] {
-		case collection.ErrorRecordKind:
-			return w.forwardShellStartupError(r)
-		case collection.ExcludedRecordKind:
-			// A path that the shell startup scan leaves out by design is
-			// left out here too (R6).
-			return w.forwardShellStartupExclusion(r)
-		case shellStartupKindFile:
-		default:
-			log.Debug().
-				Str("source_path", r.SourcePath).
-				Interface("record_kind", r.Data["record_kind"]).
-				Msg("dyld_environment: shell startup record kind not inspected for DYLD assignments")
-			return w.shellFileFailure(ctx, r, "inspect", fmt.Errorf("shell startup record kind %v not inspected for DYLD assignments", r.Data["record_kind"]))
-		}
-		if issue := shellNotReadByDesign(r.Data); issue != "" {
-			// The nested scan does not read a symbolic link or a file that is
-			// not regular, by design. Its record is complete and the nested
-			// scan queues the link target, so this is not a failed source.
-			log.Debug().Str("path", r.SourcePath).Str("integrity_issue", issue).Msg("dyld_environment: shell startup entry not read by design; no DYLD check")
-			if issue == "symbolic_link" {
-				w.stats.shellSymlinks++
-			} else {
-				w.stats.shellNonRegularFiles++
-			}
-			return nil
-		}
-		content, ok, contentErr := shellRecordContent(r.Data)
-		if !ok {
-			return w.addShellStartupFileIssue(ctx, r, contentErr)
-		}
-		w.stats.shellFilesChecked++
-		assignments := parseDyldShellAssignments(content)
-		if len(assignments) == 0 {
-			return nil
-		}
-		carrier := map[string]any{
-			"scope":        r.Data["scope"],
-			"load_phase":   r.Data["load_phase"],
-			"shell_family": r.Data["shell_family"],
-			"home":         r.Data["home"],
-			"home_user":    r.Data["home_user"],
-		}
-		for _, key := range []string{"source_type", "referenced_by", "reference_kind", "reference_directive", "ref_depth"} {
-			if v, ok := r.Data[key]; ok {
-				carrier[key] = v
-			}
-		}
-		file, _ := r.Data["file"].(map[string]any)
-		home, _ := r.Data["home"].(string)
-		for _, a := range assignments {
-			source := dyldSource{
-				SourceType: dyldSourceShell,
-				SourcePath: r.SourcePath,
-				Hostname:   r.Hostname,
-				Username:   r.Username,
-				EventTime:  r.EventTime,
-				EventDesc:  r.EventTimeDesc,
-				File:       file,
-				Carrier:    carrier,
-				Assignment: a.Raw,
-				Home:       home,
-			}
-			if err := w.emitVariableRecord(ctx, source, dyldVariableMatch{
-				Name:      a.Variable,
-				Value:     a.Value,
-				ValueText: stripMatchingQuotes(a.Value),
-				ValueType: "string",
-				PathRole:  dyldPathRole(a.Variable),
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	err := shellStartup.Stream(ctx, w.run, func(r types.Record) error { return w.inspectShellRecord(ctx, r) })
 	w.addShellStartupPartial()
 	return err
+}
+
+// inspectShellRecord checks one record of the nested shell startup scan for
+// DYLD assignments, and forwards its failures and exclusions.
+func (w *dyldEnvironmentWalk) inspectShellRecord(ctx context.Context, r types.Record) error {
+	if r.Data == nil {
+		return nil
+	}
+	if r.Data["record_kind"] == collection.StatusRecordKind {
+		// Keep the nested status also after cancellation.
+		w.stats.shellStartupStatus = cloneMapAny(r.Data)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch r.Data["record_kind"] {
+	case collection.ErrorRecordKind:
+		return w.forwardShellStartupError(r)
+	case collection.ExcludedRecordKind:
+		// A path that the shell startup scan leaves out by design is
+		// left out here too (R6).
+		return w.forwardShellStartupExclusion(r)
+	case shellStartupKindFile:
+	default:
+		log.Debug().
+			Str("source_path", r.SourcePath).
+			Interface("record_kind", r.Data["record_kind"]).
+			Msg("dyld_environment: shell startup record kind not inspected for DYLD assignments")
+		return w.shellFileFailure(ctx, r, "inspect", fmt.Errorf("shell startup record kind %v not inspected for DYLD assignments", r.Data["record_kind"]))
+	}
+	if issue := shellNotReadByDesign(r.Data); issue != "" {
+		// The nested scan does not read a symbolic link or a file that is
+		// not regular, by design. Its record is complete and the nested
+		// scan queues the link target, so this is not a failed source.
+		log.Debug().Str("path", r.SourcePath).Str("integrity_issue", issue).Msg("dyld_environment: shell startup entry not read by design; no DYLD check")
+		if issue == "symbolic_link" {
+			w.stats.shellSymlinks++
+		} else {
+			w.stats.shellNonRegularFiles++
+		}
+		return nil
+	}
+	if readErr, _ := r.Data["read_error"].(string); readErr != "" {
+		// The nested scan could not read the whole file. A prefix that
+		// it kept is not the whole file, so the DYLD check fails here.
+		return w.addShellStartupFileIssue(ctx, r, nil)
+	}
+	content, ok, contentErr := shellRecordContent(r.Data)
+	if !ok {
+		return w.addShellStartupFileIssue(ctx, r, contentErr)
+	}
+	w.stats.shellFilesChecked++
+	assignments := parseDyldShellAssignments(content)
+	if len(assignments) == 0 {
+		return nil
+	}
+	carrier := map[string]any{
+		"scope":        r.Data["scope"],
+		"load_phase":   r.Data["load_phase"],
+		"shell_family": r.Data["shell_family"],
+		"home":         r.Data["home"],
+		"home_user":    r.Data["home_user"],
+	}
+	for _, key := range []string{"source_type", "referenced_by", "reference_kind", "reference_directive", "ref_depth"} {
+		if v, ok := r.Data[key]; ok {
+			carrier[key] = v
+		}
+	}
+	file, _ := r.Data["file"].(map[string]any)
+	home, _ := r.Data["home"].(string)
+	for _, a := range assignments {
+		source := dyldSource{
+			SourceType: dyldSourceShell,
+			SourcePath: r.SourcePath,
+			Hostname:   r.Hostname,
+			Username:   r.Username,
+			EventTime:  r.EventTime,
+			EventDesc:  r.EventTimeDesc,
+			File:       file,
+			Carrier:    carrier,
+			Assignment: a.Raw,
+			Home:       home,
+		}
+		if err := w.emitVariableRecord(ctx, source, dyldVariableMatch{
+			Name:      a.Variable,
+			Value:     a.Value,
+			ValueText: stripMatchingQuotes(a.Value),
+			ValueType: "string",
+			PathRole:  dyldPathRole(a.Variable),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // forwardShellStartupError records a failed source of the nested shell
