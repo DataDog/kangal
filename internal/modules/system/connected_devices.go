@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"maps"
 	"math"
@@ -73,9 +72,9 @@ var (
 // Live sources are current state, so their event_time is the collection time;
 // display-history records use the source plist's mtime and device_log_event
 // records use the log entry's own timestamp. Each source fails independently: a
-// failing source emits a collection_error record and the others still run. Large
-// parent objects are shaped into semantic child records where needed. One
-// trailing collection_status record summarizes the run; a canceled run also
+// failing source emits a collection_error record and the others still run. Each
+// device is emitted as one whole record; the output writer splits large records.
+// One trailing collection_status record summarizes the run; a canceled run also
 // returns a wrapped context error.
 const connectedDevicesModuleName = "connected_devices"
 const connectedDevicesCategory = "system"
@@ -90,20 +89,7 @@ const (
 	ioregTimeout          = 30 * time.Second
 	windowserverPlist     = "/Library/Preferences/com.apple.windowserver.displays.plist"
 
-	// maxRecordEncodedBytes caps the largest shaped records that can otherwise
-	// exceed Datadog's ~1 MB log-entry limit: display-history semantic rows and
-	// USB child/plugin subtrees. Most live records are naturally small, but the
-	// heavy USB subtrees need explicit split/truncation behavior.
-	//
-	// TODO(kangal): this cap is really only needed for the TCP writer; local
-	// file/stdout output should be uncapped. That's a cross-module change (output
-	// mode isn't plumbed into modules today) - tracked separately.
-	maxRecordEncodedBytes     = 920 << 10
-	maxDisplayHistoryBytes    = 64 << 20
-	maxDisplayHistoryPaths    = 4096
-	maxDisplayHistoryDirNames = 1024
-	maxIoregOutputBytes       = 256 << 20
-	deviceLogFilterVersion    = "physical-device-lifecycle-v2"
+	deviceLogFilterVersion = "physical-device-lifecycle-v2"
 
 	evidenceScopeCurrent     = "current_live_state"
 	evidenceScopeHistorical  = "historical"
@@ -136,55 +122,6 @@ func deviceLogSourceForQuery(query collection.UnifiedLogQuery) string {
 	return deviceLogSource()
 }
 
-type cappedReadSeeker struct {
-	rs       io.ReadSeeker
-	max      int64
-	pos      int64
-	exceeded bool
-}
-
-func (r *cappedReadSeeker) Read(p []byte) (int, error) {
-	if r.pos > r.max {
-		r.exceeded = true
-		return 0, fmt.Errorf("read exceeded %d byte cap", r.max)
-	}
-	remaining := r.max - r.pos
-	if remaining == 0 {
-		var one [1]byte
-		n, err := r.rs.Read(one[:])
-		if n > 0 {
-			r.pos += int64(n)
-			r.exceeded = true
-			return 0, fmt.Errorf("read exceeded %d byte cap", r.max)
-		}
-		return 0, err
-	}
-	if int64(len(p)) > remaining {
-		p = p[:remaining]
-	}
-	n, err := r.rs.Read(p)
-	r.pos += int64(n)
-	return n, err
-}
-
-func (r *cappedReadSeeker) Seek(offset int64, whence int) (int64, error) {
-	pos, err := r.rs.Seek(offset, whence)
-	if err != nil {
-		return pos, err
-	}
-	if pos > r.max {
-		r.exceeded = true
-		cappedPos, seekErr := r.rs.Seek(r.max, io.SeekStart)
-		r.pos = cappedPos
-		if seekErr != nil {
-			return cappedPos, seekErr
-		}
-		return cappedPos, fmt.Errorf("seek exceeded %d byte cap", r.max)
-	}
-	r.pos = pos
-	return pos, nil
-}
-
 // Command paths. Package variables so tests can run a fake command; never a
 // runtime knob.
 var (
@@ -215,29 +152,9 @@ func defaultIoregRunner(ctx context.Context, timeout time.Duration) ([]byte, []b
 	// R17: keep the stderr in full. The status keeps it.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	stdout, err := cmd.StdoutPipe()
+	out, err := cmd.Output()
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening ioreg stdout: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, stderr.Bytes(), commandRunError(ctx, "ioreg", err)
-	}
-	out, readErr := io.ReadAll(io.LimitReader(stdout, maxIoregOutputBytes+1))
-	if len(out) > maxIoregOutputBytes {
-		out = out[:maxIoregOutputBytes]
-		readErr = errors.Join(readErr, fmt.Errorf("ioreg output exceeded %d byte read cap", maxIoregOutputBytes))
-		cancel()
-		_ = stdout.Close()
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		if waitErr != nil {
-			return out, stderr.Bytes(), errors.Join(readErr, commandRunError(ctx, "ioreg", waitErr))
-		}
-		return out, stderr.Bytes(), readErr
-	}
-	if waitErr != nil {
-		return out, stderr.Bytes(), commandRunError(ctx, "ioreg", waitErr)
+		return out, stderr.Bytes(), commandRunError(ctx, "ioreg", err)
 	}
 	return out, stderr.Bytes(), nil
 }
@@ -364,8 +281,7 @@ type connectedDevicesStats struct {
 	deviceLogSummary           collection.UnifiedLogSummary
 	deviceLogSummarySet        bool                 // the provider delivered its terminal summary
 	malformedEmitted           int                  // malformed entries with the complete raw value
-	malformedTruncated         int                  // malformed entries that keep only a preview of the raw value
-	encodeErrors               int                  // items that the module could not write in full
+	malformedTruncated         int                  // malformed log lines that the Unified Log provider cut
 	homeIssues                 []dsclDiscoveryIssue // display-history home discovery issues (ACQ-6)
 	homeDiscoveryRan           bool                 // home discovery ran, so its counters are written
 	displayHistoryHomesSkipped int                  // homes not plausibly local, not read (OUT-4 scope exclusion)
@@ -433,8 +349,7 @@ func (m connectedDevicesModule) Stream(ctx context.Context, run *collection.Run,
 		Int("device_log_events", stats.deviceLogEvents).
 		Int("device_log_excluded", stats.deviceLogEventsFiltered).
 		Int("malformed_emitted", stats.malformedEmitted).
-		Int("malformed_truncated_skipped", stats.malformedTruncated).
-		Int("encode_errors", stats.encodeErrors).Msg("connected_devices: finished collection")
+		Int("malformed_truncated_skipped", stats.malformedTruncated).Msg("connected_devices: finished collection")
 
 	addConnectedDevicesStatus(st, stats)
 	return st.Finish(ctx, stepErr)
@@ -593,7 +508,6 @@ func defaultDisplayHistoryTargets(ctx context.Context) (paths []string, dirErrs 
 	paths = []string{windowserverPlist}
 	dirErrs = map[string]error{}
 	homes, issues := userHomes(ctx)
-outer:
 	for _, uh := range homes {
 		if ctx.Err() != nil {
 			dirErrs["display-history target discovery"] = ctx.Err()
@@ -604,12 +518,8 @@ outer:
 			continue
 		}
 		dir := filepath.Join(uh.Home, "Library", "Preferences", "ByHost")
-		entries, err := displayHistoryReadDir(ctx, dir, maxDisplayHistoryDirNames)
+		entries, err := displayHistoryReadDir(ctx, dir)
 		for _, name := range entries {
-			if len(paths) >= maxDisplayHistoryPaths {
-				dirErrs[dir] = fmt.Errorf("display-history target count exceeded %d path cap", maxDisplayHistoryPaths)
-				break outer
-			}
 			paths = append(paths, filepath.Join(dir, name))
 		}
 		if err != nil {
@@ -659,7 +569,7 @@ var (
 	connectedDevicesRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 )
 
-func readDisplayHistoryDirNoFollow(ctx context.Context, path string, maxNames int) ([]string, error) {
+func readDisplayHistoryDirNoFollow(ctx context.Context, path string) ([]string, error) {
 	fd, err := sysretry.Open(ctx, path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open display-history directory without following symlinks", Path: path, Err: err}
@@ -683,9 +593,6 @@ func readDisplayHistoryDirNoFollow(ctx context.Context, path string, maxNames in
 			n := e.Name()
 			if strings.HasPrefix(n, "com.apple.windowserver.displays.") && strings.HasSuffix(n, ".plist") {
 				names = append(names, n)
-				if maxNames > 0 && len(names) >= maxNames {
-					return names, fmt.Errorf("display-history directory contains at least %d matching plist names; stopping at cap", maxNames)
-				}
 			}
 		}
 		if err == io.EOF {
@@ -751,31 +658,6 @@ func closeDisplayHistoryFile(f *os.File, path string) {
 	}
 	if cerr := f.Close(); cerr != nil {
 		log.Debug().Err(cerr).Str("path", path).Msg("connected_devices: close of display-history plist failed")
-	}
-}
-
-func addFileRawPreviewFields(f *os.File, fields map[string]any, rawLength int64) {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		fields["raw_preview_error"] = err.Error()
-		return
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxInlineErrorRawBytes+1))
-	if len(raw) > maxInlineErrorRawBytes {
-		raw = raw[:maxInlineErrorRawBytes]
-		fields["raw_inline_truncated"] = true
-		fields["raw_preview_truncated"] = true
-	}
-	if len(raw) > 0 {
-		fields["raw_length"] = rawLength
-		fields["raw_preview_sha1"] = sha1Hex(raw)
-		fields["raw_preview_b64"] = base64.StdEncoding.EncodeToString(raw)
-		fields["raw_preview_length"] = len(raw)
-		if int64(len(raw)) == rawLength {
-			fields["raw_b64"] = base64.StdEncoding.EncodeToString(raw)
-		}
-	}
-	if err != nil {
-		fields["raw_preview_error"] = err.Error()
 	}
 }
 
@@ -893,39 +775,21 @@ func (m connectedDevicesModule) collectDisplayHistory(ctx context.Context, at ti
 		}
 		eventTime := fi.ModTime().UTC()
 		file := collection.FileObjectFromInfo(path, fileSource, fi, collection.FileObjectOptions{})
-		if fi.Size() > maxDisplayHistoryBytes {
-			fields := map[string]any{
-				"file":                 file,
-				"source_file_read_cap": maxDisplayHistoryBytes,
-				"integrity_issues":     []string{"source_exceeds_size_cap"},
-			}
-			addFileRawPreviewFields(f, fields, fi.Size())
-			err := fmt.Errorf("display-history plist is %d bytes, above %d byte read cap", fi.Size(), maxDisplayHistoryBytes)
-			if e := m.sourceFailure(path, path, "read", err, nil, fields, at, stats, fn); e != nil {
-				closeDisplayHistoryFile(f, path)
+		raw, readErr := io.ReadAll(f)
+		closeDisplayHistoryFile(f, path)
+		if readErr != nil {
+			if e := m.sourceFailure(path, path, "read", readErr, raw, map[string]any{"file": file}, at, stats, fn); e != nil {
 				return e
 			}
-			closeDisplayHistoryFile(f, path)
 			continue
 		}
 		var root map[string]any
-		decodeReader := &cappedReadSeeker{rs: f, max: maxDisplayHistoryBytes}
-		decodeErr := plist.NewDecoder(decodeReader).Decode(&root)
-		if decodeErr != nil {
-			fields := map[string]any{"file": file}
-			if decodeReader.exceeded || decodeReader.pos > maxDisplayHistoryBytes {
-				fields["source_file_read_cap"] = maxDisplayHistoryBytes
-				fields["integrity_issues"] = []string{"source_exceeds_size_cap"}
-			}
-			addFileRawPreviewFields(f, fields, fi.Size())
-			if e := m.sourceFailure(path, path, "decode", decodeErr, nil, fields, at, stats, fn); e != nil {
-				closeDisplayHistoryFile(f, path)
+		if _, decodeErr := plist.Unmarshal(raw, &root); decodeErr != nil {
+			if e := m.sourceFailure(path, path, "decode", decodeErr, raw, map[string]any{"file": file}, at, stats, fn); e != nil {
 				return e
 			}
-			closeDisplayHistoryFile(f, path)
 			continue
 		}
-		closeDisplayHistoryFile(f, path)
 
 		if err := m.emitDisplayHistory(at, eventTime, path, file, root, stats, fn); err != nil {
 			return err
@@ -985,7 +849,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 		"metadata_fields": displayHistoryMetadata(root),
 		"file":            file,
 	}
-	if err := m.emitSizedHistoryRecord(at, eventTime, path, file, summary, stats, fn); err != nil {
+	if err := m.emitHistoryRecord(at, eventTime, path, summary, stats, fn); err != nil {
 		return err
 	}
 	if rawMappings, ok := root["DisplayUUIDMappings_v3"]; ok {
@@ -993,7 +857,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 			"record_kind":    "display_history_mappings",
 			"mapping_fields": encodePayloadValue(rawMappings),
 		}
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
+		if err := m.emitHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
 			return err
 		}
 	}
@@ -1012,7 +876,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 			data["historical_external_candidate"] = candidate
 			data["physical_external"] = candidate
 		}
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
+		if err := m.emitHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
 			return err
 		}
 	}
@@ -1031,12 +895,12 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 		if len(id.Tuple) > 2 {
 			data["tuple_index"] = encodePayloadValue(id.Tuple[2])
 		}
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
+		if err := m.emitHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
 			return err
 		}
 	}
 	for _, set := range sets {
-		if err := m.emitSizedHistoryRecord(at, eventTime, path, file, map[string]any{
+		if err := m.emitHistoryRecord(at, eventTime, path, map[string]any{
 			"record_kind":  "display_history_set",
 			"set_name":     set.Name,
 			"config_count": len(set.Configs),
@@ -1046,7 +910,7 @@ func (m connectedDevicesModule) emitDisplayHistory(at, eventTime time.Time, path
 		}
 		for i, cfg := range set.Configs {
 			data := displayHistoryConfigRecord(set.Name, i, cfg, displays)
-			if err := m.emitSizedHistoryRecord(at, eventTime, path, file, data, stats, fn); err != nil {
+			if err := m.emitHistoryRecord(at, eventTime, path, data, stats, fn); err != nil {
 				return err
 			}
 		}
@@ -1327,87 +1191,13 @@ func displayHistoryConfigRecord(setName string, index int, cfg any, inventory ma
 	return data
 }
 
-// emitSizedHistoryRecord emits one display-history record. file is the file
-// metadata object of the plist; an error record that replaces data keeps it.
-func (m connectedDevicesModule) emitSizedHistoryRecord(at, eventTime time.Time, path string, file map[string]any, data map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	rec := m.historyRecord(at, eventTime, path, data)
-	encoded, err := rec.JSONLine()
-	if err != nil {
-		fields := boundedHistoryFallbackErrorFields(data, 0)
-		fields["file"] = file
-		return m.itemErrorWithData(path, fmt.Errorf("encoding %s record: %w", data["record_kind"], err), at, stats, fn, fields)
-	}
-	if len(encoded) <= maxRecordEncodedBytes {
-		if err := fn(rec); err != nil {
-			return err
-		}
-		stats.displayHistory++
-		return nil
-	}
-
-	rec.Data = boundedHistoryRecordData(data, len(encoded))
-	boundedEncoded, boundedErr := rec.JSONLine()
-	if boundedErr != nil {
-		fields := boundedHistoryFallbackErrorFields(data, len(encoded))
-		fields["file"] = file
-		return m.itemErrorWithData(path, fmt.Errorf("encoding bounded %s record: %w", data["record_kind"], boundedErr), at, stats, fn, fields)
-	}
-	if len(boundedEncoded) > maxRecordEncodedBytes {
-		fields := boundedHistoryFallbackErrorFields(data, len(encoded))
-		fields["file"] = file
-		return m.itemErrorWithData(path, fmt.Errorf("encoded bounded %s record remains %d bytes, above %d byte record cap", data["record_kind"], len(boundedEncoded), maxRecordEncodedBytes), at, stats, fn, fields)
-	}
-	if err := fn(rec); err != nil {
+// emitHistoryRecord emits one display-history record.
+func (m connectedDevicesModule) emitHistoryRecord(at, eventTime time.Time, path string, data map[string]any, stats *connectedDevicesStats, fn func(types.Record) error) error {
+	if err := fn(m.historyRecord(at, eventTime, path, data)); err != nil {
 		return err
 	}
 	stats.displayHistory++
 	return nil
-}
-
-func boundedHistoryRecordData(data map[string]any, originalBytes int) map[string]any {
-	out := make(map[string]any, len(data)+8)
-	partial := false
-	for k, v := range data {
-		if !addBoundedJSONValue(out, k, v) {
-			partial = true
-		}
-	}
-	if partial {
-		out["evidence_partial"] = true
-	}
-	out["record_original_bytes"] = originalBytes
-	return out
-}
-
-func boundedHistoryFallbackErrorFields(data map[string]any, originalBytes int) map[string]any {
-	fields := map[string]any{}
-	if kind, ok := data["record_kind"]; ok {
-		fields["dropped_record_kind"] = kind
-	}
-	if originalBytes > 0 {
-		fields["record_original_bytes"] = originalBytes
-	}
-	addJSONPreview(fields, "dropped_history_record", data)
-	return fields
-}
-
-// addBoundedJSONValue copies v into dst, or a bounded preview when its JSON
-// encoding exceeds the raw diagnostic excerpt. kept is true when v is stored
-// in full, and false when a preview or a <key>_encode_error replaced it.
-func addBoundedJSONValue(dst map[string]any, key string, v any) (kept bool) {
-	encoded := encodePayloadValue(v)
-	preview, err := jsonPreviewFor(encoded)
-	if err != nil {
-		dst[key+"_encode_error"] = err.Error()
-		return false
-	}
-	if preview.length > maxInlineErrorRawBytes {
-		addJSONPreviewResult(dst, key, preview)
-		dst[key+"_truncated"] = true
-		return false
-	}
-	dst[key] = encoded
-	return true
 }
 
 // historyRecord builds a display-history record whose event_time is the source
@@ -1553,16 +1343,11 @@ func (m connectedDevicesModule) emitUSBEntry(entry map[string]any, at time.Time,
 			return err
 		}
 	}
-	parentID := usbParentIdentity(name, data)
-	rec := m.item("usb_device", usbSource, at, data)
-	encoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(usbSource, fmt.Errorf("encoding usb record %q: %w", name, err), at, stats, fn)
+	if err := fn(m.item("usb_device", usbSource, at, data)); err != nil {
+		return err
 	}
-	if len(encoded) > maxRecordEncodedBytes {
-		return m.emitOversizedUSBEntry(name, rec, data, parentID, len(encoded), at, stats, fn)
-	}
-	return emitUSBRecord(rec, stats, fn)
+	stats.usbDevices++
+	return nil
 }
 
 func usbDeviceData(entry map[string]any, name string) (map[string]any, error) {
@@ -1576,310 +1361,6 @@ func usbDeviceData(entry map[string]any, name string) (map[string]any, error) {
 	interfaceErr := promoteUSBInterfaces(entry, data)
 	classifyRecord(data, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
 	return data, interfaceErr
-}
-
-func (m connectedDevicesModule) emitOversizedUSBEntry(name string, rec types.Record, data, parentID map[string]any, originalBytes int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	splitBytes, ok, err := m.splitOversizedUSBEntry(name, &rec, data, parentID, originalBytes, at, stats, fn)
-	if err != nil || !ok {
-		return err
-	}
-	if splitBytes > maxRecordEncodedBytes {
-		return m.emitBoundedUSBEntry(rec, data, parentID, originalBytes, splitBytes, at, stats, fn)
-	}
-	if data["device_fields_split"] == true {
-		log.Debug().
-			Str("device", name).
-			Int("original_bytes", originalBytes).
-			Int("split_bytes", splitBytes).
-			Msg("connected_devices: usb record over cap; split children/plugins into linked records")
-	}
-	return emitUSBRecord(rec, stats, fn)
-}
-
-func (m connectedDevicesModule) splitOversizedUSBEntry(name string, rec *types.Record, data, parentID map[string]any, originalBytes int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) (int, bool, error) {
-	splitBytes := originalBytes
-	split, err := m.splitUSBKnownSubtrees(data, parentID, at, stats, fn)
-	if err != nil {
-		return splitBytes, false, err
-	}
-	if split {
-		var ok bool
-		splitBytes, ok, err = m.reencodeSplitUSBEntry(name, rec, data, originalBytes, "split", at, stats, fn)
-		if err != nil || !ok {
-			return splitBytes, ok, err
-		}
-	}
-	if splitBytes <= maxRecordEncodedBytes {
-		return splitBytes, true, nil
-	}
-	split, err = m.splitUSBRemainingFields(data, parentID, at, stats, fn)
-	if err != nil {
-		return splitBytes, false, err
-	}
-	if split {
-		return m.reencodeSplitUSBEntry(name, rec, data, originalBytes, "dynamically split", at, stats, fn)
-	}
-	return splitBytes, true, nil
-}
-
-func (m connectedDevicesModule) reencodeSplitUSBEntry(name string, rec *types.Record, data map[string]any, originalBytes int, label string, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) (int, bool, error) {
-	data["device_fields_original_bytes"] = originalBytes
-	rec.Data = data
-	encoded, err := rec.JSONLine()
-	if err == nil {
-		return len(encoded), true, nil
-	}
-	if e := m.itemError(usbSource, fmt.Errorf("encoding %s usb record %q: %w", label, name, err), at, stats, fn); e != nil {
-		return 0, false, e
-	}
-	return 0, false, nil
-}
-
-func (m connectedDevicesModule) emitBoundedUSBEntry(rec types.Record, data, parentID map[string]any, originalBytes, splitBytes int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	rec.Data = boundedUSBParentData(data, rec.Data["device_fields"], originalBytes, splitBytes)
-	boundedEncoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemErrorWithData(usbSource, fmt.Errorf("encoding bounded usb record: %w", err), at, stats, fn, boundedUSBFallbackErrorFields(parentID, data, splitBytes))
-	}
-	if len(boundedEncoded) > maxRecordEncodedBytes {
-		err := fmt.Errorf("encoded bounded usb record remains %d bytes, above %d byte record cap", len(boundedEncoded), maxRecordEncodedBytes)
-		return m.itemErrorWithData(usbSource, err, at, stats, fn, boundedUSBFallbackErrorFields(parentID, data, splitBytes))
-	}
-	return emitUSBRecord(rec, stats, fn)
-}
-
-func emitUSBRecord(rec types.Record, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	if err := fn(rec); err != nil {
-		return err
-	}
-	stats.usbDevices++
-	return nil
-}
-
-type usbLinkedSubtree struct {
-	key  string
-	kind string
-}
-
-var usbLinkedSubtrees = []usbLinkedSubtree{
-	{"IORegistryEntryChildren", "usb_device_children"},
-	{"IOCFPlugInTypes", "usb_device_plugins"},
-}
-
-func usbParentIdentity(name string, data map[string]any) map[string]any {
-	parentID := map[string]any{"device_name": name}
-	for _, k := range []string{
-		"serial_number", "vendor_name", "product_name", "id_vendor", "id_product",
-		"serial", "vendor", "model", "vendor_id", "model_id", "usb_address", "usb_port",
-	} {
-		if v, ok := data[k]; ok {
-			parentID[k] = v
-		}
-	}
-	return parentID
-}
-
-func (m connectedDevicesModule) splitUSBKnownSubtrees(data, parentID map[string]any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) (bool, error) {
-	verbatim, _ := data["device_fields"].(map[string]any) // encodePayloadValue copy; safe to mutate
-	if verbatim == nil {
-		return false, nil
-	}
-	var splitKeys []string
-	for _, split := range usbLinkedSubtrees {
-		sub, ok := verbatim[split.key]
-		if !ok {
-			continue
-		}
-		linked := map[string]any{"parent": parentID, "subtree": split.key, split.key: sub}
-		classifyRecord(linked, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
-		if err := m.emitSizedUSBLinkedRecord(split.kind, split.key, linked, at, stats, fn); err != nil {
-			return false, err
-		}
-		delete(verbatim, split.key)
-		splitKeys = append(splitKeys, split.key)
-	}
-	if len(splitKeys) == 0 {
-		return false, nil
-	}
-	data["device_fields_split"] = true
-	data["device_fields_split_subtrees"] = splitKeys
-	return true, nil
-}
-
-func (m connectedDevicesModule) splitUSBRemainingFields(data, parentID map[string]any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) (bool, error) {
-	verbatim, _ := data["device_fields"].(map[string]any) // encodePayloadValue copy; safe to mutate
-	if verbatim == nil {
-		return false, nil
-	}
-	var splitKeys []string
-	for _, key := range sortedKeys(verbatim) {
-		value := verbatim[key]
-		if err := m.emitSizedUSBFieldRecord(parentID, key, value, at, stats, fn); err != nil {
-			return false, err
-		}
-		delete(verbatim, key)
-		splitKeys = append(splitKeys, key)
-		parentRec := m.item("usb_device", usbSource, at, data)
-		encoded, err := parentRec.JSONLine()
-		if err == nil && len(encoded) <= maxRecordEncodedBytes {
-			break
-		}
-	}
-	if len(splitKeys) == 0 {
-		return false, nil
-	}
-	data["device_fields_split"] = true
-	existing, _ := data["device_fields_split_subtrees"].([]string)
-	data["device_fields_split_subtrees"] = append(existing, splitKeys...)
-	return true, nil
-}
-
-func boundedUSBParentData(data map[string]any, deviceFields any, originalBytes, splitBytes int) map[string]any {
-	out := make(map[string]any, len(data)+8)
-	for k, v := range data {
-		if k == "device_fields" {
-			continue
-		}
-		addBoundedRecordValue(out, k, v)
-	}
-	addJSONPreview(out, "device_fields", deviceFields)
-	out["device_fields_truncated"] = true
-	out["evidence_partial"] = true
-	out["device_fields_split"] = true
-	out["device_fields_original_bytes"] = originalBytes
-	out["record_original_bytes"] = splitBytes
-	return out
-}
-
-func boundedUSBFallbackErrorFields(parent map[string]any, data map[string]any, recordBytes int) map[string]any {
-	fields := map[string]any{"record_original_bytes": recordBytes}
-	fields["parent"] = boundedUSBParentIdentity(parent)
-	addJSONPreview(fields, "dropped_usb_record", data)
-	return fields
-}
-
-func (m connectedDevicesModule) emitSizedUSBLinkedRecord(kind, subtree string, data map[string]any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	rec := m.item(kind, usbSource, at, data)
-	encoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(usbSource, fmt.Errorf("encoding %s record for subtree %q: %w", kind, subtree, err), at, stats, fn)
-	}
-	if len(encoded) > maxRecordEncodedBytes {
-		parent, _ := data["parent"].(map[string]any)
-		return m.emitOversizedUSBValue(kind, subtree, parent, data[subtree], len(encoded), at, stats, fn)
-	}
-	return fn(rec)
-}
-
-func (m connectedDevicesModule) emitSizedUSBFieldRecord(parent map[string]any, path string, value any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	data := map[string]any{
-		"parent":      parent,
-		"field_path":  path,
-		"field_value": encodePayloadValue(value),
-	}
-	classifyRecord(data, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
-	rec := m.item("usb_device_field", usbSource, at, data)
-	encoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(usbSource, fmt.Errorf("encoding usb field record for path %q: %w", path, err), at, stats, fn)
-	}
-	if len(encoded) <= maxRecordEncodedBytes {
-		return fn(rec)
-	}
-	return m.emitOversizedUSBValue("usb_device_field", path, parent, value, len(encoded), at, stats, fn)
-}
-
-func (m connectedDevicesModule) emitOversizedUSBValue(kind, path string, parent map[string]any, value any, originalRecordBytes int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	switch v := value.(type) {
-	case map[string]any:
-		for _, key := range sortedKeys(v) {
-			if err := m.emitSizedUSBFieldRecord(parent, joinUSBFieldPath(path, key), v[key], at, stats, fn); err != nil {
-				return err
-			}
-		}
-		return nil
-	case []any:
-		for i, child := range v {
-			if err := m.emitSizedUSBFieldRecord(parent, fmt.Sprintf("%s[%d]", path, i), child, at, stats, fn); err != nil {
-				return err
-			}
-		}
-		return nil
-	case []map[string]any:
-		for i, child := range v {
-			if err := m.emitSizedUSBFieldRecord(parent, fmt.Sprintf("%s[%d]", path, i), child, at, stats, fn); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		return m.emitBoundedUSBScalarRecord(kind, path, parent, value, originalRecordBytes, at, stats, fn)
-	}
-}
-
-func joinUSBFieldPath(parentPath, key string) string {
-	if parentPath == "" {
-		return key
-	}
-	return parentPath + "." + key
-}
-
-func (m connectedDevicesModule) emitBoundedUSBScalarRecord(kind, path string, parent map[string]any, value any, originalRecordBytes int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	preview, err := jsonPreviewFor(encodePayloadValue(value))
-	if err != nil {
-		return m.itemError(usbSource, fmt.Errorf("encoding oversized usb value at path %q: %w", path, err), at, stats, fn)
-	}
-	boundedParent := boundedUSBParentIdentity(parent)
-	data := map[string]any{
-		"parent":                         boundedParent,
-		"linked_record_original_bytes":   originalRecordBytes,
-		"linked_record_original_too_big": true,
-		"evidence_partial":               true,
-	}
-	if kind == "usb_device_field" {
-		data["field_path"] = path
-		data["field_value_truncated"] = true
-		addJSONPreviewResult(data, "field_value", preview)
-	} else {
-		data["subtree"] = path
-		data["subtree_truncated"] = true
-		data["subtree_original_bytes"] = preview.length
-		data["subtree_sha1"] = preview.sha1
-		data["subtree_preview_b64"] = base64.StdEncoding.EncodeToString(preview.preview)
-		data["subtree_preview_length"] = len(preview.preview)
-		if preview.truncated {
-			data["subtree_preview_truncated"] = true
-		}
-	}
-	classifyRecord(data, evidenceScopeCurrent, connectionScopePluggedExternal, true, true)
-	rec := m.item(kind, usbSource, at, data)
-	encoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(usbSource, fmt.Errorf("encoding bounded %s record for path %q: %w", kind, path, err), at, stats, fn)
-	}
-	if len(encoded) > maxRecordEncodedBytes {
-		return m.itemErrorWithData(usbSource, fmt.Errorf("encoded bounded %s record for path %q is %d bytes, above %d byte record cap", kind, path, len(encoded), maxRecordEncodedBytes), at, stats, fn, boundedUSBValueFallbackErrorFields(parent, kind, path, preview, originalRecordBytes))
-	}
-	return fn(rec)
-}
-
-func boundedUSBValueFallbackErrorFields(parent map[string]any, kind, path string, preview jsonPreviewResult, recordBytes int) map[string]any {
-	fields := map[string]any{
-		"parent":                       boundedUSBParentIdentity(parent),
-		"dropped_record_kind":          kind,
-		"field_path":                   path,
-		"linked_record_original_bytes": recordBytes,
-	}
-	addJSONPreviewResult(fields, "dropped_usb_value", preview)
-	return fields
-}
-
-func boundedUSBParentIdentity(parent map[string]any) map[string]any {
-	out := make(map[string]any, len(parent))
-	for k, v := range parent {
-		addBoundedRecordValue(out, k, v)
-	}
-	return out
 }
 
 // collectDeviceLog consumes the module's pre-registered shared Unified Log
@@ -1940,7 +1421,7 @@ func (m connectedDevicesModule) handleDeviceLogItem(source string, scope collect
 		}
 		entry := item.Fields()
 		if count, ok := deviceLogTrailerCount(entry); ok {
-			return m.emitDeviceLogTrailer(source, entry, item.Raw(), count, at, stats, fn)
+			return m.emitDeviceLogTrailer(source, entry, count, at, stats, fn)
 		}
 		stats.deviceLogEventsReturned++
 		stats.deviceLogEventsFiltered++
@@ -1958,10 +1439,10 @@ func (m connectedDevicesModule) handleDeviceLogItem(source string, scope collect
 		stats.deviceLogEventsFiltered++
 		return nil
 	}
-	return m.emitDeviceLogEvent(source, entry, item.Raw(), family, reason, at, stats, fn)
+	return m.emitDeviceLogEvent(source, entry, family, reason, at, stats, fn)
 }
 
-func (m connectedDevicesModule) emitDeviceLogTrailer(source string, entry map[string]any, rawLine []byte, count int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
+func (m connectedDevicesModule) emitDeviceLogTrailer(source string, entry map[string]any, count int, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	stats.deviceLogTrailers++
 	data := map[string]any{
 		"record_kind":    "device_log_stream_trailer",
@@ -1971,10 +1452,10 @@ func (m connectedDevicesModule) emitDeviceLogTrailer(source string, entry map[st
 	classifyRecord(data, evidenceScopeRetainedLog, connectionScopeRetainedLog, false, false)
 	rec := newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
 		"log show stream trailer (collection time)", source, cachedHostname(), "", data)
-	return m.emitSizedDeviceLogRecord(rec, rawLine, stats, fn)
+	return fn(rec)
 }
 
-func (m connectedDevicesModule) emitDeviceLogEvent(source string, entry map[string]any, rawLine []byte, family, reason string, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
+func (m connectedDevicesModule) emitDeviceLogEvent(source string, entry map[string]any, family, reason string, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	eventTime, desc := deviceLogEventTime(entry, at)
 	data := map[string]any{
 		"record_kind":   "device_log_event",
@@ -1983,49 +1464,17 @@ func (m connectedDevicesModule) emitDeviceLogEvent(source string, entry map[stri
 		"event_fields":  encodePayloadValue(entry),
 	}
 	classifyRecord(data, evidenceScopeRetainedLog, connectionScopeRetainedLog, false, false)
-	promoteBoundedLogField(entry, "eventMessage", data, "message")
-	promoteBoundedLogField(entry, "subsystem", data, "subsystem")
-	promoteBoundedLogField(entry, "category", data, "category")
-	promoteBoundedLogField(entry, "processImagePath", data, "process")
+	promoteAny(entry, "eventMessage", data, "message")
+	promoteAny(entry, "subsystem", data, "subsystem")
+	promoteAny(entry, "category", data, "category")
+	promoteAny(entry, "processImagePath", data, "process")
 	promoteDisplayLogFields(entry, data)
 	rec := newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, eventTime, desc, source, cachedHostname(), "", data)
-	if err := m.emitSizedDeviceLogRecord(rec, rawLine, stats, fn); err != nil {
+	if err := fn(rec); err != nil {
 		return err
 	}
 	stats.deviceLogEvents++
 	return nil
-}
-
-func (m connectedDevicesModule) emitSizedDeviceLogRecord(rec types.Record, rawLine []byte, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	encoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(rec.SourcePath, fmt.Errorf("encoding %s record: %w", rec.Data["record_kind"], err), rec.Collected, stats, fn)
-	}
-	if len(encoded) <= maxRecordEncodedBytes {
-		return fn(rec)
-	}
-
-	data := make(map[string]any, len(rec.Data)+8)
-	for k, v := range rec.Data {
-		if k == "event_fields" {
-			continue
-		}
-		data[k] = v
-	}
-	addRawPreview(data, "event_fields", rawLine)
-	data["event_fields_truncated"] = true
-	data["evidence_partial"] = true
-	data["record_original_bytes"] = len(encoded)
-	rec.Data = data
-
-	truncatedEncoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(rec.SourcePath, fmt.Errorf("encoding truncated %s record: %w", rec.Data["record_kind"], err), rec.Collected, stats, fn)
-	}
-	if len(truncatedEncoded) > maxRecordEncodedBytes {
-		return m.itemError(rec.SourcePath, fmt.Errorf("encoded truncated %s record is %d bytes, above %d byte record cap", rec.Data["record_kind"], len(truncatedEncoded), maxRecordEncodedBytes), rec.Collected, stats, fn)
-	}
-	return fn(rec)
 }
 
 func (m connectedDevicesModule) malformedDeviceLogItem(source string, item collection.UnifiedLogItem, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
@@ -2058,55 +1507,13 @@ func (m connectedDevicesModule) malformedDeviceLogItem(source string, item colle
 		// line's device relevance is unknown.
 		data["device_log_source_combined"] = true
 	}
-	classifyRecord(data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
-
-	inline := make(map[string]any, len(data)+2)
-	for k, v := range data {
-		inline[k] = v
-	}
-	inline["raw_base64"] = base64.StdEncoding.EncodeToString(raw)
+	data["raw_base64"] = base64.StdEncoding.EncodeToString(raw)
 	if utf8.Valid(raw) {
-		inline["raw"] = string(raw)
+		data["raw"] = string(raw)
 	}
-	const desc = "malformed entry at collection time"
-	rec := newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at, desc, source, cachedHostname(), "", inline)
-	encoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(source, fmt.Errorf("encoding malformed_entry record: %w", err), at, stats, fn)
-	}
-	if len(encoded) <= maxRecordEncodedBytes {
-		return fn(rec)
-	}
-
-	// The line does not fit one record: keep every retained byte in linked
-	// chunks and leave the parent without the raw bytes.
-	count := (len(raw) + deviceLogRawChunkBytes - 1) / deviceLogRawChunkBytes
-	evidenceID := sha1Hex([]byte(fmt.Sprintf("%s|%s|%d|%s", source, at.Format(time.RFC3339Nano), stats.malformedEmitted+stats.malformedTruncated, sha1Hex(raw))))
-	data["evidence_chunked"] = true
-	data["evidence_id"] = evidenceID
-	data["raw_chunk_count"] = count
-	parent := newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at, desc, source, cachedHostname(), "", data)
-	if err := fn(parent); err != nil {
-		return err
-	}
-	for index := 0; index < count; index++ {
-		start := index * deviceLogRawChunkBytes
-		end := min(start+deviceLogRawChunkBytes, len(raw))
-		chunk := map[string]any{
-			"record_kind":      "evidence_chunk",
-			"evidence_chunked": true,
-			"evidence_id":      evidenceID,
-			"raw_chunk_index":  index,
-			"raw_chunk_count":  count,
-			"raw_base64":       base64.StdEncoding.EncodeToString(raw[start:end]),
-		}
-		classifyRecord(chunk, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
-		if err := fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
-			"malformed entry chunk at collection time", source, cachedHostname(), "", chunk)); err != nil {
-			return err
-		}
-	}
-	return nil
+	classifyRecord(data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
+	return fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
+		"malformed entry at collection time", source, cachedHostname(), "", data))
 }
 
 func deviceLogTrailerCount(entry map[string]any) (int, bool) {
@@ -2423,49 +1830,17 @@ func (m connectedDevicesModule) malformed(source, context string, raw any, at ti
 		"raw":         encodePayloadValue(raw),
 	}
 	classifyRecord(data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
-	rec := newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
-		"malformed entry at collection time", source, cachedHostname(), "", data)
-	encoded, err := rec.JSONLine()
-	if err == nil && len(encoded) <= maxRecordEncodedBytes {
-		// The record keeps the complete raw value, so it is not partial
-		// evidence (R4).
-		stats.malformedEmitted++
-		return fn(rec)
-	}
-
-	stats.malformedTruncated++
-	delete(data, "raw")
-	addJSONPreview(data, "raw", encodePayloadValue(raw))
-	data["raw_truncated"] = true
-	data["evidence_partial"] = true
-	if err != nil {
-		data["record_encode_error"] = err.Error()
-	} else {
-		data["record_original_bytes"] = len(encoded)
-	}
-	rec.Data = data
-	truncatedEncoded, err := rec.JSONLine()
-	if err != nil {
-		return m.itemError(source, fmt.Errorf("encoding bounded malformed %s record: %w", context, err), at, stats, fn)
-	}
-	if len(truncatedEncoded) > maxRecordEncodedBytes {
-		return m.itemError(source, fmt.Errorf("encoded bounded malformed %s record is %d bytes, above %d byte record cap", context, len(truncatedEncoded), maxRecordEncodedBytes), at, stats, fn)
-	}
-	return fn(rec)
+	stats.malformedEmitted++
+	return fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
+		"malformed entry at collection time", source, cachedHostname(), "", data))
 }
-
-const maxInlineErrorRawBytes = 64 << 10
-
-// deviceLogRawChunkBytes is the raw-byte size of one evidence_chunk record.
-const deviceLogRawChunkBytes = 192 << 10
 
 // sourceFailure records one whole source that failed (R1) and returns nil so
 // that the other sources still run. It returns an error only when the
 // callback fails. When the module holds evidence of the source (raw output
 // or file fields), it first emits a source_evidence record that keeps them,
-// so no data is lost. Small raw outputs are kept inline as base64. A larger
-// raw output keeps its length, its SHA-1 and a base64 prefix, and the record
-// then has evidence_partial: true. Then st.SourceFailure writes
+// so no data is lost. The raw output is kept whole as base64, with its length
+// and SHA-1. Then st.SourceFailure writes
 // source_errors[source] and the collection_error record.
 func (connectedDevicesModule) sourceFailure(source, path, stage string, cause error, raw []byte, fields map[string]any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	log.Debug().Err(cause).Str("source", source).Msg("connected_devices: source collection failed")
@@ -2481,16 +1856,7 @@ func (connectedDevicesModule) sourceFailure(source, path, stage string, cause er
 		if len(raw) > 0 {
 			data["raw_length"] = len(raw)
 			data["raw_sha1"] = sha1Hex(raw)
-			if len(raw) <= maxInlineErrorRawBytes {
-				data["raw_b64"] = base64.StdEncoding.EncodeToString(raw)
-			} else {
-				data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(raw[:maxInlineErrorRawBytes])
-				data["raw_preview_length"] = maxInlineErrorRawBytes
-				data["raw_inline_truncated"] = true
-			}
-		}
-		if data["raw_inline_truncated"] == true {
-			data["evidence_partial"] = true
+			data["raw_b64"] = base64.StdEncoding.EncodeToString(raw)
 		}
 		if err := fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
 			"collection_time (source evidence)", cmp.Or(path, source), cachedHostname(), "", data)); err != nil {
@@ -2498,33 +1864,6 @@ func (connectedDevicesModule) sourceFailure(source, path, stage string, cause er
 		}
 	}
 	return stats.st.SourceFailure(source, path, stage, cause)
-}
-
-// itemError records one item that the module could not write (R2). It is
-// not a whole source: the module emits an item_error record with the error
-// text in encode_error and evidence_partial: true, counts it in
-// encode_errors and adds a status issue. It returns nil so that the source
-// continues, and an error only when the callback fails.
-func (m connectedDevicesModule) itemError(source string, cause error, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
-	return m.itemErrorWithData(source, cause, at, stats, fn, nil)
-}
-
-// itemErrorWithData is itemError with the bounded fields that describe the
-// item, for example a preview of the record that did not fit.
-func (connectedDevicesModule) itemErrorWithData(source string, cause error, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error, fields map[string]any) error {
-	log.Debug().Err(cause).Str("source", source).Msg("connected_devices: an item could not be written")
-	stats.encodeErrors++
-	stats.st.Issue(collection.Issue{Kind: "encode", Path: source, Error: cause.Error()})
-	data := map[string]any{}
-	for k, v := range fields {
-		data[k] = encodePayloadValue(v)
-	}
-	data["record_kind"] = "item_error"
-	data["encode_error"] = cause.Error()
-	data["evidence_partial"] = true
-	classifyRecord(data, evidenceScopeDiagnostic, connectionScopeDiagnostic, false, false)
-	return fn(newRecord(connectedDevicesModuleName, connectedDevicesCategory, "kangal", at, at,
-		"collection_time (item error)", source, cachedHostname(), "", data))
 }
 
 // addConnectedDevicesStatus writes the module counters, the home discovery
@@ -2546,7 +1885,6 @@ func addConnectedDevicesStatus(st *collection.Status, stats *connectedDevicesSta
 		"trailers_emitted":            stats.deviceLogTrailers,
 		"malformed_emitted":           stats.malformedEmitted,
 		"malformed_truncated_skipped": stats.malformedTruncated,
-		"encode_errors":               stats.encodeErrors,
 	} {
 		st.Add(counter, n)
 	}
@@ -2606,19 +1944,6 @@ func promoteAny(src map[string]any, srcKey string, dst map[string]any, dstKey st
 	if v, ok := src[srcKey]; ok && v != nil {
 		dst[dstKey] = encodePayloadValue(v)
 	}
-}
-
-func promoteBoundedLogField(src map[string]any, srcKey string, dst map[string]any, dstKey string) {
-	v, ok := src[srcKey]
-	if !ok || v == nil {
-		return
-	}
-	if s, ok := v.(string); ok && len(s) > maxInlineErrorRawBytes {
-		addRawPreview(dst, dstKey, []byte(s))
-		dst[dstKey+"_truncated"] = true
-		return
-	}
-	dst[dstKey] = encodePayloadValue(v)
 }
 
 func promoteDisplayLogFields(src map[string]any, dst map[string]any) {
@@ -2768,125 +2093,6 @@ func eisaVendorCode(id int) string {
 		}
 	}
 	return string(out)
-}
-
-func addJSONPreview(dst map[string]any, prefix string, v any) {
-	preview, err := jsonPreviewFor(v)
-	if err != nil {
-		dst[prefix+"_encode_error"] = err.Error()
-		return
-	}
-	addJSONPreviewResult(dst, prefix, preview)
-}
-
-func addBoundedRecordValue(dst map[string]any, key string, v any) {
-	if s, ok := v.(string); ok && len(s) > maxInlineErrorRawBytes {
-		addRawPreview(dst, key, []byte(s))
-		dst[key+"_truncated"] = true
-		return
-	}
-	dst[key] = encodePayloadValue(v)
-}
-
-type jsonPreviewResult struct {
-	length    int
-	sha1      string
-	preview   []byte
-	truncated bool
-}
-
-type jsonPreviewWriter struct {
-	hash       hash.Hash
-	limit      int
-	length     int
-	preview    []byte
-	pending    byte
-	hasPending bool
-}
-
-func newJSONPreviewWriter(limit int) *jsonPreviewWriter {
-	return &jsonPreviewWriter{hash: sha1.New(), limit: limit}
-}
-
-func (w *jsonPreviewWriter) Write(b []byte) (int, error) {
-	n := len(b)
-	if n == 0 {
-		return 0, nil
-	}
-	if w.hasPending {
-		w.writeFinalByte(w.pending)
-		w.hasPending = false
-	}
-	if len(b) > 1 {
-		w.writeBytes(b[:len(b)-1])
-	}
-	w.pending = b[len(b)-1]
-	w.hasPending = true
-	return n, nil
-}
-
-func (w *jsonPreviewWriter) finish(trimTrailingNewline bool) jsonPreviewResult {
-	if w.hasPending {
-		if !trimTrailingNewline || w.pending != '\n' {
-			w.writeFinalByte(w.pending)
-		}
-		w.hasPending = false
-	}
-	return jsonPreviewResult{
-		length:    w.length,
-		sha1:      fmt.Sprintf("%x", w.hash.Sum(nil)),
-		preview:   append([]byte(nil), w.preview...),
-		truncated: w.length > len(w.preview),
-	}
-}
-
-func (w *jsonPreviewWriter) writeFinalByte(b byte) {
-	w.writeBytes([]byte{b})
-}
-
-func (w *jsonPreviewWriter) writeBytes(b []byte) {
-	w.length += len(b)
-	_, _ = w.hash.Write(b)
-	if len(w.preview) >= w.limit {
-		return
-	}
-	take := len(b)
-	if len(w.preview)+take > w.limit {
-		take = w.limit - len(w.preview)
-	}
-	w.preview = append(w.preview, b[:take]...)
-}
-
-func jsonPreviewFor(v any) (jsonPreviewResult, error) {
-	w := newJSONPreviewWriter(maxInlineErrorRawBytes)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		return jsonPreviewResult{}, err
-	}
-	return w.finish(true), nil
-}
-
-func addJSONPreviewResult(dst map[string]any, prefix string, preview jsonPreviewResult) {
-	dst[prefix+"_length"] = preview.length
-	dst[prefix+"_sha1"] = preview.sha1
-	dst[prefix+"_preview_b64"] = base64.StdEncoding.EncodeToString(preview.preview)
-	dst[prefix+"_preview_length"] = len(preview.preview)
-	if preview.truncated {
-		dst[prefix+"_preview_truncated"] = true
-	}
-}
-
-func addRawPreview(dst map[string]any, prefix string, raw []byte) {
-	dst[prefix+"_length"] = len(raw)
-	dst[prefix+"_sha1"] = sha1Hex(raw)
-	previewLen := len(raw)
-	if previewLen > maxInlineErrorRawBytes {
-		previewLen = maxInlineErrorRawBytes
-	}
-	dst[prefix+"_preview_b64"] = base64.StdEncoding.EncodeToString(raw[:previewLen])
-	dst[prefix+"_preview_length"] = previewLen
-	if previewLen < len(raw) {
-		dst[prefix+"_preview_truncated"] = true
-	}
 }
 
 func sha1Hex(raw []byte) string {
