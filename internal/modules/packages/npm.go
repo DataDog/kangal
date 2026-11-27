@@ -553,7 +553,7 @@ func inspectNPMCandidate(
 		return npmOutcome{}, errors.Join(readErr, access.close())
 	}
 	data["manifest_path"] = filepath.Join(access.displayPath, npmManifestName)
-	data["manifest_bytes"] = readResult.bytesRead
+	data["manifest_bytes"] = int64(len(readResult.content))
 	if readResult.sha1 != "" {
 		data["manifest_sha1"] = readResult.sha1
 	}
@@ -1145,9 +1145,8 @@ func openNPMDirectory(path string) (*os.File, collection.FileIdentity, error) {
 }
 
 type npmManifestReadResult struct {
-	content   []byte
-	bytesRead int64
-	sha1      string
+	content []byte
+	sha1    string
 	// absent is true when the open of package.json failed with ENOENT.
 	absent bool
 }
@@ -1181,7 +1180,6 @@ func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadRe
 			npmCloseFileError(manifest, "non-regular package.json"),
 		)
 	}
-	hasher := sha1.New() // #nosec G401 -- SHA-1 is the required forensic evidence contract.
 	buffer := make([]byte, npmManifestReadBufferBytes)
 	for {
 		if err := context.Cause(ctx); err != nil {
@@ -1191,12 +1189,7 @@ func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadRe
 			)
 		}
 		count, readErr := manifest.Read(buffer)
-		if count > 0 {
-			chunk := buffer[:count]
-			_, _ = hasher.Write(chunk)
-			result.bytesRead += int64(count)
-			result.content = append(result.content, chunk...)
-		}
+		result.content = append(result.content, buffer[:count]...)
 		if readErr == nil {
 			continue
 		}
@@ -1206,7 +1199,8 @@ func readNPMManifest(ctx context.Context, directory *os.File) (npmManifestReadRe
 				npmCloseFileError(manifest, "package.json after read failure"),
 			)
 		}
-		result.sha1 = hex.EncodeToString(hasher.Sum(nil))
+		sum := sha1.Sum(result.content) // #nosec G401 -- SHA-1 is the required forensic evidence contract.
+		result.sha1 = hex.EncodeToString(sum[:])
 		break
 	}
 	var after unix.Stat_t

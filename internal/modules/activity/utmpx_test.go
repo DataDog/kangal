@@ -521,9 +521,9 @@ func TestUtmpxReadStopsOnCancellation(t *testing.T) {
 		}
 		return len(p), nil
 	})
-	_, total, sum, err := readUtmpxFile(ctx, reader)
-	if !errors.Is(err, stopErr) || sum != nil || reads != 2 || total == 0 {
-		t.Fatalf("err %v, reads %d, total %d, sum %x", err, reads, total, sum)
+	content, sum, err := readUtmpxFile(ctx, reader)
+	if !errors.Is(err, stopErr) || sum != nil || reads != 2 || len(content) == 0 {
+		t.Fatalf("err %v, reads %d, content length %d, sum %x", err, reads, len(content), sum)
 	}
 }
 
@@ -537,10 +537,10 @@ func TestUtmpxReadEndAndError(t *testing.T) {
 		reader := utmpxReaderFunc(func(p []byte) (int, error) {
 			return copy(p, data), io.EOF
 		})
-		content, total, sum, err := readUtmpxFile(t.Context(), reader)
+		content, sum, err := readUtmpxFile(t.Context(), reader)
 		want := sha1.Sum(data)
-		if err != nil || string(content) != string(data) || total != int64(len(data)) || hex.EncodeToString(sum) != hex.EncodeToString(want[:]) {
-			t.Fatalf("content %q, total %d, sum %x, err %v", content, total, sum, err)
+		if err != nil || string(content) != string(data) || hex.EncodeToString(sum) != hex.EncodeToString(want[:]) {
+			t.Fatalf("content %q, sum %x, err %v", content, sum, err)
 		}
 	})
 	t.Run("read error after data", func(t *testing.T) {
@@ -553,9 +553,9 @@ func TestUtmpxReadEndAndError(t *testing.T) {
 			}
 			return 0, readErr
 		})
-		content, total, sum, err := readUtmpxFile(t.Context(), reader)
-		if !errors.Is(err, readErr) || sum != nil || string(content) != string(data) || total != int64(len(data)) {
-			t.Fatalf("content %q, total %d, sum %x, err %v", content, total, sum, err)
+		content, sum, err := readUtmpxFile(t.Context(), reader)
+		if !errors.Is(err, readErr) || sum != nil || string(content) != string(data) {
+			t.Fatalf("content %q, sum %x, err %v", content, sum, err)
 		}
 	})
 }
@@ -567,8 +567,8 @@ func TestUtmpxReadFailureCountsUnreadSlots(t *testing.T) {
 	m := utmpxModule{
 		fixtureRoot: writeUtmpxFixture(t, content),
 		// The read returns the first slot, then fails.
-		readFile: func(context.Context, io.Reader) ([]byte, int64, []byte, error) {
-			return content[:628], 628, nil, readErr
+		readFile: func(context.Context, io.Reader) ([]byte, []byte, error) {
+			return content[:628], nil, readErr
 		},
 	}
 	recs, err := collectUtmpxModule(t.Context(), t, m, nil)

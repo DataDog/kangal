@@ -329,7 +329,7 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 			issues = append(issues, "read_"+issue)
 		}
 	}
-	if readErr == nil && readResult.bytesRead != beforeIdentity.Size {
+	if readErr == nil && int64(len(readResult.content)) != beforeIdentity.Size {
 		issues = append(issues, "read_length_mismatch")
 	}
 
@@ -372,31 +372,25 @@ func buildIDEAutomationCandidateRecord(ctx context.Context, candidate collection
 }
 
 type ideArtifactReadResult struct {
-	content   []byte
-	bytesRead int64
-	sha1      string
+	content []byte
+	sha1    string
 }
 
 func readIDEArtifact(ctx context.Context, f *os.File) (ideArtifactReadResult, error) {
 	result := ideArtifactReadResult{content: make([]byte, 0, ideArtifactReadBufferBytes)}
-	hasher := sha1.New() // #nosec G401,G505 -- SHA-1 is the required forensic correlation digest.
 	buffer := make([]byte, ideArtifactReadBufferBytes)
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		count, readErr := f.Read(buffer)
-		if count > 0 {
-			chunk := buffer[:count]
-			_, _ = hasher.Write(chunk)
-			result.bytesRead += int64(count)
-			result.content = append(result.content, chunk...)
-		}
+		result.content = append(result.content, buffer[:count]...)
 		if readErr == nil {
 			continue
 		}
 		if errors.Is(readErr, io.EOF) {
-			result.sha1 = hex.EncodeToString(hasher.Sum(nil))
+			sum := sha1.Sum(result.content) // #nosec G401,G505 -- SHA-1 is the required forensic correlation digest.
+			result.sha1 = hex.EncodeToString(sum[:])
 			return result, nil
 		}
 		return result, readErr
@@ -480,7 +474,7 @@ func ideRegularFileData(candidate collection.FilesystemCandidate, identity colle
 	}
 	data, username := ideOpenedCandidateMetadata(candidate, identity, digest)
 	data["content_raw"] = string(readResult.content)
-	data["bytes_read"] = readResult.bytesRead
+	data["bytes_read"] = int64(len(readResult.content))
 	return data, username
 }
 

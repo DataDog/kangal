@@ -655,8 +655,7 @@ func TestIDERegularFileDataDoesNotClaimOriginalLengthForPartialRead(t *testing.T
 		"",
 	)
 	data, _ := ideRegularFileData(candidate, candidate.Identity(), ideArtifactReadResult{
-		content:   []byte("partial"),
-		bytesRead: int64(len("partial")),
+		content: []byte("partial"),
 	}, false)
 	if _, ok := data["content_original_length"]; ok {
 		t.Errorf("partial read data claims an exact original length: %#v", data)

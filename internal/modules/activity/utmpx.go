@@ -74,7 +74,7 @@ var utmpxTypeLabels = map[int16]string{
 type utmpxModule struct {
 	fixtureRoot string // ACQ-8 test seam set only by tests; "" reads from "/"
 	// readFile is an ACQ-8 test seam set only by tests; nil uses readUtmpxFile.
-	readFile func(context.Context, io.Reader) ([]byte, int64, []byte, error)
+	readFile func(context.Context, io.Reader) ([]byte, []byte, error)
 }
 
 var _ registry.Module = utmpxModule{}
@@ -197,7 +197,8 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 	if readFile == nil {
 		readFile = readUtmpxFile
 	}
-	content, total, sum, readErr := readFile(ctx, file)
+	content, sum, readErr := readFile(ctx, file)
+	total := int64(len(content))
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
@@ -226,27 +227,22 @@ func (m utmpxModule) collect(ctx context.Context, envelope utmpxEnvelope, stats 
 }
 
 // readUtmpxFile reads and hashes the whole file, checking ctx between reads
-// (ACQ-8). It returns the bytes read, their length, and their SHA-1.
-func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, int64, []byte, error) {
-	hasher := sha1.New()
+// (ACQ-8). It returns the bytes read and, after a full read, their SHA-1.
+func readUtmpxFile(ctx context.Context, file io.Reader) ([]byte, []byte, error) {
 	var content []byte
-	var total int64
 	buf := make([]byte, 64<<10) // read buffer, not a limit
 	for {
 		if ctx.Err() != nil {
-			return content, total, nil, context.Cause(ctx)
+			return content, nil, context.Cause(ctx)
 		}
 		n, err := file.Read(buf)
-		if n > 0 {
-			hasher.Write(buf[:n])
-			content = append(content, buf[:n]...)
-			total += int64(n)
-		}
+		content = append(content, buf[:n]...)
 		if errors.Is(err, io.EOF) {
-			return content, total, hasher.Sum(nil), nil
+			sum := sha1.Sum(content)
+			return content, sum[:], nil
 		}
 		if err != nil {
-			return content, total, nil, err
+			return content, nil, err
 		}
 	}
 }
