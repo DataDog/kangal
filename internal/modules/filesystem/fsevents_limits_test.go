@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -131,103 +133,10 @@ func TestRejectedJournalDates(t *testing.T) {
 	}
 }
 
-func TestUUIDReadLimit(t *testing.T) {
-	tests := []struct {
-		name string
-		size int
-	}{
-		{name: "empty"},
-		{name: "uuid_length", size: 36},
-		{name: "exact_limit", size: fseventsUUIDLimit},
-		{name: "one_over_limit", size: fseventsUUIDLimit + 1},
-		{name: "large", size: 1 << 20},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			size := test.size
-			raw := bytes.Repeat([]byte("x"), size)
-			reader := bytes.NewReader(raw)
-			content, evidence, err := readBoundedEvidence(t.Context(), reader, fseventsUUIDLimit)
-			if size > fseventsUUIDLimit {
-				if !errors.Is(err, errContentLimit) {
-					t.Fatalf("error = %v, want content limit error", err)
-				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-			captured := min(size, fseventsUUIDLimit+1)
-			if reader.Len() != size-captured || evidence.totalLength != int64(captured) {
-				t.Errorf("remaining/captured = %d/%d, want %d/%d", reader.Len(), evidence.totalLength, size-captured, captured)
-			}
-			sum := sha256.Sum256(raw[:captured])
-			if evidence.sha256 != hex.EncodeToString(sum[:]) || !bytes.Equal(content, raw[:min(size, fseventsUUIDLimit)]) || !bytes.Equal(evidence.preview, content) {
-				t.Errorf("evidence/content = %+v/%d bytes, want bounded prefix and hash of captured bytes", evidence, len(content))
-			}
-		})
-	}
-}
-
-func TestUUIDReadFailure(t *testing.T) {
-	readErr := errors.New("read failed")
-	for _, test := range []struct {
-		name string
-		err  error
-		size int
-	}{
-		{name: "EOF", err: io.EOF, size: 3},
-		{name: "read error", err: readErr, size: 3},
-		{name: "limit with EOF", err: io.EOF, size: fseventsUUIDLimit + 1},
-		{name: "limit with read error", err: readErr, size: fseventsUUIDLimit + 1},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			raw := bytes.Repeat([]byte("x"), test.size)
-			reader := endingReader{Reader: bytes.NewReader(raw), err: test.err}
-			content, evidence, err := readBoundedEvidence(t.Context(), reader, fseventsUUIDLimit)
-			if test.size > fseventsUUIDLimit {
-				if !errors.Is(err, errContentLimit) {
-					t.Errorf("error = %v, want content limit error", err)
-				}
-			} else if errors.Is(test.err, io.EOF) && err != nil {
-				t.Errorf("error = %v, want nil", err)
-			}
-			if errors.Is(test.err, readErr) && !errors.Is(err, readErr) {
-				t.Errorf("error = %v, want preserved read error", err)
-			}
-			sum := sha256.Sum256(raw)
-			if !bytes.Equal(content, raw[:min(test.size, fseventsUUIDLimit)]) || evidence.totalLength != int64(test.size) || evidence.sha256 != hex.EncodeToString(sum[:]) {
-				t.Errorf("evidence/content length = %+v/%d, want captured-prefix evidence", evidence, len(content))
-			}
-		})
-	}
-}
-
-func TestUUIDReadCancellation(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		before bool
-	}{
-		{name: "canceled before read", before: true},
-		{name: "canceled after first read"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(cancel)
-			raw := []byte("abc")
-			if test.before {
-				cancel()
-				raw = nil
-			}
-			reader := cancelingReader{r: bytes.NewReader([]byte("abc")), cancel: cancel}
-			content, evidence, err := readBoundedEvidence(ctx, reader, fseventsUUIDLimit)
-			sum := sha256.Sum256(raw)
-			if !errors.Is(err, context.Canceled) || !bytes.Equal(content, raw) || evidence.totalLength != int64(len(raw)) || evidence.sha256 != hex.EncodeToString(sum[:]) {
-				t.Errorf("evidence/content length/error = %+v/%d/%v, want captured prefix and cancellation", evidence, len(content), err)
-			}
-		})
-	}
-}
-
-func TestOversizedUUID(t *testing.T) {
+// TestLargeUUIDKeepsWholeFile proves that a UUID file of any size is read
+// whole: no read error, and the record keeps the length, hash and bytes of the
+// whole file.
+func TestLargeUUIDKeepsWholeFile(t *testing.T) {
 	store := createTestStore(t)
 	raw := bytes.Repeat([]byte("x"), 1<<20)
 	if err := os.WriteFile(filepath.Join(store, fseventsUUIDName), raw, 0o600); err != nil {
@@ -238,8 +147,8 @@ func TestOversizedUUID(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, kinds := splitModuleRecords(t, records)
-	if status.Data["store_errors"] != 1 || len(kinds["collection_error"]) != 1 || errorStage(kinds["collection_error"][0]) != "uuid_read" {
-		t.Fatalf("status/errors = %#v/%#v, want one uuid_read failure", status.Data, kinds["collection_error"])
+	if status.Data["store_errors"] != 0 || len(kinds["collection_error"]) != 0 || status.Data["uuid_unparsed_count"] != 1 {
+		t.Fatalf("status/errors = %#v/%#v, want no read failure and one unparsed UUID", status.Data, kinds["collection_error"])
 	}
 	found := false
 	for _, record := range kinds["volume_store"] {
@@ -250,16 +159,108 @@ func TestOversizedUUID(t *testing.T) {
 			continue
 		}
 		found = true
-		meta, ok := record.Data["file"].(map[string]any)
-		if !ok || meta["logical_size"] != int64(len(raw)) {
-			t.Errorf("file metadata = %#v, want original size %d", record.Data["file"], len(raw))
-		}
-		sum := sha256.Sum256(raw[:fseventsUUIDLimit+1])
-		if record.Data["valid"] != false || record.Data["raw_length"] != int64(fseventsUUIDLimit+1) || record.Data["raw_sha256"] != hex.EncodeToString(sum[:]) || record.Data["read_error"] == nil {
-			t.Errorf("UUID record = %#v, want invalid UUID with bounded captured-prefix evidence", record.Data)
+		sum := sha256.Sum256(raw)
+		if record.Data["valid"] != false || record.Data["raw_length"] != len(raw) || record.Data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
+			record.Data["raw_b64"] != base64.StdEncoding.EncodeToString(raw) || record.Data["read_error"] != nil || record.Data["evidence_partial"] != nil {
+			t.Errorf("UUID record raw_length/read_error/evidence_partial = %v/%v/%v, want the whole file", record.Data["raw_length"], record.Data["read_error"], record.Data["evidence_partial"])
 		}
 	}
 	if !found {
 		t.Fatal("missing UUID metadata record")
+	}
+}
+
+// uuidTestFile is an open UUID file whose reads go to reader.
+type uuidTestFile struct {
+	*os.File
+	reader io.ReaderAt
+}
+
+func (f uuidTestFile) ReadAt(p []byte, offset int64) (int, error) {
+	return f.reader.ReadAt(p, offset)
+}
+
+type readAtFunc func(p []byte, offset int64) (int, error)
+
+func (f readAtFunc) ReadAt(p []byte, offset int64) (int, error) { return f(p, offset) }
+
+// openUUIDTestFile writes raw as the UUID file of a new store and opens it.
+func openUUIDTestFile(t *testing.T, raw []byte) (storeInfo, string, *os.File, fileMeta) {
+	t.Helper()
+	store := createTestStore(t)
+	path := filepath.Join(store, fseventsUUIDName)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return storeInfo{Path: store, VolumeRoot: "/"}, path, file, buildFileMeta(path, collection.FileSourceFstat, info)
+}
+
+// TestUUIDReadFailure proves that a failed UUID read keeps the bytes that the
+// read got, marks the record partial and records a uuid_read source failure.
+func TestUUIDReadFailure(t *testing.T) {
+	raw := []byte("01234567-89AB-CDEF-0123-456789ABCDEF\n")
+	store, path, file, meta := openUUIDTestFile(t, raw)
+	var records []types.Record
+	c := newCollector(newTestRun(t).Snapshot(), func(record types.Record) error {
+		records = append(records, record)
+		return nil
+	})
+	uuid, err := c.readUUID(t.Context(), store, path, meta, uuidTestFile{File: file, reader: tailFailReader{source: file, limit: 8}})
+	if err != nil || uuid != "" {
+		t.Fatalf("readUUID() = %q, %v, want no UUID and no error", uuid, err)
+	}
+	if err := c.finish(t.Context(), []string{store.Path}, nil); err != nil {
+		t.Fatalf("finish() error = %v", err)
+	}
+	status, kinds := splitModuleRecords(t, records)
+	if len(kinds["volume_store"]) != 1 {
+		t.Fatalf("volume_store records = %d, want 1", len(kinds["volume_store"]))
+	}
+	record := kinds["volume_store"][0]
+	sum := sha256.Sum256(raw[:8])
+	if record.Data["entry_kind"] != "fseventsd_uuid" || record.Data["valid"] != false || record.Data["uuid"] != nil ||
+		record.Data["read_error"] == nil || record.Data["evidence_partial"] != true || record.Data["parse_error"] != nil ||
+		record.Data["raw_length"] != 8 || record.Data["raw_sha256"] != hex.EncodeToString(sum[:]) ||
+		record.Data["raw_b64"] != base64.StdEncoding.EncodeToString(raw[:8]) {
+		t.Errorf("UUID record = %#v, want the 8 bytes read, read_error and evidence_partial", record.Data)
+	}
+	if len(kinds["collection_error"]) != 1 || errorStage(kinds["collection_error"][0]) != "uuid_read" {
+		t.Fatalf("collection_error records = %#v, want one uuid_read failure", kinds["collection_error"])
+	}
+	if status.Data["store_errors"] != 1 || status.Data["uuid_unparsed_count"] != 0 || status.Data["partial"] != true {
+		t.Errorf("status = %#v, want store_errors 1, uuid_unparsed_count 0 and partial", status.Data)
+	}
+}
+
+// TestUUIDReadCancellation proves that a context canceled during the UUID read
+// stops the read with the context error and emits no record.
+func TestUUIDReadCancellation(t *testing.T) {
+	store, path, file, meta := openUUIDTestFile(t, []byte("01234567-89AB-CDEF-0123-456789ABCDEF\n"))
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	reader := readAtFunc(func(p []byte, offset int64) (int, error) {
+		cancel()
+		return file.ReadAt(p, offset)
+	})
+	emitted := 0
+	c := newCollector(newTestRun(t).Snapshot(), func(types.Record) error {
+		emitted++
+		return nil
+	})
+	uuid, err := c.readUUID(ctx, store, path, meta, uuidTestFile{File: file, reader: reader})
+	if !errors.Is(err, context.Canceled) || uuid != "" {
+		t.Fatalf("readUUID() = %q, %v, want context.Canceled", uuid, err)
+	}
+	if emitted != 0 {
+		t.Errorf("emitted records = %d, want 0", emitted)
 	}
 }

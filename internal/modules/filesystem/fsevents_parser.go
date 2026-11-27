@@ -15,7 +15,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"unicode/utf8"
 )
@@ -26,13 +25,7 @@ const (
 	gzipFlagName    = 1 << 3
 	gzipFlagComment = 1 << 4
 
-	dlsHeaderSize        = 12
-	fseventsPageLimit    = 64 << 20
-	fseventsPreviewLimit = 4 << 10
-	consumeBufferSize    = 64 << 10
-	// fseventsRawExcerptLimit is the BOUNDS "Raw diagnostic excerpt" row: the
-	// journal bytes a gzip_header or gzip_stream diagnostic reads and keeps.
-	fseventsRawExcerptLimit = 64 << 10
+	dlsHeaderSize = 12
 )
 
 type dlsVersion uint8
@@ -100,7 +93,6 @@ type parseIssue struct {
 	Raw                []byte
 	RawTotalLength     int64
 	RawSHA256          string
-	RawTruncated       bool
 }
 
 type parserCallbacks struct {
@@ -133,41 +125,27 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// evidenceReader hashes and retains a bounded prefix of input as it is
-// consumed, so parser failures retain reproducible raw evidence.
+// evidenceReader counts the compressed input as it is consumed. It keeps no
+// bytes and computes no hash: a gzip diagnostic reads the whole journal again
+// from the source, so the success path does only the count.
 type evidenceReader struct {
-	r       io.Reader
-	digest  hash.Hash
-	preview []byte
-	total   int64
+	r     io.Reader
+	total int64
 }
 
 func newEvidenceReader(r io.Reader) *evidenceReader {
-	return &evidenceReader{r: r, digest: sha256.New()}
+	return &evidenceReader{r: r}
 }
 
 func (r *evidenceReader) Read(p []byte) (int, error) {
 	n, err := r.r.Read(p)
-	if n > 0 {
-		_, _ = r.digest.Write(p[:n])
-		r.total += int64(n)
-		if len(r.preview) < fseventsPreviewLimit {
-			take := n
-			if take > fseventsPreviewLimit-len(r.preview) {
-				take = fseventsPreviewLimit - len(r.preview)
-			}
-			r.preview = append(r.preview, p[:take]...)
-		}
-	}
+	r.total += int64(n)
 	return n, err
 }
 
-// issueEvidence attaches the consumed-byte evidence to issue.
+// issueEvidence attaches the length of the consumed bytes to issue.
 func (r *evidenceReader) issueEvidence(issue *parseIssue) {
-	issue.Raw = bytes.Clone(r.preview)
 	issue.RawTotalLength = r.total
-	issue.RawSHA256 = hex.EncodeToString(r.digest.Sum(nil))
-	issue.RawTruncated = r.total > int64(len(r.preview))
 }
 
 // memberCallbackError distinguishes output rejection from malformed gzip
@@ -346,12 +324,6 @@ func (r *gzipMemberReader) Close() error {
 	return r.zr.Close()
 }
 
-func (r *gzipMemberReader) takePendingError() error {
-	err := r.pendingErr
-	r.pendingErr = nil
-	return err
-}
-
 func isMemberCallbackError(err error) bool {
 	var callbackErr memberCallbackError
 	return errors.As(err, &callbackErr)
@@ -471,14 +443,6 @@ func processDLSPage(
 	}
 
 	payloadSize := int64(declaredSize) - dlsHeaderSize
-	if declaredSize > fseventsPageLimit {
-		stop, err := handleOversizedPage(ctx, callbacks, stats, members, &page, header[:])
-		if err != nil || stop {
-			return decompressedOffset, stop, err
-		}
-		return decompressedOffset + int64(declaredSize), false, nil
-	}
-
 	payload := make([]byte, int(payloadSize))
 	n, readErr = io.ReadFull(contextReader{ctx: ctx, r: members}, payload)
 	payload = payload[:n]
@@ -526,8 +490,8 @@ func processDLSPage(
 			return decompressedOffset, false, err
 		}
 		// Anchor the raw evidence at the suppressed incomplete record, not
-		// at the page start, so a large page's preview isn't spent on
-		// bytes already emitted as complete events.
+		// at the page start, so the record does not repeat bytes already
+		// emitted as complete events.
 		raw, rawOffset := payload, decompressedOffset+dlsHeaderSize
 		if tailOffset >= 0 {
 			raw, rawOffset = payload[tailOffset:], rawOffset+int64(tailOffset)
@@ -556,8 +520,8 @@ func drainGZIPMembers(
 	pageIndex int,
 	unparsedOffset int64,
 ) error {
-	unparsed := newEvidenceReader(members)
-	n, err := io.Copy(io.Discard, unparsed)
+	tail, err := io.ReadAll(members)
+	n := int64(len(tail))
 	stats.DecompressedBytes += n
 	if isMemberCallbackError(err) {
 		return err
@@ -565,7 +529,7 @@ func drainGZIPMembers(
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if unparsed.total > 0 {
+	if n > 0 {
 		issue := newParseIssue(
 			"malformed_record",
 			"unparsed_tail",
@@ -574,7 +538,7 @@ func drainGZIPMembers(
 			unparsedOffset,
 			nil,
 		)
-		unparsed.issueEvidence(&issue)
+		issue.Raw = tail
 		if emitErr := emitParseIssue(callbacks, stats, issue); emitErr != nil {
 			return emitErr
 		}
@@ -625,65 +589,6 @@ func handleUndersizedPage(callbacks parserCallbacks, stats *parserStats, page *p
 	}
 	stats.Pages++
 	return nil
-}
-
-// handleOversizedPage drains and hashes a page above the safety limit
-// without buffering it whole. stop tells the caller whether to keep reading
-// (a clean, bounded skip) or halt (a genuine drain failure).
-func handleOversizedPage(
-	ctx context.Context,
-	callbacks parserCallbacks,
-	stats *parserStats,
-	zr io.Reader,
-	page *parsedPage,
-	header []byte,
-) (stop bool, retErr error) {
-	payloadSize := int64(page.DeclaredSize) - dlsHeaderSize
-	evidence, consumeErr := consumeRawEvidence(ctx, zr, payloadSize, header)
-	if consumeErr == nil {
-		if pending, ok := zr.(interface{ takePendingError() error }); ok {
-			consumeErr = pending.takePendingError()
-		}
-	}
-	payloadRead := evidence.totalLength - dlsHeaderSize
-	stats.DecompressedBytes += payloadRead
-	if isMemberCallbackError(consumeErr) {
-		return true, consumeErr
-	}
-	if err := ctx.Err(); err != nil {
-		return true, err
-	}
-	page.AvailableSize += int(payloadRead)
-	page.Complete = payloadRead == payloadSize
-	if err := emitPage(callbacks, page); err != nil {
-		return true, err
-	}
-	stats.Pages++
-	message := fmt.Sprintf("declared page size %d exceeds %d-byte safety limit", page.DeclaredSize, fseventsPageLimit)
-	if consumeErr != nil {
-		message += ": " + consumeErr.Error()
-	}
-	issue := parseIssue{
-		RecordKind:         "unsupported_page",
-		Stage:              "page_size",
-		Message:            message,
-		PageIndex:          page.Index,
-		DecompressedOffset: page.DecompressedOffset,
-		Raw:                evidence.preview,
-		RawTotalLength:     evidence.totalLength,
-		RawSHA256:          evidence.sha256,
-		RawTruncated:       evidence.totalLength > int64(len(evidence.preview)),
-	}
-	if err := emitParseIssue(callbacks, stats, issue); err != nil {
-		return true, err
-	}
-	if consumeErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return true, ctxErr
-		}
-		return true, nil
-	}
-	return false, nil
 }
 
 // parseDLSPayload walks payload for complete records. truncated means the
@@ -805,8 +710,7 @@ func emitPage(callbacks parserCallbacks, page *parsedPage) error {
 }
 
 // newParseIssue builds a parseIssue from a message plus its raw bytes, cloning raw
-// so callers can reuse their buffer. Callers with pre-bounded evidence build
-// a parseIssue directly instead.
+// so callers can reuse their buffer.
 func newParseIssue(recordKind, stage, message string, pageIndex int, decompressedOffset int64, raw []byte) parseIssue {
 	return parseIssue{
 		RecordKind:         recordKind,
@@ -832,66 +736,8 @@ func emitParseIssue(callbacks parserCallbacks, stats *parserStats, issue parseIs
 		sum := sha256.Sum256(issue.Raw)
 		issue.RawSHA256 = hex.EncodeToString(sum[:])
 	}
-	if len(issue.Raw) > fseventsPreviewLimit {
-		issue.Raw = bytes.Clone(issue.Raw[:fseventsPreviewLimit])
-		issue.RawTruncated = true
-	}
 	if callbacks.OnIssue == nil {
 		return nil
 	}
 	return callbacks.OnIssue(issue)
-}
-
-// fseventsRawEvidence describes a fully hashed value with a bounded raw prefix.
-type fseventsRawEvidence struct {
-	preview     []byte
-	totalLength int64
-	sha256      string
-}
-
-// consumeRawEvidence drains want bytes from r, seeding the hash and preview
-// with prefix (the already-read page header). Returns partial evidence on
-// every exit path, including cancellation and I/O errors.
-func consumeRawEvidence(ctx context.Context, r io.Reader, want int64, prefix []byte) (out fseventsRawEvidence, retErr error) {
-	h := sha256.New()
-	defer func() { out.sha256 = hex.EncodeToString(h.Sum(nil)) }()
-	_, _ = h.Write(prefix)
-	remaining := want
-	buf := make([]byte, consumeBufferSize)
-	out = fseventsRawEvidence{
-		preview:     bytes.Clone(prefix),
-		totalLength: int64(len(prefix)),
-	}
-	for remaining > 0 {
-		if err := ctx.Err(); err != nil {
-			return out, err
-		}
-		readSize := int64(len(buf))
-		if remaining < readSize {
-			readSize = remaining
-		}
-		n, err := r.Read(buf[:readSize])
-		if n > 0 {
-			_, _ = h.Write(buf[:n])
-			if len(out.preview) < fseventsPreviewLimit {
-				take := n
-				if take > fseventsPreviewLimit-len(out.preview) {
-					take = fseventsPreviewLimit - len(out.preview)
-				}
-				out.preview = append(out.preview, buf[:take]...)
-			}
-			out.totalLength += int64(n)
-			remaining -= int64(n)
-		}
-		if err != nil {
-			if remaining == 0 && errors.Is(err, io.EOF) {
-				return out, nil
-			}
-			return out, err
-		}
-		if n == 0 {
-			return out, io.ErrNoProgress
-		}
-	}
-	return out, nil
 }

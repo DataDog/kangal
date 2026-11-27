@@ -43,11 +43,11 @@ One fully parsed event from a supported DLS layout. Its timestamp is the journal
 
 ### `malformed_record`
 
-A gzip, page, or event parse failure, with the available raw evidence. `parser_pass` identifies the read that found it. When the raw bytes are cut at the 4 KiB preview limit, the record has `evidence_partial: true`.
+A gzip, page, or event parse failure, with its raw bytes. `parser_pass` identifies the read that found it. If Kangal cannot read the journal again for a `gzip_header` or `gzip_stream` failure, the record has `evidence_partial: true`.
 
 ### `unsupported_page`
 
-An unsupported page signature or a declared page size above the parser limit. The parser decodes no events from that page. When the raw bytes are cut at the 4 KiB preview limit, the record has `evidence_partial: true`.
+A page with an unsupported signature, with all of its raw bytes. The parser decodes no events from that page.
 
 ### `excluded_entry`
 
@@ -66,17 +66,17 @@ This module adds:
 - Discovery: [`store_paths`](#datastore_paths), [`store_candidates_count`](#datastore_candidates_count), [`discovery_errors`](#datadiscovery_errors).
 - Stores: [`stores_found_count`](#datastores_found_count), [`stores_absent_excluded`](#datastores_absent_excluded), [`stores_deduplicated_excluded`](#datastores_deduplicated_excluded), [`store_errors`](#datastore_errors), [`store_entries_count`](#datastore_entries_count), [`store_unknown_entries_count`](#datastore_unknown_entries_count).
 - Journals: [`journals_found_count`](#datajournals_found_count), [`journals_opened_count`](#datajournals_opened_count), [`journal_errors`](#datajournal_errors), [`journal_changes_count`](#datajournal_changes_count).
-- Parsed content: [`gzip_members_emitted`](#datagzip_members_emitted), [`pages_emitted`](#datapages_emitted), [`events_emitted`](#dataevents_emitted), [`malformed_emitted`](#datamalformed_emitted), [`malformed_truncated_skipped`](#datamalformed_truncated_skipped), [`unsupported_pages_emitted`](#dataunsupported_pages_emitted), [`unsupported_pages_truncated_skipped`](#dataunsupported_pages_truncated_skipped), [`uuid_unparsed_count`](#datauuid_unparsed_count), [`invalid_utf8_paths_count`](#datainvalid_utf8_paths_count), [`unknown_flag_emitted`](#dataunknown_flag_emitted), [`date_anchors_count`](#datadate_anchors_count).
+- Parsed content: [`gzip_members_emitted`](#datagzip_members_emitted), [`pages_emitted`](#datapages_emitted), [`events_emitted`](#dataevents_emitted), [`malformed_emitted`](#datamalformed_emitted), [`malformed_truncated_skipped`](#datamalformed_truncated_skipped), [`unsupported_pages_emitted`](#dataunsupported_pages_emitted), [`uuid_unparsed_count`](#datauuid_unparsed_count), [`invalid_utf8_paths_count`](#datainvalid_utf8_paths_count), [`unknown_flag_emitted`](#dataunknown_flag_emitted), [`date_anchors_count`](#datadate_anchors_count).
 - Evidence limits: [`event_time_semantics`](#dataevent_time_semantics), [`actor_attribution`](#dataactor_attribution), [`global_order_guaranteed`](#dataglobal_order_guaranteed), [`note`](#datanote).
 
-Each failed source gets an entry in `source_errors`, under `mount_enumeration` or under the path of the store, store entry, or journal. A deduplicated alias of a store whose directory listing failed partway gets a `source_issues` entry of kind `store_deduplicated_incomplete`. A parser record whose raw bytes are cut gets a `source_issues` entry of kind `malformed_record_raw_truncated` or `unsupported_page_raw_truncated`. A failed symbolic link target read gets a `source_issues` entry of kind `symlink_target`.
+Each failed source gets an entry in `source_errors`, under `mount_enumeration` or under the path of the store, store entry, or journal. A deduplicated alias of a store whose directory listing failed partway gets a `source_issues` entry of kind `store_deduplicated_incomplete`. A `gzip_header` or `gzip_stream` record whose journal Kangal cannot read again gets a `source_issues` entry of kind `malformed_record_raw_truncated`. A failed symbolic link target read gets a `source_issues` entry of kind `symlink_target`.
 
 ## Data formatting
 
 - **Integers:** DLS header and record integers are decoded little-endian. `event_id_hex` preserves each 64-bit event ID as an exact fixed-width string. `dls3_trailing` is one little-endian `uint32`.
 - **Flags:** `event_flags` contains the original `uint32`, decoded reason names, decoded object types, and unknown bits as a numeric mask. The numeric values remain authoritative.[^3]
 - **Gzip headers:** `header.flags`, `header.mtime`, `header.extra_flags`, and `header.os` preserve the exact source header values as unsigned integers. Optional extra bytes use base64.
-- **Binary data:** Diagnostics retain the length and SHA-256 of captured bytes, with a bounded base64 preview when bytes are available. Small captured values can also include `raw_b64`. These are not automatically whole-journal hashes or copies. Invalid UTF-8 path bytes use `length`, uppercase `hex`, and `base64`.
+- **Binary data:** Diagnostics keep the length and SHA-256 of their raw bytes. `raw_b64` holds the bytes when Kangal can read them. Invalid UTF-8 path bytes use `length`, uppercase `hex`, and `base64`.
 - **Paths:** Valid UTF-8 is emitted unchanged. Invalid UTF-8 is rendered with replacement characters in `path` while the original bytes remain in `path_raw`.
 - **Times:** Filesystem times use RFC3339 UTC strings with fractional seconds when available. Approximate dates use `YYYY-MM-DD` and are never marked exact.
 - **Traversal:** Stores and journals are deterministic within one run. Records are not globally sorted by event ID across volumes.
@@ -119,7 +119,7 @@ The affected evidence can be missing even when other stores supply events.
 
 **collection_status conditions**
 
-Its `event_time` is the module start time. Check `partial`, `source_errors`, `discovery_errors`, `store_errors`, `journal_errors`, `malformed_emitted`, `malformed_truncated_skipped`, `unsupported_pages_emitted`, and `unsupported_pages_truncated_skipped` before you interpret zero events. If `events_emitted` is zero and one of those counters is positive, the status includes `note`. Zero counters do not establish complete historical coverage.
+Its `event_time` is the module start time. Check `partial`, `source_errors`, `discovery_errors`, `store_errors`, `journal_errors`, `malformed_emitted`, `malformed_truncated_skipped`, and `unsupported_pages_emitted` before you interpret zero events. If `events_emitted` is zero and one of those counters is positive, the status includes `note`. Zero counters do not establish complete historical coverage.
 
 ### `data.source_type`
 
@@ -141,7 +141,7 @@ Volume root associated with the store. Use it with `volume_uuid` because event I
 
 Validated string identifying the FSEvents stream. This is the FSEvents UUID, not a claim that it is the filesystem's volume UUID. A changed FSEvents UUID means stored event IDs must not be treated as belonging to the same continuing stream.[^8]
 
-The field appears on store entries, store summaries, gzip members, events, pages, and parser diagnostics. It is empty if the UUID was absent, unreadable, malformed, or not yet known when the entry was emitted. `store_open_error` omits it because Kangal could not read the companion file. Do not merge unrelated records merely because both have an empty UUID.
+The field appears on store entries, store summaries, gzip members, events, pages, and parser diagnostics. It is empty if the UUID was absent, unreadable, malformed, or not yet known when the entry was emitted. `store_open_error` and `source_error` records do not have it. Do not merge unrelated records merely because both have an empty UUID.
 
 ### `data.no_log`
 
@@ -221,7 +221,7 @@ Journal filename of 16 hexadecimal digits, on page and parser-diagnostic records
 
 **Source gzip member fields**
 
-These fields appear on `gzip_member`. Kangal emits these records only from the event-collection pass. The collection-status `gzip_members` count therefore equals the number of emitted member records when output completes.
+These fields appear on `gzip_member`. Kangal emits these records only from the event-collection pass. The collection-status `gzip_members_emitted` count therefore equals the number of emitted member records when output completes.
 
 ### `data.member_index`
 
@@ -299,17 +299,15 @@ Base64 for the complete optional extra field. It is present when the FEXTRA flag
 
 ### `data.header.name`
 
-**Source:** Source gzip FNAME and FCOMMENT fields
+**Source:** Source gzip FNAME field
 
-Optional gzip header name and comment text.[^9] A name is source-header metadata. It is not the verified journal path.
-
-**DLS page fields**
+Optional gzip header name.[^9] A name is source-header metadata. It is not the verified journal path.
 
 ### `data.header.comment`
 
-**Source:** Source gzip FNAME and FCOMMENT fields
+**Source:** Source gzip FCOMMENT field
 
-Optional gzip header name and comment text.[^9] A name is source-header metadata. It is not the verified journal path.
+Optional gzip header comment text.[^9]
 
 **DLS page fields**
 
@@ -323,7 +321,7 @@ Zero-based page index inside the decompressed journal stream.
 
 **Source:** DLS magic
 
-Integer `1`, `2`, or `3` for signatures `1SLD`, `2SLD`, or `3SLD`. `0` means Kangal could not identify a supported layout from the signature. It does not identify a specific future version. Such a page gets an `unsupported_page` diagnostic rather than decoded events. A supported signature can also produce `unsupported_page` when its declared size exceeds the parser limit.
+Integer `1`, `2`, or `3` for signatures `1SLD`, `2SLD`, or `3SLD`. `0` means Kangal could not identify a supported layout from the signature. It does not identify a specific future version. Such a page gets an `unsupported_page` diagnostic rather than decoded events. If the declared page size is less than 12 bytes, Kangal does the size check first and writes a `malformed_record` diagnostic with stage `page_size` instead.
 
 ### `data.magic`
 
@@ -554,13 +552,13 @@ Read-error message on a `volume_store` record when entry metadata is available b
 
 **Source:** Derived — UUID validation
 
-Present on the `fseventsd_uuid` record when the module read the whole UUID file, but the content is not one canonical UUID. The raw bytes stay in `raw_preview_b64`, so this is not an error. The status counts it in [`uuid_unparsed_count`](#datauuid_unparsed_count).
+Present on the `fseventsd_uuid` record when the module read the whole UUID file, but the content is not one canonical UUID. The raw bytes stay in `raw_b64`, so this is not an error. The status counts it in [`uuid_unparsed_count`](#datauuid_unparsed_count).
 
 ### `data.evidence_partial`
 
 **Source:** Derived — collection result
 
-`true` on a record whose evidence is missing or incomplete. One example is a `volume_store` record of a failed store, UUID file, or journal. Other examples are a store summary with a failed directory listing, and a parser record whose raw bytes stop at the preview limit. The status counts these records in `evidence_partial_emitted`.
+`true` on a record whose evidence is missing or incomplete. One example is a `volume_store` record of a failed store, UUID file, or journal. Other examples are a store summary with a failed directory listing, and a `gzip_header` or `gzip_stream` record whose journal Kangal cannot read again. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
@@ -576,45 +574,23 @@ Number of bytes captured by the diagnostic or UUID read.
 
 For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offset`. UUID evidence refers to bytes read from the companion file.
 
-UUID reads stop after at most 4,097 bytes: the 4 KiB content limit plus one byte to detect an oversized file. An oversized UUID produces a `collection_error` with the `uuid_read` stage. Kangal does not accept it as a stream identity. Its length and hash describe only the captured prefix, not the whole file. The retained UUID text and base64 preview contain at most 4 KiB. The source file size remains in `data.file.logical_size`.
+Kangal reads the whole UUID file. A file that is not one canonical UUID is not accepted as a stream identity, but its length, hash, and bytes stay in the record.
 
-For `gzip_header` and `gzip_stream`, the evidence is the compressed journal from its start. The parser can stop before it reads the whole journal, so Kangal reads the journal again from the same open file, up to the 64 KiB raw diagnostic excerpt limit. Kangal does not read past that limit. A journal of 64 KiB or less is complete: `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. A larger journal keeps its first 64 KiB: `raw_length` is 65,536, `raw_sha256` and `raw_b64` cover only those bytes, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue that gives the number of bytes not read. If that read fails, the values describe only the consumed prefix, the record has `evidence_partial: true`, and the status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
+For `gzip_header` and `gzip_stream`, the evidence is the whole compressed journal. The parser can stop before it reads the whole journal, so Kangal reads the whole journal again from the same open file. Then `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. If that read fails, the record keeps the bytes that the read got before the failure. If the read got no bytes, `raw_length` is the number of bytes that the parser consumed, and the record has no `raw_sha256` and no `raw_b64`. The record has `evidence_partial: true`. The status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
 
-For `unparsed_tail`, the evidence starts immediately after a terminal undersized DLS page header. Kangal stops DLS interpretation because no safe next-page boundary is known, but it continues through the source gzip members. The diagnostic hashes the full remaining decompressed span and retains a bounded preview. It does not claim that a valid-looking later page was safely resynchronized or parsed.
+For `unparsed_tail`, the evidence starts immediately after a terminal undersized DLS page header. Kangal stops DLS interpretation because no safe next-page boundary is known, but it continues through the source gzip members. The diagnostic keeps all of the remaining decompressed bytes. It does not claim that a valid-looking later page was safely resynchronized or parsed.
 
 ### `data.raw_sha256`
 
 **Source:** Raw UUID or malformed/unsupported bytes
 
-Hexadecimal SHA-256 of the bytes counted by [`data.raw_length`](#dataraw_length). This hash has the same capture limits.
-
-### `data.raw_preview_b64`
-
-**Source:** Raw malformed or unsupported bytes
-
-Base64 preview of up to 4 KiB of captured evidence.
-
-A consumer can use `raw_preview_b64` for a bounded display on both small and large diagnostics. On small values it can equal `raw_b64`; on larger values it holds only a prefix. Keep `raw_length` and `raw_sha256` when comparing evidence beyond that prefix.
-
-### `data.raw_preview_length`
-
-**Source:** Raw malformed or unsupported bytes
-
-Number of bytes in the preview. The preview has a limit of 4 KiB.
-
-### `data.raw_preview_truncated`
-
-**Source:** Raw malformed or unsupported bytes
-
-True when the preview is shorter than the captured evidence. Otherwise, Kangal does not include this field. It does not show whether the full journal was read. A `gzip_header` or `gzip_stream` record can have this field and also `raw_b64`.
+Hexadecimal SHA-256 of the bytes counted by [`data.raw_length`](#dataraw_length). Kangal does not include this field when no bytes are available, except after a complete read of an empty UUID file or journal.
 
 ### `data.raw_b64`
 
-**Source:** Complete malformed or unsupported value
+**Source:** Raw UUID or malformed/unsupported bytes
 
-Base64 string for captured bytes when the collector marks them untruncated and they fit the preview. It duplicates `raw_preview_b64` in that case. The two fields serve different uses: bounded display versus extraction of the captured value. Absence means a complete captured-value export is not available.
-
-On a `gzip_header` or `gzip_stream` record, `raw_b64` holds the journal bytes that Kangal read, at most 64 KiB. If `raw_length` is less than `file.logical_size`, `raw_b64` holds only the start of the journal and the record has `evidence_partial: true`.
+Base64 string of all of the bytes counted by [`data.raw_length`](#dataraw_length). Kangal does not include this field when no bytes are available. For example, a `gzip_header` or `gzip_stream` record has no `raw_b64` when the second journal read gets no bytes. On the UUID record, Kangal includes it only when the content is not one canonical UUID or the read failed. When the record is too large for one line, the output writer splits it into one `evidence_manifest` record and linked `evidence_chunk` records. See [Output](../guide/output.md).
 
 **Collection status**
 
@@ -716,15 +692,7 @@ Number of `journal_page` records from the event-collection pass, including unsup
 
 **Source:** Derived — parser diagnostics
 
-Number of `unsupported_page` records from both passes that keep all of their raw bytes. These include unknown signatures and declared page sizes above 64 MiB. It does not set `partial`.
-
-This field has the same [two-pass count limits](#datamalformed_emitted).
-
-### `data.unsupported_pages_truncated_skipped`
-
-**Source:** Derived — parser diagnostics
-
-Number of `unsupported_page` records from both passes whose raw bytes are cut at the 4 KiB preview limit. Each one has `evidence_partial: true`. A value above 0 sets `partial`.
+Number of `unsupported_page` records from both passes. Each one keeps all of its raw bytes. It does not set `partial`.
 
 This field has the same [two-pass count limits](#datamalformed_emitted).
 
@@ -750,13 +718,13 @@ Integer count of date anchors retained after per-journal normalization, summed a
 
 **Source:** Derived — evidence limitation
 
-Reminders, present only on `collection_status`, that mtime is not operation time and FSEvents does not identify an actor.
+Reminder, present only on `collection_status`, that the `event_time` of a journal record is the journal mtime, not the operation time.
 
 ### `data.actor_attribution`
 
 **Source:** Derived — evidence limitation
 
-Reminders, present only on `collection_status`, that mtime is not operation time and FSEvents does not identify an actor.
+Reminder, present only on `collection_status`, that FSEvents does not identify an actor.
 
 ### `data.events_emitted`
 
@@ -782,7 +750,7 @@ Always `false`. Sort downstream by `volume_uuid` and `event_id_hex` when volume-
 
 **Source:** Derived — parser diagnostics
 
-Number of `malformed_record` records from both passes whose raw bytes are cut at the 4 KiB preview limit. Each one has `evidence_partial: true`. A value above 0 sets `partial`. It has the same two-pass count limits as [`malformed_emitted`](#datamalformed_emitted).
+Number of `gzip_header` and `gzip_stream` `malformed_record` records from both passes whose journal Kangal cannot read again. Each one has `evidence_partial: true`. A value above 0 sets `partial`. It has the same two-pass count limits as [`malformed_emitted`](#datamalformed_emitted).
 
 ### `data.uuid_unparsed_count`
 
@@ -801,7 +769,7 @@ Present when no events were emitted and errors, malformed records, or unsupporte
 **Source:** Module output
 
 `data.file`, `data.header`, `data.event_flags`, and `data.approximate_time` are objects.
-Their fields and source conditions are listed below. A field for another record kind is not present.
+Their fields and source conditions are listed above. A field for another record kind is not present.
 
 Choose `data.record_kind` before interpreting a field. For example, `data.events` is an integer count on a page record; individual event objects have `record_kind: fsevent`. The reference uses the current output names. It does not introduce aliases such as `events_size` or `malformed_records_count`.
 

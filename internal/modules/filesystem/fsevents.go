@@ -38,20 +38,16 @@ const (
 	fseventsModuleName = "fsevents"
 	fseventsCategory   = "filesystem"
 
-	fseventsUUIDName  = "fseventsd-uuid"
-	noLogName         = "no_log"
-	fseventsUUIDLimit = 4 << 10
+	fseventsUUIDName = "fseventsd-uuid"
+	noLogName        = "no_log"
 
 	storeBatchSize = 256
 	// maxMountAttempts bounds retries when the mount list changes
 	// between the count and enumeration calls.
-	maxMountAttempts   = 3
-	evidenceBufferSize = 4 << 10
+	maxMountAttempts = 3
 )
 
 var (
-	errContentLimit = errors.New("content limit exceeded")
-
 	journalNamePattern = regexp.MustCompile(`^[0-9A-Fa-f]{16}$`)
 	uuidTextPattern    = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
 
@@ -78,27 +74,26 @@ func init() { registry.Register(fseventsModule{}) }
 var _ registry.Module = fseventsModule{}
 
 type collectionStats struct {
-	discoveryErrors      int
-	storeCandidates      int
-	storesFound          int
-	storeErrors          int
-	storeEntries         int
-	storeUnknownEntries  int
-	journalsFound        int
-	journalsOpened       int
-	journalErrors        int
-	journalChanges       int
-	gzipMembers          int
-	pages                int
-	events               int
-	malformed            int
-	malformedTruncated   int
-	unsupported          int
-	unsupportedTruncated int
-	uuidUnparsed         int
-	invalidUTF8Paths     int
-	unknownFlagRecords   int
-	dateAnchors          int
+	discoveryErrors     int
+	storeCandidates     int
+	storesFound         int
+	storeErrors         int
+	storeEntries        int
+	storeUnknownEntries int
+	journalsFound       int
+	journalsOpened      int
+	journalErrors       int
+	journalChanges      int
+	gzipMembers         int
+	pages               int
+	events              int
+	malformed           int
+	malformedTruncated  int
+	unsupported         int
+	uuidUnparsed        int
+	invalidUTF8Paths    int
+	unknownFlagRecords  int
+	dateAnchors         int
 }
 
 type collector struct {
@@ -556,8 +551,22 @@ func (c *collector) collectUUID(ctx context.Context, store storeInfo, name strin
 		return "", c.entryFailure(path, "uuid_open", err, &meta)
 	}
 	defer closeDebug(file, path)
-	meta = buildFileMeta(path, collection.FileSourceFstat, openedInfo)
-	content, evidence, readErr := readBoundedEvidence(ctx, io.NewSectionReader(file, 0, meta.Size), fseventsUUIDLimit)
+	return c.readUUID(ctx, store, path, buildFileMeta(path, collection.FileSourceFstat, openedInfo), file)
+}
+
+// uuidSource is the open UUID file. It is a private seam for read-failure
+// tests, not a source override.
+type uuidSource interface {
+	io.ReaderAt
+	Stat() (os.FileInfo, error)
+}
+
+// readUUID reads the open UUID file whole and emits its record. A read
+// failure keeps the bytes that the read got, with read_error and
+// evidence_partial, and records a source failure.
+func (c *collector) readUUID(ctx context.Context, store storeInfo, path string, meta fileMeta, file uuidSource) (string, error) {
+	content, readErr := io.ReadAll(io.NewSectionReader(file, 0, meta.Size))
+	contentSum := sha256.Sum256(content)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -580,18 +589,18 @@ func (c *collector) collectUUID(ctx context.Context, store storeInfo, name strin
 	data := map[string]any{
 		"uuid_candidate": candidate,
 		"valid":          validUUID,
-		"raw_length":     evidence.totalLength,
-		"raw_sha256":     evidence.sha256,
+		"raw_length":     len(content),
+		"raw_sha256":     hex.EncodeToString(contentSum[:]),
 		"file":           meta.toMap(),
 	}
 	if validUUID {
 		data["uuid"] = candidate
 	}
 	if len(content) > 0 && (readErr != nil || !validUTF8 || !validUUID) {
-		data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(content)
+		data["raw_b64"] = base64.StdEncoding.EncodeToString(content)
 	}
 	// A complete read whose content is not one canonical UUID keeps the raw
-	// bytes in raw_preview_b64. That is a neutral count, not an error (R4).
+	// bytes in raw_b64. That is a neutral count, not an error (R4).
 	if readErr == nil && !validUUID {
 		data["parse_error"] = "UUID source does not contain one canonical UUID"
 		c.stats.uuidUnparsed++
@@ -844,41 +853,35 @@ func (c *collector) emitJournalPage(store *storeInfo, journal *journalInfo, page
 		"source journal modification time (not FSEvent occurrence time)", data)
 }
 
-// recordParseIssue emits one parser diagnostic record. A record that keeps
-// all of its raw bytes is a neutral count (R4): malformed_emitted or
-// unsupported_pages_emitted. A record whose raw bytes are cut at the preview
-// limit has evidence_partial and counts in malformed_truncated_skipped or
-// unsupported_pages_truncated_skipped, with an issue.
+// recordParseIssue emits one parser diagnostic record with all of its raw
+// bytes. It is a neutral count (R4): malformed_emitted or
+// unsupported_pages_emitted.
 //
 // A gzip_header or gzip_stream failure stops the parser after the bytes it
-// consumed, which can be less than the journal. The record then keeps an
-// excerpt of the journal, read again from the same open source, of at most
-// fseventsRawExcerptLimit bytes. A journal that fits is complete evidence. A
-// larger journal keeps the first fseventsRawExcerptLimit bytes and the record
-// is partial. A failed read keeps the consumed evidence and the record is
-// partial.
+// consumed, which can be less than the journal. The parser keeps no
+// compressed bytes, so Kangal reads the whole journal again from the same open
+// source. If that read fails, the record keeps the bytes that the read got
+// (or, with none, only the length of the consumed bytes), has
+// evidence_partial, and counts in malformed_truncated_skipped, with an issue.
 func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, issue parseIssue, pass string, source io.ReaderAt) error {
-	var excerptErr error
-	var unreadBytes int64
-	if source != nil && (issue.Stage == "gzip_header" || issue.Stage == "gzip_stream") &&
-		(issue.RawTruncated || issue.RawTotalLength != journal.Meta.Size) {
-		excerptSize := max(min(journal.Meta.Size, fseventsRawExcerptLimit), 0)
-		excerpt := make([]byte, excerptSize)
-		if _, err := io.ReadFull(io.NewSectionReader(source, 0, excerptSize), excerpt); err == nil {
-			sum := sha256.Sum256(excerpt)
-			issue.Raw, issue.RawTotalLength, issue.RawSHA256 = excerpt, excerptSize, hex.EncodeToString(sum[:])
-			unreadBytes = journal.Meta.Size - excerptSize
-			issue.RawTruncated = unreadBytes > 0
-		} else {
-			excerptErr = fmt.Errorf("read the journal excerpt: %w", err)
+	var rereadErr error
+	if issue.Stage == "gzip_header" || issue.Stage == "gzip_stream" {
+		raw := make([]byte, max(journal.Meta.Size, 0))
+		n, err := io.ReadFull(io.NewSectionReader(source, 0, journal.Meta.Size), raw)
+		if err != nil {
+			rereadErr = fmt.Errorf("read the journal again: %w", err)
+		}
+		if err == nil || n > 0 {
+			sum := sha256.Sum256(raw[:n])
+			issue.Raw, issue.RawTotalLength, issue.RawSHA256 = raw[:n], int64(n), hex.EncodeToString(sum[:])
 		}
 	}
-	rawComplete := excerptErr == nil && !issue.RawTruncated && int64(len(issue.Raw)) == issue.RawTotalLength
+	// Only a failed reread cuts the raw bytes: every other issue keeps all
+	// of them.
+	rawComplete := rereadErr == nil
 	switch {
-	case issue.RecordKind == "unsupported_page" && rawComplete:
-		c.stats.unsupported++
 	case issue.RecordKind == "unsupported_page":
-		c.stats.unsupportedTruncated++
+		c.stats.unsupported++
 	case rawComplete:
 		c.stats.malformed++
 	default:
@@ -903,31 +906,16 @@ func (c *collector) recordParseIssue(store *storeInfo, journal *journalInfo, iss
 	if issue.RawSHA256 != "" {
 		data["raw_sha256"] = issue.RawSHA256
 	}
-	preview := issue.Raw[:min(len(issue.Raw), fseventsPreviewLimit)]
 	if len(issue.Raw) > 0 {
-		data["raw_preview_b64"] = base64.StdEncoding.EncodeToString(preview)
-		data["raw_preview_length"] = len(preview)
-		if rawComplete || unreadBytes > 0 {
-			data["raw_b64"] = base64.StdEncoding.EncodeToString(issue.Raw)
-		}
-	}
-	if issue.RawTruncated || len(preview) < len(issue.Raw) {
-		data["raw_preview_truncated"] = true
+		data["raw_b64"] = base64.StdEncoding.EncodeToString(issue.Raw)
 	}
 	if !rawComplete {
 		data["evidence_partial"] = true
-		message := fmt.Sprintf("%s: %s; the record keeps %d of %d raw bytes", issue.Stage, issue.Message, len(issue.Raw), issue.RawTotalLength)
-		switch {
-		case excerptErr != nil:
-			message = fmt.Sprintf("%s: %s; the record keeps %d of %d journal bytes: %v", issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, excerptErr)
-		case unreadBytes > 0:
-			message = fmt.Sprintf("%s: %s; the record keeps the first %d of %d journal bytes; %d bytes are not read (%d-byte raw diagnostic excerpt limit)",
-				issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, unreadBytes, fseventsRawExcerptLimit)
-		}
 		c.st.Issue(collection.Issue{
-			Kind:  issue.RecordKind + "_raw_truncated",
-			Path:  journal.Path,
-			Error: message,
+			Kind: issue.RecordKind + "_raw_truncated",
+			Path: journal.Path,
+			Error: fmt.Sprintf("%s: %s; the record keeps %d of %d journal bytes: %v",
+				issue.Stage, issue.Message, len(issue.Raw), journal.Meta.Size, rereadErr),
 		})
 	}
 	log.Debug().
@@ -1051,7 +1039,6 @@ func (c *collector) finish(ctx context.Context, storePaths []string, err error) 
 		{"malformed_emitted", c.stats.malformed},
 		{"malformed_truncated_skipped", c.stats.malformedTruncated},
 		{"unsupported_pages_emitted", c.stats.unsupported},
-		{"unsupported_pages_truncated_skipped", c.stats.unsupportedTruncated},
 		{"uuid_unparsed_count", c.stats.uuidUnparsed},
 		{"invalid_utf8_paths_count", c.stats.invalidUTF8Paths},
 		{"unknown_flag_emitted", c.stats.unknownFlagRecords},
@@ -1060,7 +1047,7 @@ func (c *collector) finish(ctx context.Context, storePaths []string, err error) 
 		st.Add(counter.name, counter.n)
 	}
 	if c.stats.events == 0 &&
-		(c.stats.discoveryErrors > 0 || c.stats.storeErrors > 0 || c.stats.journalErrors > 0 || c.stats.malformed > 0 || c.stats.malformedTruncated > 0 || c.stats.unsupported > 0 || c.stats.unsupportedTruncated > 0) {
+		(c.stats.discoveryErrors > 0 || c.stats.storeErrors > 0 || c.stats.journalErrors > 0 || c.stats.malformed > 0 || c.stats.malformedTruncated > 0 || c.stats.unsupported > 0) {
 		st.Set("note", "No FSEvent record was collected. Inspect the collection_error records. Run as root with Full Disk Access when required.")
 	}
 	return st.Finish(ctx, err)
@@ -1205,52 +1192,6 @@ func readDirectoryEntries(ctx context.Context, dir *os.File) ([]os.DirEntry, err
 		}
 		if err != nil {
 			return entries, err
-		}
-	}
-}
-
-// readBoundedEvidence reads at most contentLimit+1 bytes to detect oversized
-// sources. It hashes the captured prefix and retains at most contentLimit bytes
-// as a preview. Evidence is finalized on every exit path, including cancellation.
-func readBoundedEvidence(ctx context.Context, reader io.Reader, contentLimit int) (content []byte, evidence fseventsRawEvidence, retErr error) {
-	reader = io.LimitReader(reader, int64(contentLimit)+1)
-	h := sha256.New()
-	buf := make([]byte, evidenceBufferSize)
-	defer func() {
-		evidence.preview = content
-		evidence.sha256 = hex.EncodeToString(h.Sum(nil))
-	}()
-	for {
-		if err := ctx.Err(); err != nil {
-			return content, evidence, err
-		}
-		n, err := reader.Read(buf)
-		if n > 0 {
-			_, _ = h.Write(buf[:n])
-			evidence.totalLength += int64(n)
-			if len(content) < contentLimit {
-				take := n
-				if take > contentLimit-len(content) {
-					take = contentLimit - len(content)
-				}
-				content = append(content, buf[:take]...)
-			}
-		}
-		if evidence.totalLength > int64(contentLimit) {
-			limitErr := fmt.Errorf("source exceeds %d-byte content limit: %w", contentLimit, errContentLimit)
-			if err != nil && !errors.Is(err, io.EOF) {
-				limitErr = errors.Join(limitErr, err)
-			}
-			return content, evidence, limitErr
-		}
-		if errors.Is(err, io.EOF) {
-			return content, evidence, nil
-		}
-		if err != nil {
-			return content, evidence, err
-		}
-		if n == 0 {
-			return content, evidence, io.ErrNoProgress
 		}
 	}
 }
