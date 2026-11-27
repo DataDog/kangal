@@ -30,7 +30,7 @@ The discriminator is `data.record_kind`.
 
 ### `pf_config_file`
 
-One PF ruleset file or one symbolic link. The module emits it for `pf.conf`, for each regular file or symbolic link in `pf.anchors`, and for each file that a ruleset references. A file in `pf.anchors` or a referenced file that Kangal cannot read has the record with a `stat_error` or `read_error`. A missing `pf.conf` gives no record. When Kangal cannot read `pf.conf`, it writes a `collection_error` record and no `pf_config_file` record.
+One PF ruleset file or one symbolic link. The module emits it for `pf.conf`, for each regular file or symbolic link in `pf.anchors`, and for each file that a ruleset references. A file in `pf.anchors` or a referenced file that Kangal cannot read has the record with a `stat_error` or `read_error`. A missing `pf.conf` gives no record. When Kangal cannot read `pf.conf` and has no bytes of it, it writes a `collection_error` record and no `pf_config_file` record.
 
 ### `pf_query`
 
@@ -82,7 +82,7 @@ The `source_issues` list has these kinds. `app_count_mismatch`: the `--listapps`
 ## Data formatting
 
 - **Whole values.** The module sets no byte cap on files or command output. The output writer splits a record above 920 KiB into `evidence_chunk` records. These records are not a record kind of this module. See [large output records](../guide/output.md#large-output-records).
-- **Raw bytes.** `content_base64`, `content_sha1` and `content_original_length` hold the whole file bytes. `content` holds the same bytes as text, only when they are valid UTF-8. Command output is text under `<tool>_output` and `<tool>_stderr`. When the bytes are not valid UTF-8, the key has the suffix `_base64` and holds base64 text, and the text key is absent.
+- **Raw bytes.** `content_base64`, `content_sha1` and `content_original_length` hold the whole file bytes, or the bytes read before a read failure. `content` holds the same bytes as text, only when they are valid UTF-8. Command output is text under `<tool>_output` and `<tool>_stderr`. When the bytes are not valid UTF-8, the key has the suffix `_base64` and holds base64 text, and the text key is absent.
 - **File metadata.** Each `pf_config_file` and `alf_plist` record has `file`, the [file metadata object](../output/record-schema.md#file-metadata-object) of the file. For a regular file that Kangal read, the object comes from the `fstat` of the open file (`source: "fstat"`). For a symbolic link, an entry that is not a regular file, or a file that Kangal could not read, it comes from an `fstatat` that does not follow links (`source: "fstatat"`). When Kangal has no stat of the file, `source` is `not_observed`.
 - **Enums.** `global_state` keeps the code from `socketfilterfw`. `global_state_label` is `off` for 0, `on` for 1 and `block_all` for 2. An unknown code has no label.
 - **Plists.** `plist` holds the decoded structure with the source key spelling. A leaf that JSON cannot carry becomes a stand-in. Bytes, such as the legacy `alias` value, become base64 text. A NaN or infinite number becomes its text form. A date outside the years 0 to 9999 becomes its RFC 3339 text. `plist_values` maps the JSON Pointer of each stand-in to `value_type` (`bytes`, `float` or `date`), plus `sha1` and `original_length` for bytes, or `error: "out of range"`.
@@ -137,7 +137,7 @@ On `pf_config_file` and `alf_plist` records. The [file metadata object](../outpu
 
 **Source:** The file bytes
 
-The whole file. `content_sha1` is the SHA-1 of the bytes, and `content_original_length` is their length. On `alf_plist`, `content_sha1` and `content_original_length` are always present for a regular file. `content_base64` is present only when the plist was decoded after a retry (`plist_normalized`) or when decoding failed. On a decode failure there is no `plist` key.
+The whole file, or on a record with `read_error` the bytes read before the failure. `content_sha1` is the SHA-1 of the bytes, and `content_original_length` is their length. On `alf_plist`, `content_sha1` and `content_original_length` are always present for a regular file. `content_base64` is present only when the plist was decoded after a retry (`plist_normalized`) or when decoding failed. On a decode failure there is no `plist` key.
 
 ### `data.file_references`
 
@@ -163,6 +163,8 @@ One entry for each `include "path"`, `load anchor <name> from "path"` and `table
 **Source:** Derived
 
 The error text of an item that Kangal could not stat or read, and `evidence_partial: true`. The item adds to `pf_config_file_errors` or `alf_plist_errors` and has an entry in `source_issues`. For the plists, a symbolic link in an ancestor folder gives a `read_error`. For `pf.conf`, it gives a `collection_error` record. For a referenced file, it gives the reference outcome `symlink_ancestor`.
+
+When a read fails after Kangal read some bytes, the record keeps these bytes in `content_base64`, `content_sha1` and `content_original_length`. `content` is absent. This also applies to `pf.conf`: it then has a `pf_config_file` record and no `collection_error` record.
 
 ### `data.query`
 

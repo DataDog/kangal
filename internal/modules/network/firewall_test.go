@@ -1760,3 +1760,35 @@ func TestFirewallFileObjectSymlinkTargetError(t *testing.T) {
 			object["object_type"], object["symlink_target"], object["symlink_target_error"])
 	}
 }
+
+// TestFirewallFailedReadKeepsReadBytes checks that a read that fails after
+// some bytes keeps those bytes in the pf_config_file record, with read_error
+// and evidence_partial.
+func TestFirewallFailedReadKeepsReadBytes(t *testing.T) {
+	var recs []types.Record
+	r := &firewallRun{
+		ctx:  t.Context(),
+		seen: map[string]struct{}{},
+		st: collection.NewStatus(collection.StatusEnvelope{Module: firewallName, Category: netCategory}, func(rec types.Record) error {
+			recs = append(recs, rec)
+			return nil
+		}),
+	}
+	read := []byte("pass in all\n\xff")
+	err := r.emitPFFile(&firewallFile{path: "/private/etc/pf.conf", discovery: "default_path", read: firewallRead{
+		state: firewallReadFailed, stage: "read", err: errors.New("read: input/output error"), raw: read,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("want 1 record, got %d", len(recs))
+	}
+	data := recs[0].Data
+	sum := sha1.Sum(read)
+	if data["read_error"] != "read: input/output error" || data["evidence_partial"] != true ||
+		data["content_base64"] != base64.StdEncoding.EncodeToString(read) ||
+		data["content_sha1"] != hex.EncodeToString(sum[:]) || data["content_original_length"] != len(read) {
+		t.Errorf("record = %#v, want read_error, evidence_partial and the bytes read", data)
+	}
+}

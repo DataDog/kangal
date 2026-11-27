@@ -180,11 +180,12 @@ func (r *firewallRun) collectPFFiles() error {
 	var files []*firewallFile
 	pfConf := firewallPaths.pfConf
 	read := readFirewallPath(pfConf)
-	switch read.state {
-	case firewallReadAbsent:
+	switch {
+	case read.state == firewallReadAbsent:
 		r.st.Add("artifacts_excluded", 1)
-	case firewallReadFailed, firewallReadNotRegular:
-		// pf.conf is the only PF file source of the default path.
+	case (read.state == firewallReadFailed || read.state == firewallReadNotRegular) && len(read.raw) == 0:
+		// pf.conf is the only PF file source of the default path. A read
+		// that failed after some bytes goes to a record that keeps them.
 		if err := r.st.Fail(collection.Failure{Source: pfConf, Path: pfConf, Stage: read.stage, Err: read.err}); err != nil {
 			return err
 		}
@@ -349,8 +350,7 @@ func (r *firewallRun) emitPFFile(file *firewallFile) error {
 	case firewallReadSymlink:
 		// The file object holds the link target. Kangal does not read it.
 	default:
-		data[read.stage+"_error"] = read.err.Error()
-		data["evidence_partial"] = true
+		addFirewallFailure(data, read)
 		r.st.Add("pf_config_file_errors", 1)
 		r.st.Issue(collection.Issue{Kind: read.stage, Path: file.path, Error: read.err.Error()})
 	}
@@ -369,6 +369,18 @@ func (r *firewallRun) emitPFFile(file *firewallFile) error {
 	}
 	r.st.Add("pf_config_files_emitted", 1)
 	return nil
+}
+
+// addFirewallFailure writes the error of a file that Kangal could not stat or
+// read, and evidence_partial. When the read failed after some bytes, it
+// keeps those bytes in content_base64, content_sha1 and
+// content_original_length.
+func addFirewallFailure(data map[string]any, read firewallRead) {
+	data[read.stage+"_error"] = read.err.Error()
+	data["evidence_partial"] = true
+	if len(read.raw) > 0 {
+		safefile.AddUnparsedBytes(data, "content", read.raw, nil)
+	}
 }
 
 // collectALFPlists reads the legacy and the managed Application Firewall
@@ -403,8 +415,7 @@ func (r *firewallRun) collectALFPlist(path, sourceType string) error {
 	case firewallReadSymlink:
 		// The file object holds the link target. Kangal does not read it.
 	default:
-		data[read.stage+"_error"] = read.err.Error()
-		data["evidence_partial"] = true
+		addFirewallFailure(data, read)
 		r.st.Add("alf_plist_errors", 1)
 		r.st.Issue(collection.Issue{Kind: read.stage, Path: path, Error: read.err.Error()})
 	}
