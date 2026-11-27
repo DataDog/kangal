@@ -1775,10 +1775,7 @@ func emitDescriptorSet(
 	}
 
 	descriptorSetID := fmt.Sprintf("lsof:%d", observation.index)
-	ranges, err := planDescriptorChunks(state, parent, observation, descriptorSetID, descriptors)
-	if err != nil {
-		return false, fmt.Errorf("process: plan descriptor chunks: %w", err)
-	}
+	ranges := planDescriptorChunks(state, parent, observation, descriptorSetID, descriptors)
 	chunkedParent := cloneProcessRecord(parent)
 	chunkedParent.Data["file_descriptor_storage"] = descriptorStorageChunked
 	chunkedParent.Data["file_descriptor_count"] = len(descriptors)
@@ -1816,33 +1813,30 @@ func emitDescriptorSet(
 // than the chunk size is kept whole in its own chunk. This keeps planning
 // linear in descriptor bytes. It starts with a one-digit chunk-count hint and
 // replans only when the result crosses a decimal-width boundary.
+//
+// The caller encoded the inline record first. That record holds every
+// descriptor and every parent value that a chunk copies, so no value here can
+// fail to encode.
 func planDescriptorChunks(
 	state *processRunState,
 	parent types.Record,
 	observation lsofProcessObservation,
 	descriptorSetID string,
 	descriptors []map[string]any,
-) ([]descriptorChunkRange, error) {
+) []descriptorChunkRange {
 	descriptorSizes := make([]int, len(descriptors))
 	for i, descriptor := range descriptors {
-		size, err := jsonValueSize(descriptor)
-		if err != nil {
-			return nil, fmt.Errorf("encode descriptor %d: %w", i, err)
-		}
-		descriptorSizes[i] = size
+		descriptorSizes[i] = jsonValueSize(descriptor)
 	}
 	chunkCountHint := 1
 	for {
-		ranges, err := packDescriptorChunks(state, parent, observation, descriptorSetID,
+		ranges := packDescriptorChunks(state, parent, observation, descriptorSetID,
 			descriptors, descriptorSizes, chunkCountHint)
-		if err != nil {
-			return nil, err
-		}
 		// Only decimal width affects encoded size. Replan when the result
 		// crosses a digit boundary; otherwise the exact finalized count has
 		// the same size as the hint used for packing.
 		if len(strconv.Itoa(len(ranges))) <= len(strconv.Itoa(chunkCountHint)) {
-			return ranges, nil
+			return ranges
 		}
 		chunkCountHint = len(ranges)
 	}
@@ -1856,15 +1850,13 @@ func packDescriptorChunks(
 	descriptors []map[string]any,
 	descriptorSizes []int,
 	chunkCountHint int,
-) ([]descriptorChunkRange, error) {
+) []descriptorChunkRange {
 	ranges := make([]descriptorChunkRange, 0)
 	for start := 0; start < len(descriptors); {
 		emptyChunk := newDescriptorChunk(state, parent, observation, descriptorSetID,
 			len(ranges), chunkCountHint, start, descriptors[start:start])
-		baseSize, err := encodedRecordSize(emptyChunk)
-		if err != nil {
-			return nil, fmt.Errorf("encode empty chunk at descriptor %d: %w", start, err)
-		}
+		baseLine, _ := emptyChunk.JSONLine() // values encoded in the inline record
+		baseSize := len(baseLine)
 
 		end := start
 		payloadSize := 0
@@ -1884,19 +1876,18 @@ func packDescriptorChunks(
 		ranges = append(ranges, descriptorChunkRange{start: start, end: end})
 		start = end
 	}
-	return ranges, nil
+	return ranges
 }
 
 // jsonValueSize returns the compact encoded size of one JSON value using the
-// same HTML-escaping policy as Record.JSONLine.
-func jsonValueSize(value any) (int, error) {
+// same HTML-escaping policy as Record.JSONLine. The value was encoded before
+// in the inline record, so the encode cannot fail.
+func jsonValueSize(value any) int {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(value); err != nil {
-		return 0, err
-	}
-	return len(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})), nil
+	_ = encoder.Encode(value)
+	return len(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}))
 }
 
 // newDescriptorChunk builds a link-only overflow record. Process

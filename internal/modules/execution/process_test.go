@@ -1243,19 +1243,13 @@ func TestProcess_ChunkCountWidth(t *testing.T) {
 	for i := range descriptors {
 		descriptors[i] = descriptor
 	}
-	overRanges, err := planDescriptorChunks(state, parent, observation, "lsof:0", descriptors)
-	if err != nil {
-		t.Fatalf("planDescriptorChunks over chunk size: %v", err)
-	}
+	overRanges := planDescriptorChunks(state, parent, observation, "lsof:0", descriptors)
 	if len(overRanges) != 10 {
 		t.Fatalf("over-size chunk ranges = %d, want 10 (one descriptor each)", len(overRanges))
 	}
 
 	descriptor["name"] = strings.TrimSuffix(descriptor["name"].(string), "x")
-	ranges, err := planDescriptorChunks(state, parent, observation, "lsof:0", descriptors)
-	if err != nil {
-		t.Fatalf("planDescriptorChunks with one byte spare: %v", err)
-	}
+	ranges := planDescriptorChunks(state, parent, observation, "lsof:0", descriptors)
 	if len(ranges) != 10 {
 		t.Fatalf("chunk ranges = %d, want 10", len(ranges))
 	}
