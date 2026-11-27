@@ -1262,9 +1262,8 @@ func TestConnectedDevicesDisplayHistoryRejectsNonRegularPath(t *testing.T) {
 func TestConnectedDevicesDisplayHistoryLargeInvalidSourceKeepsWholeRaw(t *testing.T) {
 	m := stubConnectedDevices(t, nil, errors.New("skip"), nil, errors.New("skip"))
 
-	const largeDisplayHistoryFixtureBytes = 8<<20 + 1
 	path := filepath.Join(t.TempDir(), "com.apple.windowserver.displays.plist")
-	if err := os.WriteFile(path, bytes.Repeat([]byte("A"), largeDisplayHistoryFixtureBytes), 0o600); err != nil {
+	if err := os.WriteFile(path, bytes.Repeat([]byte("A"), largeTestValueBytes), 0o600); err != nil {
 		t.Fatalf("write oversized plist: %v", err)
 	}
 	mtime := time.Date(2026, 7, 2, 14, 0, 0, 0, time.UTC)
@@ -1292,7 +1291,7 @@ func TestConnectedDevicesDisplayHistoryLargeInvalidSourceKeepsWholeRaw(t *testin
 		if file["modified_time"] != mtime.Format(time.RFC3339Nano) || file["source"] != "fstat" {
 			t.Fatalf("file = %v, want the fstat object with modified_time %s", file, mtime.Format(time.RFC3339Nano))
 		}
-		if file["logical_size"] != int64(largeDisplayHistoryFixtureBytes) {
+		if file["logical_size"] != int64(largeTestValueBytes) {
 			t.Fatalf("large source metadata missing: %v", rec.Data)
 		}
 		for _, key := range []string{"source_mtime", "source_file_bytes"} {
@@ -1300,7 +1299,7 @@ func TestConnectedDevicesDisplayHistoryLargeInvalidSourceKeepsWholeRaw(t *testin
 				t.Errorf("%s = %v, want the value only in file", key, value)
 			}
 		}
-		assertWholeRaw(t, rec.Data, bytes.Repeat([]byte("A"), largeDisplayHistoryFixtureBytes))
+		assertWholeRaw(t, rec.Data, bytes.Repeat([]byte("A"), largeTestValueBytes))
 		return
 	}
 	t.Fatalf("expected source_evidence for large invalid display-history source, got %v", cdRecordsByKind(recs, "source_evidence"))
@@ -2856,7 +2855,7 @@ func TestConnectedDevicesCommandStderrIsKeptInFull(t *testing.T) {
 		}
 		return nil, nil, errors.New("skip")
 	}
-	bigStderr := strings.Repeat("e", 64<<10+100)
+	bigStderr := strings.Repeat("e", largeTestValueBytes)
 	m.ioregRunner = func(context.Context, time.Duration) ([]byte, []byte, error) {
 		return nil, []byte(bigStderr), errors.New("ioreg: exit status 1")
 	}
@@ -2888,7 +2887,7 @@ func TestConnectedDevicesCommandStderrIsKeptInFull(t *testing.T) {
 // TestConnectedDevicesDefaultRunnersKeepFullStderr checks that the default
 // runners do not cut stderr.
 func TestConnectedDevicesDefaultRunnersKeepFullStderr(t *testing.T) {
-	size := 64<<10 + 100
+	size := largeTestValueBytes
 	script := filepath.Join(t.TempDir(), "fake")
 	body := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' e >&2\nexit 1\n", size)
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {

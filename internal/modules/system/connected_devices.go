@@ -288,7 +288,7 @@ type connectedDevicesStats struct {
 	systemProfilerStderr       map[string][]byte    // full stderr per system_profiler data type (R17)
 	ioregStderr                []byte               // full ioreg stderr (R17)
 	// st is the module status. Stream sets it. A failed source goes
-	// through st.SourceFailure, and an item error adds a status issue.
+	// through st.SourceFailure.
 	st *collection.Status
 }
 
@@ -1840,8 +1840,8 @@ func (m connectedDevicesModule) malformed(source, context string, raw any, at ti
 // callback fails. When the module holds evidence of the source (raw output
 // or file fields), it first emits a source_evidence record that keeps them,
 // so no data is lost. The raw output is kept whole as base64, with its length
-// and SHA-1. Then st.SourceFailure writes
-// source_errors[source] and the collection_error record.
+// and SHA-1. Then st.SourceFailure writes source_errors[source] and the
+// collection_error record.
 func (connectedDevicesModule) sourceFailure(source, path, stage string, cause error, raw []byte, fields map[string]any, at time.Time, stats *connectedDevicesStats, fn func(types.Record) error) error {
 	log.Debug().Err(cause).Str("source", source).Msg("connected_devices: source collection failed")
 	if len(raw) > 0 || len(fields) > 0 {
