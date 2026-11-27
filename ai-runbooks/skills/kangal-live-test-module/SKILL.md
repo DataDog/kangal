@@ -112,8 +112,9 @@ module read, unavailable `stat_generation`, APFS directory link counts, and
 Module-specific live cases:
 
 - `ide_automation`: a safe `hooks.json` or `tasks.json` under a reachable home
-  path; JSONC, malformed input, a matching symlink (target not read), and a
-  large file (read whole and parsed, with whole-file SHA-1).
+  path; JSONC, malformed input, a matching symlink (target not read), and a file
+  over its 8 MiB limit (a known capped reader, BOUNDS: retained prefix, full
+  length and whole-file SHA-1, not parsed).
 - `git_hooks`: directory, pointer-file, linked-worktree, and safe `.git`
   symlink seeds. Compare hook paths, executable state, preview, and whole-file
   SHA-1 with read-only commands. A hook read, hook-directory, submodule-walk,
