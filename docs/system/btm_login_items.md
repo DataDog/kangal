@@ -30,6 +30,8 @@ A legacy container without a reference to a `BackgroundItem`. Item-derived field
 
 ### `file`
 
+Each store that Kangal parses produces one `file` record first. Its `archive.top` is the full `$top` view, so values that have no record of their own (for example the legacy root version) are in the output once.
+
 A store that Kangal reads but cannot decode or parse produces a `file` record with `parse_error`. The record keeps all bytes of the store in `raw_btm_base64`, so no evidence is missing.
 
 A store that Kangal does not read by design also produces a `file` record. The record has `read_error` and the `Lstat` metadata in `file`. Kangal does not read the content of these stores:
@@ -463,7 +465,7 @@ Item snapshot. Kangal includes this field on modern items and legacy records wit
 
 **Source:** BTM archive or Kangal derivation
 
-Archive summary. Kangal includes this field on parsed records. Kangal does not include this field on file errors.
+Archive summary. Kangal includes this field on parsed records and on the `file` record of a parsed store. Kangal does not include this field on file errors.
 
 ### `data.archive.object_count`
 
@@ -499,7 +501,10 @@ BTM file byte count. Always in summary.
 
 **Source:** BTM archive or Kangal derivation
 
-Normalised `$top`. Kangal does not include this field when empty. Known keys include `root`, `store`, and `version`. Other keys keep their names. A UID reference here keeps only `uid` and `class_name`, because the objects are on their own records.
+Normalised `$top`. Kangal does not include this field when empty. Known keys include `root`, `store`, and `version`. Other keys keep their names.
+
+- On the `file` record of a parsed store, the view is full. Only an object that has its own record (a `BackgroundItem` or a container) is a reference with `uid` and `class_name`.
+- On item, container and reference records, every UID reference keeps only `uid` and `class_name`. The `file` record holds the values.
 
 ### `data.container.unexpected_container_ref`
 
@@ -943,13 +948,13 @@ are not a macOS bookmark. The length and SHA-1 match these bytes.
     "record_kind": "collection_status",
     "termination": "completed",
     "partial": true,
-    "records_emitted": 8,
+    "records_emitted": 10,
     "stores_count": 4,
     "stores_excluded": 2,
     "stores_unparsed_count": 0,
     "items_emitted": 5,
     "containers_emitted": 0,
-    "files_emitted": 0,
+    "files_emitted": 2,
     "unresolved_references_emitted": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,

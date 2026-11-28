@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -215,6 +216,7 @@ func TestBTMLoginItemsCollectHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
@@ -366,6 +368,7 @@ func TestBTMLoginItemsUserElection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("collect: %v", err)
 			}
+			recs = btmWithoutStoreRecord(t, recs)
 			if len(recs) != 1 {
 				t.Fatalf("expected 1 record, got %d", len(recs))
 			}
@@ -534,6 +537,7 @@ func TestBTMLoginItemsUnreconciledObjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect unreconciled fixture: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 2 {
 		t.Fatalf("expected unreconciled container and item records, got %d", len(recs))
 	}
@@ -766,6 +770,7 @@ func TestBTMSystemStoreCollect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
@@ -838,6 +843,7 @@ func TestBTMSystemStoreDisabledAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
@@ -1394,7 +1400,7 @@ func TestBTMLoginItemsStatusCounters(t *testing.T) {
 	}
 	want := map[string]any{
 		"stores_count": 3, "stores_excluded": 1, "stores_unparsed_count": 1,
-		"items_emitted": 1, "files_emitted": 1, "containers_emitted": 0, "unresolved_references_emitted": 0,
+		"items_emitted": 1, "files_emitted": 2, "containers_emitted": 0, "unresolved_references_emitted": 0,
 		"partial": false, "termination": "completed",
 	}
 	for key, value := range want {
@@ -1672,5 +1678,47 @@ func TestBTMLoginItemsEmptyStoreNotPartial(t *testing.T) {
 	}
 	if _, ok := data["evidence_partial"]; ok {
 		t.Errorf("evidence_partial = %v, want absent", data["evidence_partial"])
+	}
+}
+
+// btmWithoutStoreRecord checks that recs start with the one store record of a
+// parsed store (record_kind file with the full archive view) and returns the
+// other records.
+func btmWithoutStoreRecord(t *testing.T, recs []types.Record) []types.Record {
+	t.Helper()
+	if len(recs) == 0 || recs[0].Data["record_kind"] != btmLoginItemKindFile || recs[0].Data["archive"] == nil {
+		t.Fatalf("first record is not the store record: %#v", recs)
+	}
+	return recs[1:]
+}
+
+// The store record keeps root values that have no record of their own, such
+// as the legacy root's version value. Item records keep the reference-only
+// view, and a container in the store view is a uid reference.
+func TestBTMLoginItemsStoreRecordKeepsRootValues(t *testing.T) {
+	home := t.TempDir()
+	if err := writeFixtureBTM(home); err != nil {
+		t.Fatalf("writeFixtureBTM failed: %v", err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	store, err := json.Marshal(recs[0].Data["archive"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`{"uid":2,"value":"version"}`, `{"uid":4,"value":2}`, `{"class_name":"BackgroundItemContainer","uid":7}`} {
+		if !strings.Contains(string(store), want) {
+			t.Errorf("store archive view lacks %s: %s", want, store)
+		}
+	}
+	item, err := json.Marshal(btmWithoutStoreRecord(t, recs)[0].Data["archive"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(item), `"top":{"root":{"uid":1}}`) {
+		t.Errorf("item archive view is not reference-only: %s", item)
 	}
 }

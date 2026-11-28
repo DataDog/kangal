@@ -400,8 +400,21 @@ type btmArchiveSummary struct {
 	Version     int64
 	ObjectCount int
 	Top         map[string]any
-	FileSHA1    string
-	FileLength  int
+	// StoreTop is the full $top view for the store record: only objects
+	// that have their own record (BackgroundItems, containers) are uid
+	// references, so root-only values stay in the output once.
+	StoreTop   map[string]any
+	FileSHA1   string
+	FileLength int
+}
+
+// storeMap is toMap with the full $top view, for the one store record.
+func (s btmArchiveSummary) storeMap() map[string]any {
+	out := s.toMap()
+	if len(s.StoreTop) > 0 {
+		out["top"] = s.StoreTop
+	}
+	return out
 }
 
 func (s btmArchiveSummary) toMap() map[string]any {
@@ -576,7 +589,8 @@ func buildBTMFileRecord(target btmLoginItemTarget, meta fileMetadata, eventTime 
 }
 
 func buildBTMLoginItemRecords(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, archive parsedBTMArchive) []types.Record {
-	records := make([]types.Record, 0, len(archive.Items)+len(archive.UnreconciledItems)+len(archive.UnreconciledContainers)+len(archive.UnresolvedRefs))
+	records := make([]types.Record, 0, 1+len(archive.Items)+len(archive.UnreconciledItems)+len(archive.UnreconciledContainers)+len(archive.UnresolvedRefs))
+	records = append(records, buildBTMFileRecord(target, meta, eventTime, eventDesc, map[string]any{"archive": archive.Summary.storeMap()}))
 	for _, item := range archive.Items {
 		records = append(records, buildBTMLoginItemRecord(target, meta, eventTime, eventDesc, item))
 	}
@@ -866,7 +880,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 	if _, hasItems := rootObj["itemsByUserIdentifier"]; modernRoot || hasItems {
 		return btmParseResult{
 			Schema: btmSchemaModern,
-			Modern: parseBTMModernStore(rootObj, objectsRaw, summary, toInt64(top["version"])),
+			Modern: parseBTMModernStore(rootObj, top, objectsRaw, summary, toInt64(top["version"])),
 		}, nil
 	}
 
@@ -887,6 +901,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 			owned[containerRef.Index] = true
 		}
 	}
+	result.Summary.StoreTop = normalizeArchiveMap(top, objectsRaw, maps.Clone(owned))
 	allItems := collectBTMItems(objectsRaw, owned)
 	seenItems := map[int]struct{}{}
 	for _, containerRef := range containerRefs {
@@ -999,7 +1014,7 @@ type modernItemRecord struct {
 	Raw                 map[string]any
 }
 
-func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchiveSummary, schemaVersion int64) parsedModernStore {
+func parseBTMModernStore(rootObj, top map[string]any, objects []any, summary btmArchiveSummary, schemaVersion int64) parsedModernStore {
 	store := parsedModernStore{Summary: summary, SchemaVersion: schemaVersion}
 
 	dict := objectMap(resolveObj(rootObj["itemsByUserIdentifier"], objects))
@@ -1023,6 +1038,7 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 			}
 		}
 	}
+	store.Summary.StoreTop = normalizeArchiveMap(top, objects, maps.Clone(owned))
 	for i := range n {
 		userUUID := archiveString(keyRefs[i].Value)
 		itemRefs := collectionMemberRefs(valRefs[i].Value, objects)
@@ -1102,7 +1118,8 @@ func parseModernItemRecord(idx int, m map[string]any, objects []any, owned map[i
 }
 
 func buildModernBTMRecords(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, store parsedModernStore, userNames map[string]string) []types.Record {
-	records := make([]types.Record, 0, len(store.Items)+len(store.Anomalies))
+	records := make([]types.Record, 0, 1+len(store.Items)+len(store.Anomalies))
+	records = append(records, buildBTMFileRecord(target, meta, eventTime, eventDesc, map[string]any{"archive": store.Summary.storeMap()}))
 	for _, item := range store.Items {
 		records = append(records, buildModernBTMRecord(target, meta, eventTime, eventDesc, store, item, userNames))
 	}
