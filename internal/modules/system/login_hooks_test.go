@@ -480,12 +480,12 @@ func TestLoginHooksTargetReadUsesOpenedSizeOnStaleLstat(t *testing.T) {
 	large := bytes.Repeat([]byte{'A'}, 256<<10+1024)
 	writeBytes(t, path, large)
 
-	content, openedSize, issues, err := readHookTarget(path, fi)
+	content, opened, issues, err := readFileNoFollowInfo(path, fi)
 	if err != nil {
-		t.Fatalf("readHookTarget(%q): %v", path, err)
+		t.Fatalf("readFileNoFollowInfo(%q): %v", path, err)
 	}
-	if openedSize != int64(len(large)) {
-		t.Fatalf("openedSize = %d, want %d", openedSize, len(large))
+	if opened.Size() != int64(len(large)) {
+		t.Fatalf("opened size = %d, want %d", opened.Size(), len(large))
 	}
 	if len(issues) == 0 {
 		t.Fatalf("integrity issues = %v, want non-empty", issues)
@@ -1492,12 +1492,12 @@ func TestLoginHooksHookTargetRejectsNonRegularAfterOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lstat %q: %v", regular, err)
 	}
-	_, _, _, err = readHookTarget(fifo, regularFI)
+	_, _, _, err = readFileNoFollowInfo(fifo, regularFI)
 	if err == nil {
-		t.Fatal("readHookTarget = nil, want error for non-regular opened file")
+		t.Fatal("readFileNoFollowInfo = nil, want error for non-regular opened file")
 	}
-	if !errors.Is(err, errHookNotRegular) {
-		t.Fatalf("error = %v, want %v", err, errHookNotRegular)
+	if !errors.Is(err, errOpenedNotRegular) {
+		t.Fatalf("error = %v, want %v", err, errOpenedNotRegular)
 	}
 }
 

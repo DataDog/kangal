@@ -1510,9 +1510,9 @@ func TestReadAtJobFileNoFollowReadsWholeFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lstat: %v", err)
 	}
-	got, issues, err := readAtJobFileNoFollow(path, fi)
+	got, issues, err := readFileNoFollow(path, fi)
 	if err != nil || len(issues) != 0 || !bytes.Equal(got, content) {
-		t.Fatalf("readAtJobFileNoFollow() = %d bytes, %v, %v, want all %d bytes", len(got), issues, err, len(content))
+		t.Fatalf("readFileNoFollow() = %d bytes, %v, %v, want all %d bytes", len(got), issues, err, len(content))
 	}
 }
 
@@ -3029,15 +3029,16 @@ func TestReadAtJobFileNoFollowRefusesFIFO(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		content, issues, err := readAtJobFileNoFollow(fifo, fi)
+		content, issues, err := readFileNoFollow(fifo, fi)
 		done <- result{content, issues, err}
 	}()
 	select {
 	case got := <-done:
 		if got.err == nil || got.content != nil || len(got.issues) == 0 {
-			t.Fatalf("readAtJobFileNoFollow(FIFO) = %q, %v, %v, want an error, no bytes and integrity issues", got.content, got.issues, got.err)
+			t.Fatalf("readFileNoFollow(FIFO) = %q, %v, %v, want an error, no bytes and integrity issues", got.content, got.issues, got.err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("readAtJobFileNoFollow blocked on a FIFO")
+		t.Fatal("readFileNoFollow blocked on a FIFO")
 	}
 }
+

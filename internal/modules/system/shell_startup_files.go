@@ -756,7 +756,7 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, t, data))
 	}
 
-	content, openIssues, readErr := readAtJobFileNoFollow(t.path, fi)
+	content, openIssues, readErr := readFileNoFollow(t.path, fi)
 	if len(openIssues) > 0 {
 		data["integrity_issues"] = openIssues
 	}
@@ -770,7 +770,7 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, t, data))
 	}
 
-	setShellStartupContent(data, content)
+	setContent(data, content)
 	if len(openIssues) == 0 {
 		// The whole content of the file that the object describes.
 		setFileObjectSHA1(data, "file", data["content_sha1"].(string))
@@ -983,16 +983,6 @@ func shellStartupDedupeKey(path string, fi os.FileInfo) string {
 		return filepath.Clean(path)
 	}
 	return canonicalPath(path)
-}
-
-// setShellStartupContent records file content faithfully: SHA1 and size always,
-// the raw text when the bytes are valid UTF-8 (the normal case for shell
-// scripts), or base64 for binary content so nothing is lost. The content is
-// captured as-is and never executed or interpreted.
-func setShellStartupContent(data map[string]any, content []byte) {
-	data["content_size"] = len(content)
-	data["content_sha1"] = sha1Sum(content)
-	setContentRaw(data, content)
 }
 
 // shellFamilyForFile reports the shell a startup file belongs to as a triage

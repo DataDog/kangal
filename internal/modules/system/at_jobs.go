@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -27,7 +26,6 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
-	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -372,7 +370,7 @@ func streamAtACL(ctx context.Context, st *collection.Status, files []string, col
 			data["read_error"] = "access control file is a symbolic link; content not read"
 			atAppendIntegrityIssues(data, []string{"symbolic_link"})
 		} else {
-			content, openIssues, err := readAtJobFileNoFollow(path, fi)
+			content, openIssues, err := readFileNoFollow(path, fi)
 			atAppendIntegrityIssues(data, openIssues)
 			if err != nil {
 				log.Debug().Err(err).Str("path", path).Msg("at_jobs: access control file content unreadable; emitting partial record")
@@ -464,7 +462,7 @@ func emitJobSpoolControlFile(ctx context.Context, st *collection.Status, path st
 		data["read_error"] = "job spool control file is a symbolic link; content not read"
 		atAppendIntegrityIssues(data, []string{"symbolic_link"})
 	} else {
-		content, openIssues, readErr := readAtJobFileNoFollow(path, fi)
+		content, openIssues, readErr := readFileNoFollow(path, fi)
 		atAppendIntegrityIssues(data, openIssues)
 		if readErr != nil {
 			data["read_error"] = readErr.Error()
@@ -569,7 +567,7 @@ func (m atJobsModule) streamAtJobs(ctx context.Context, st *collection.Status, t
 			log.Debug().Str("path", path).Str("target", meta.Symlink).Msg("at_jobs: symlink spool entry; emitting partial integrity record")
 			return nil
 		}
-		content, openIssues, err := readAtJobFileNoFollow(path, fi)
+		content, openIssues, err := readFileNoFollow(path, fi)
 		if len(openIssues) > 0 {
 			entry.IntegrityIssues = append(entry.IntegrityIssues, openIssues...)
 			entry.ExecutionEligible = false
@@ -1901,51 +1899,6 @@ func atJobSpoolDedupeKey(path string, fi os.FileInfo) string {
 	return canonicalPath(path)
 }
 
-// readAtJobFileNoFollow reads the whole regular file at path with
-// O_NOFOLLOW and O_NONBLOCK, and refuses an opened entry that is not a
-// regular file. It returns the integrity issues of the lstat and fstat
-// comparison (atOpenedFileIntegrityIssues). A read that fails after some
-// bytes returns a *partialFileReadError that keeps them.
-func readAtJobFileNoFollow(path string, lstatInfo os.FileInfo) ([]byte, []string, error) {
-	lstatSnap, ok := atFileStatSnapshotFrom(lstatInfo)
-	if !ok {
-		return nil, nil, fmt.Errorf("missing lstat metadata for %s", path)
-	}
-
-	// O_NONBLOCK: a FIFO that replaced the file after the lstat does not
-	// block the open. The fstat check below then refuses it.
-	fd, err := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", path, err)
-	}
-
-	f := os.NewFile(uintptr(fd), path)
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			log.Debug().Err(cerr).Str("path", path).Msg("at_jobs: close of job file failed")
-		}
-	}()
-
-	fstatInfo, err := f.Stat()
-	if err != nil {
-		return nil, nil, fmt.Errorf("fstat %s: %w", path, err)
-	}
-	openedSnap, ok := atFileStatSnapshotFrom(fstatInfo)
-	if !ok {
-		return nil, nil, fmt.Errorf("missing fstat metadata for %s", path)
-	}
-	openIssues := atOpenedFileIntegrityIssues(lstatSnap, openedSnap)
-	if !fstatInfo.Mode().IsRegular() {
-		return nil, openIssues, fmt.Errorf("open %s: the opened entry is not a regular file", path)
-	}
-
-	content, err := io.ReadAll(f)
-	if err != nil {
-		return nil, openIssues, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content, originalLength: fstatInfo.Size()}
-	}
-	return content, openIssues, nil
-}
-
 func atAppendIntegrityIssues(data map[string]any, issues []string) {
 	if len(issues) > 0 {
 		data["integrity_issues"] = issues
@@ -2070,7 +2023,7 @@ func streamAtOutputSpool(ctx context.Context, st *collection.Status, dirs []stri
 				data["read_error"] = "output spool entry is a symbolic link; content not read"
 				atAppendIntegrityIssues(data, []string{"symbolic_link"})
 			} else {
-				content, openIssues, readErr := readAtJobFileNoFollow(path, fi)
+				content, openIssues, readErr := readFileNoFollow(path, fi)
 				atAppendIntegrityIssues(data, openIssues)
 				if readErr != nil {
 					data["read_error"] = readErr.Error()

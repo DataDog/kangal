@@ -12,7 +12,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -20,7 +19,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -30,7 +28,6 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
-	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -582,7 +579,7 @@ func processPrefTarget(ctx context.Context, target prefTarget, state *hooksState
 // after an EPERM (collection.MacOSProtectionFor).
 var (
 	loginHooksLstat                  = os.Lstat
-	loginHooksReadFile               = readAtJobFileNoFollow
+	loginHooksReadFile               = readFileNoFollow
 	loginHooksEntryFlags             = collection.EntryFlags
 	loginHooksRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 )
@@ -591,7 +588,6 @@ var (
 	errPrefPlistSymlink = errors.New("preference plist is a symbolic link")
 	errPrefNotRegular   = errors.New("preference plist is not a regular file")
 	errPrefPlistRead    = errors.New("preference plist read failed")
-	errHookNotRegular   = errors.New("hook target is not a regular file after open")
 )
 
 func isReadIssue(err error) bool {
@@ -623,7 +619,7 @@ func readPreferencePlist(path string, fi os.FileInfo) plistReadResult {
 			err:             fmt.Errorf("preference plist %s: %w", path, errPrefNotRegular),
 		}
 	}
-	// readAtJobFileNoFollow opens with O_NOFOLLOW and O_NONBLOCK and reads
+	// readFileNoFollow opens with O_NOFOLLOW and O_NONBLOCK and reads
 	// only a regular file: a per-user preference plist is in a user-writable
 	// home.
 	content, openIssues, err := loginHooksReadFile(path, fi)
@@ -828,7 +824,7 @@ func enrichTarget(data map[string]any, hookPath string) {
 		data["target_read_error"] = "hook target is not a regular file"
 		return
 	}
-	content, openedSize, openIssues, readErr := readHookTarget(hookPath, fi)
+	content, opened, openIssues, readErr := readFileNoFollowInfo(hookPath, fi)
 	appendIntegrity(data, openIssues...)
 	if readErr != nil {
 		data["target_read_error"] = readErr.Error()
@@ -836,7 +832,7 @@ func enrichTarget(data map[string]any, hookPath string) {
 		return
 	}
 	setBytesField(data, "target_content", content)
-	data["target_content_size"] = openedSize
+	data["target_content_size"] = opened.Size()
 	if len(openIssues) == 0 {
 		// The descriptor matched the lstat, so target_sha1 is the hash of the
 		// whole file of that lstat and also goes in its file object.
@@ -844,47 +840,6 @@ func enrichTarget(data map[string]any, hookPath string) {
 		data["target_sha1"] = sha
 		setFileObjectSHA1(data, "target_file", sha)
 	}
-}
-
-// readHookTarget reads the whole hook target at path. openedSize is the
-// fstat size of the opened file.
-func readHookTarget(path string, fi os.FileInfo) (content []byte, openedSize int64, openIssues []string, err error) {
-	// O_NOFOLLOW rejects the open at the kernel level if path is a symlink between lstat and open.
-	// O_NONBLOCK guards against blocking on a FIFO substituted between lstat and open; it has no
-	// effect on regular file reads, so the flag is harmless after fstat confirms a regular file below.
-	fd, err := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, 0, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			log.Debug().Err(cerr).Str("path", path).Msg("login_hooks: close of hook target failed")
-		}
-	}()
-
-	fst, err := f.Stat()
-	if err != nil {
-		return nil, 0, nil, fmt.Errorf("fstat %s: %w", path, err)
-	}
-	if !fst.Mode().IsRegular() {
-		return nil, 0, nil, fmt.Errorf("hook target %s: %w", path, errHookNotRegular)
-	}
-	lstatSnap, ok := atFileStatSnapshotFrom(fi)
-	if !ok {
-		return nil, 0, nil, fmt.Errorf("missing lstat metadata for %s", path)
-	}
-	openedSnap, ok := atFileStatSnapshotFrom(fst)
-	if !ok {
-		return nil, 0, nil, fmt.Errorf("missing fstat metadata for %s", path)
-	}
-	openIssues = atOpenedFileIntegrityIssues(lstatSnap, openedSnap)
-	openedSize = openedSnap.Size
-	content, err = io.ReadAll(f)
-	if err != nil {
-		return nil, openedSize, openIssues, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content, originalLength: openedSize}
-	}
-	return content, openedSize, openIssues, nil
 }
 
 func emitManagedScripts(ctx context.Context, rctx hookRecord, parsed map[string]any, state *hooksState, fn func(types.Record) error) (int, error) {

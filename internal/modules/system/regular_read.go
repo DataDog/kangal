@@ -14,6 +14,7 @@ import (
 	"os"
 	"unicode/utf8"
 
+	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
 
 	"github.com/DataDog/kangal/internal/sysretry"
@@ -37,6 +38,14 @@ func setTextField(data map[string]any, field, text string) {
 		return
 	}
 	data[field+"_base64"] = base64.StdEncoding.EncodeToString([]byte(text))
+}
+
+// setContent writes content_size and content_sha1 of all of content, and the
+// content itself through setContentRaw. Kangal does not run or interpret it.
+func setContent(data map[string]any, content []byte) {
+	data["content_size"] = len(content)
+	data["content_sha1"] = sha1Sum(content)
+	setContentRaw(data, content)
 }
 
 // setContentRaw writes content to content_raw when it is valid UTF-8. When it
@@ -93,3 +102,58 @@ func readRegularFileInfo(path string) ([]byte, os.FileInfo, error) {
 	}
 	return content, info, nil
 }
+
+// readFileNoFollow reads the whole regular file at path with O_NOFOLLOW and
+// O_NONBLOCK, and refuses an opened entry that is not a regular file. It
+// returns the integrity issues of the lstat and fstat comparison
+// (atOpenedFileIntegrityIssues). A read that fails after some bytes returns a
+// *partialFileReadError that keeps them.
+func readFileNoFollow(path string, lstatInfo os.FileInfo) ([]byte, []string, error) {
+	content, _, openIssues, err := readFileNoFollowInfo(path, lstatInfo)
+	return content, openIssues, err
+}
+
+// readFileNoFollowInfo is readFileNoFollow that also returns the fstat of the
+// opened descriptor when Kangal has it.
+func readFileNoFollowInfo(path string, lstatInfo os.FileInfo) ([]byte, os.FileInfo, []string, error) {
+	lstatSnap, ok := atFileStatSnapshotFrom(lstatInfo)
+	if !ok {
+		return nil, nil, nil, fmt.Errorf("missing lstat metadata for %s", path)
+	}
+
+	// O_NONBLOCK: a FIFO that replaced the file after the lstat does not
+	// block the open. The fstat check below then refuses it.
+	fd, err := sysretry.Open(context.Background(), path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			log.Debug().Err(cerr).Str("path", path).Msg("system: close of no-follow file failed")
+		}
+	}()
+
+	fstatInfo, err := f.Stat()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("fstat %s: %w", path, err)
+	}
+	openedSnap, ok := atFileStatSnapshotFrom(fstatInfo)
+	if !ok {
+		return nil, fstatInfo, nil, fmt.Errorf("missing fstat metadata for %s", path)
+	}
+	openIssues := atOpenedFileIntegrityIssues(lstatSnap, openedSnap)
+	if !fstatInfo.Mode().IsRegular() {
+		return nil, fstatInfo, openIssues, fmt.Errorf("open %s: %w", path, errOpenedNotRegular)
+	}
+
+	content, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fstatInfo, openIssues, &partialFileReadError{cause: fmt.Errorf("read %s: %w", path, err), raw: content, originalLength: fstatInfo.Size()}
+	}
+	return content, fstatInfo, openIssues, nil
+}
+
+// errOpenedNotRegular is the error of a no-follow read whose opened entry is
+// not a regular file.
+var errOpenedNotRegular = errors.New("the opened entry is not a regular file")

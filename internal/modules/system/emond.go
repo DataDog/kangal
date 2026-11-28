@@ -298,7 +298,7 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 	}
 
-	content, openIssues, readErr := readAtJobFileNoFollow(path, fi)
+	content, openIssues, readErr := readFileNoFollow(path, fi)
 	if len(openIssues) > 0 {
 		data["integrity_issues"] = openIssues
 	}
@@ -312,7 +312,7 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 	}
 
-	setEmondContent(data, content)
+	setContent(data, content)
 	if len(openIssues) == 0 {
 		// The whole content of the file that the object describes.
 		setFileObjectSHA1(data, "file", data["content_sha1"].(string))
@@ -361,15 +361,6 @@ func emondDedupeKey(path string, fi os.FileInfo) string {
 		return filepath.Clean(path)
 	}
 	return canonicalPath(path)
-}
-
-// setEmondContent records file content faithfully: SHA1 and size always, the
-// raw text when the bytes are valid UTF-8 (rule plists are XML), or base64 for
-// binary content (binary plists) so nothing is lost.
-func setEmondContent(data map[string]any, content []byte) {
-	data["content_size"] = len(content)
-	data["content_sha1"] = sha1Sum(content)
-	setContentRaw(data, content)
 }
 
 func decodeEmondPlist(content []byte) (any, error) {
