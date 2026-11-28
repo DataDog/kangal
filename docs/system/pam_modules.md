@@ -4,7 +4,7 @@
 **Evidence type**: text policy files + Mach-O module files + code signing<br>
 **Default paths**: `/private/etc/pam.d/`, `/private/etc/pam.conf`, `/private/var/db/ManagedConfigurationFiles/com.apple.pam/etc/pam.d/`, `/private/var/db/ManagedConfigurationFiles/com.apple.pam/etc/pam.conf`, `/usr/local/etc/pam.d/`, `/usr/local/etc/pam.conf`, `/usr/share/pam.d/`, `/usr/lib/pam/`, `/usr/local/lib/pam/`<br>
 **Source code**: `internal/modules/system/pam_modules.go`<br>
-**Last updated**: 2026-11-27
+**Last updated**: 2026-11-28
 
 ## Description
 
@@ -108,7 +108,7 @@ This module adds: [`data.policy_roots_count`](#datapolicy_roots_count), [`data.a
 
 ## Data formatting
 
-- Raw bytes use flat keys: `content_base64`, `content_sha1` and `content_original_length` for a file, and `raw_line_base64`, `raw_line_sha1` and `raw_line_original_length` for a line. The text key `content` or `raw_line` is present only when the bytes are valid UTF-8. When they are not, the text fields that Kangal derives from the line (`logical_line`, `module`, `arguments`) show each bad byte as U+FFFD. The base64 key has the exact bytes.
+- Raw bytes use flat keys: `content_base64`, `content_sha1` and `content_original_length` for a file, and `raw_line_base64`, `raw_line_sha1` and `raw_line_original_length` for a line. A file read that fails after some bytes uses `content_base64`, `content_prefix_sha1`, `content_original_length` and `content_truncated`. The text key `content` or `raw_line` is present only when the bytes are valid UTF-8. When they are not, the text fields that Kangal derives from the line (`logical_line`, `module`, `arguments`) show each bad byte as U+FFFD. The base64 key has the exact bytes.
 - Kangal does not cap a file or a line. The output writer splits a record larger than 920 KiB into `evidence_chunk` records without loss. Kangal does not limit the number of rules in a file or the number of references of a module.
 - Times come only from `stat`. `file` is the [file metadata object](../output/record-schema.md#file-metadata-object): each time is `<name>_time` (UTC RFC 3339) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). The policy files and the modules have no timestamp inside them.
 - `file.mode` is the decimal `st_mode`. For example, 33060 is octal 100444: a regular file with mode 0444.
@@ -230,7 +230,13 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Policy file bytes
 
-The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and their length. These keys are on regular files only. Kangal reads each policy file whole. If the size of the file changed after the `lstat`, the keys hold all the bytes that Kangal read, and the record has [`changed_during_read`](#datachanged_during_read).
+The full text (when valid UTF-8), the full bytes in base64, their SHA-1 and their length. These keys are on regular files only. Kangal reads each policy file whole. If the size of the file changed after the `lstat`, the keys hold all the bytes that Kangal read, and the record has [`changed_during_read`](#datachanged_during_read). When a read fails after some bytes, the record has the prefix keys of the next section instead.
+
+### `data.content_prefix_sha1`, `data.content_original_length`, `data.content_truncated`
+
+**Source:** Policy file bytes and read result
+
+Included only when the read fails after some bytes. `content_base64` holds the bytes that Kangal read before the error, and `content_prefix_sha1` is their SHA-1. `content_original_length` is the file size from `fstat`. `content_truncated` is `true`. The record also has `read_error` and `evidence_partial: true`.
 
 ### `data.changed_during_read`
 

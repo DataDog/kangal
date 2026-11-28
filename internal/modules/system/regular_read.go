@@ -39,6 +39,18 @@ func setTextField(data map[string]any, field, text string) {
 	data[field+"_base64"] = base64.StdEncoding.EncodeToString([]byte(text))
 }
 
+// setContentRaw writes content to content_raw when it is valid UTF-8. When it
+// is not, it sets content_binary and writes the bytes to content_base64, so no
+// byte is lost.
+func setContentRaw(data map[string]any, content []byte) {
+	if utf8.Valid(content) {
+		data["content_raw"] = string(content)
+		return
+	}
+	data["content_binary"] = true
+	data["content_base64"] = base64.StdEncoding.EncodeToString(content)
+}
+
 // addReadFailurePrefix keeps on data the bytes of a read that failed after
 // some bytes (OUT-7): <field>_base64, <field>_prefix_sha1,
 // <field>_original_length and <field>_truncated, through

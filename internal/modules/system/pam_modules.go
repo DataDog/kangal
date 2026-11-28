@@ -74,14 +74,16 @@ type pamPolicyRoot struct {
 	style string
 }
 
-// pamModulesModule has two unexported seams for tests: the policy roots and
-// the module directories (a nil value means the production list), and
+// pamModulesModule has unexported seams for tests: the policy roots and
+// the module directories (a nil value means the production list),
 // afterLstat, which runs between the lstat and the read (or the readlink) of
-// a policy entry.
+// a policy entry, and readAt, which reads a policy file (nil means
+// safefile.ReadAllAt).
 type pamModulesModule struct {
 	roots      []pamPolicyRoot
 	moduleDirs []string
 	afterLstat func(path string)
+	readAt     func(dir *os.File, name string, baseline fs.FileInfo) ([]byte, os.FileInfo, error)
 }
 
 var _ registry.Module = pamModulesModule{}
@@ -462,7 +464,11 @@ func (r *pamRun) readPolicy(dir *os.File, name, path string, info fs.FileInfo, d
 	if r.module.afterLstat != nil {
 		r.module.afterLstat(path)
 	}
-	raw, _, err := safefile.ReadAllAt(dir, name, info)
+	readAt := safefile.ReadAllAt
+	if r.module.readAt != nil {
+		readAt = r.module.readAt
+	}
+	raw, opened, err := readAt(dir, name, info)
 	switch {
 	case err == nil:
 		addPamBytes(data, "content", raw)
@@ -474,9 +480,11 @@ func (r *pamRun) readPolicy(dir *os.File, name, path string, info fs.FileInfo, d
 		if errors.Is(err, safefile.ErrFileChanged) {
 			data["integrity_issues"] = []string{err.Error()}
 		}
-		if len(raw) > 0 {
-			addPamBytes(data, "content", raw)
+		size := info.Size()
+		if opened != nil {
+			size = opened.Size()
 		}
+		addReadFailurePrefix(data, "content", &partialFileReadError{cause: err, raw: raw, originalLength: size})
 		r.readFailure(data, path, err)
 		return raw, len(raw) > 0
 	}

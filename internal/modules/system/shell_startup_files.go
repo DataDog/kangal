@@ -7,7 +7,6 @@ package system
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -994,12 +992,7 @@ func shellStartupDedupeKey(path string, fi os.FileInfo) string {
 func setShellStartupContent(data map[string]any, content []byte) {
 	data["content_size"] = len(content)
 	data["content_sha1"] = sha1Sum(content)
-	if utf8.Valid(content) {
-		data["content_raw"] = string(content)
-		return
-	}
-	data["content_binary"] = true
-	data["content_base64"] = base64.StdEncoding.EncodeToString(content)
+	setContentRaw(data, content)
 }
 
 // shellFamilyForFile reports the shell a startup file belongs to as a triage

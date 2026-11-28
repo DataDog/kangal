@@ -512,10 +512,10 @@ func btmStoreFailure(target btmLoginItemTarget, stage string, err error, meta *f
 }
 
 func buildBTMLoginItemsErrorRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, parseErr error, raw []byte) types.Record {
-	fields := map[string]any{"parse_error": parseErr.Error()}
-	if len(raw) > 0 {
-		fields["raw_btm_sha1"] = sha1Sum(raw)
-		fields["raw_btm_base64"] = base64.StdEncoding.EncodeToString(raw)
+	fields := map[string]any{
+		"parse_error":    parseErr.Error(),
+		"raw_btm_sha1":   sha1Sum(raw),
+		"raw_btm_base64": base64.StdEncoding.EncodeToString(raw),
 	}
 	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
 }

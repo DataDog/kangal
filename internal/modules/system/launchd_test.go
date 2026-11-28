@@ -1832,3 +1832,33 @@ func TestLaunchItemsKeepDirectoryOrderWithWorkers(t *testing.T) {
 	}
 	work.assertOrder(t, paths, want)
 }
+
+// An empty plist decodes as an empty dictionary: the record has no
+// plist_error and is not partial. No evidence is lost.
+func TestLaunchItemsEmptyPlistNotPartial(t *testing.T) {
+	agents := t.TempDir()
+	emptyPath := filepath.Join(agents, "com.example.empty.plist")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setLaunchdFixture(t, []string{agents}, nil, nil, nil)
+
+	recs, status, err := collectLaunchd(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	want := map[string]any{"items_emitted": 1, "plist_errors": 0, "plist_unparsed_count": 0, "partial": false}
+	for key, value := range want {
+		if status.Data[key] != value {
+			t.Errorf("status %s = %#v, want %#v", key, status.Data[key], value)
+		}
+	}
+	if len(recs) != 1 || recs[0].SourcePath != emptyPath {
+		t.Fatalf("records = %v, want one record of %s", recs, emptyPath)
+	}
+	for _, key := range []string{"plist_error", "evidence_partial"} {
+		if _, ok := recs[0].Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, recs[0].Data[key])
+		}
+	}
+}

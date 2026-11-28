@@ -25,6 +25,7 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/collection/statustest"
+	"github.com/DataDog/kangal/internal/safefile"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -767,6 +768,46 @@ func TestPamModulesFileReplacedBetweenLstatAndRead(t *testing.T) {
 	}
 	if len(res.rules) != 0 {
 		t.Errorf("rules = %d, want 0: the replaced file must not be parsed", len(res.rules))
+	}
+	pamWantStatus(t, res.status, map[string]any{"policy_read_errors": 1, "partial": true, "evidence_partial_emitted": 1})
+}
+
+// A read that fails after some bytes keeps them in the read-failure prefix
+// fields: content_base64, content_prefix_sha1, content_original_length (the
+// fstat size) and content_truncated. There is no whole-file content_sha1.
+func TestPamModulesReadFailureKeepsPrefix(t *testing.T) {
+	f := newPamFixture(t)
+	content := "auth required pam_a.so\n"
+	f.policyFile("svc", content)
+	f.module.readAt = func(dir *os.File, name string, baseline fs.FileInfo) ([]byte, os.FileInfo, error) {
+		raw, opened, err := safefile.ReadAllAt(dir, name, baseline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw[:5], opened, errors.New("input/output error")
+	}
+	res := f.collect()
+	d := res.file(t, "svc").Data
+	prefix := []byte(content[:5])
+	want := map[string]any{
+		"content_base64":          base64.StdEncoding.EncodeToString(prefix),
+		"content_prefix_sha1":     pamTestSum(prefix),
+		"content_original_length": int64(len(content)),
+		"content_truncated":       true,
+		"evidence_partial":        true,
+	}
+	for key, value := range want {
+		if d[key] != value {
+			t.Errorf("%s = %#v, want %#v", key, d[key], value)
+		}
+	}
+	for _, key := range []string{"content", "content_sha1"} {
+		if _, ok := d[key]; ok {
+			t.Errorf("%s = %v, want absent", key, d[key])
+		}
+	}
+	if d["read_error"] != "input/output error" {
+		t.Errorf("read_error = %v", d["read_error"])
 	}
 	pamWantStatus(t, res.status, map[string]any{"policy_read_errors": 1, "partial": true, "evidence_partial_emitted": 1})
 }

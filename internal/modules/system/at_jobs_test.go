@@ -2437,6 +2437,64 @@ func TestAtJobsOutputSpoolLargeContentKeptWhole(t *testing.T) {
 	}
 }
 
+// Non-UTF-8 job and output spool content uses the emond names:
+// content_binary and content_base64, with no content_raw.
+func TestAtJobsNonUTF8ContentUsesContentBase64(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	spoolDir := filepath.Join(dir, "spool")
+	jobBody := append(readFixture(t, "a0001a019bdcd2"), 0xff, 0xfe, '\n')
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), jobBody)
+	spoolBody := []byte("out\xff\xfe")
+	writeBytes(t, filepath.Join(spoolDir, "a0002a019bdcd2"), spoolBody)
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	want := map[string][]byte{
+		string(atKindJob):           jobBody,
+		string(atSourceOutputSpool): spoolBody,
+	}
+	seen := map[string]bool{}
+	for _, rec := range recs {
+		key, _ := rec.Data["record_kind"].(string)
+		if key != atKindJob {
+			key, _ = rec.Data["source_type"].(string)
+		}
+		body, ok := want[key]
+		if !ok {
+			continue
+		}
+		seen[key] = true
+		if rec.Data["content_base64"] != base64.StdEncoding.EncodeToString(body) {
+			t.Errorf("%s content_base64 = %v, want all bytes", key, rec.Data["content_base64"])
+		}
+		if rec.Data["content_binary"] != true {
+			t.Errorf("%s content_binary = %v, want true", key, rec.Data["content_binary"])
+		}
+		for _, absent := range []string{"content_raw", "content_raw_base64", "content_truncated", "evidence_partial"} {
+			if _, ok := rec.Data[absent]; ok {
+				t.Errorf("%s %s = %v, want absent", key, absent, rec.Data[absent])
+			}
+		}
+		if rec.Data["sha1"] != sha1Sum(body) {
+			t.Errorf("%s sha1 = %v, want SHA-1 of all bytes", key, rec.Data["sha1"])
+		}
+	}
+	for key := range want {
+		if !seen[key] {
+			t.Errorf("missing %s record", key)
+		}
+	}
+}
+
 func TestParseAtJobBodyMultilineExport(t *testing.T) {
 	body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
 		`export VAR=alpha"` + "\n" +

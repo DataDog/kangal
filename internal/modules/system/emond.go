@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	"howett.net/plist"
@@ -370,12 +369,7 @@ func emondDedupeKey(path string, fi os.FileInfo) string {
 func setEmondContent(data map[string]any, content []byte) {
 	data["content_size"] = len(content)
 	data["content_sha1"] = sha1Sum(content)
-	if utf8.Valid(content) {
-		data["content_raw"] = string(content)
-		return
-	}
-	data["content_binary"] = true
-	data["content_base64"] = base64.StdEncoding.EncodeToString(content)
+	setContentRaw(data, content)
 }
 
 func decodeEmondPlist(content []byte) (any, error) {

@@ -4,7 +4,7 @@
 **Evidence type**: at job spool + output spool + at.allow/deny + `atq` + `com.apple.atrun` launchd state<br>
 **Default paths**: `/private/var/at/jobs`, `/var/at/jobs`, `/usr/lib/cron/jobs`, `/private/var/at/spool`, `/var/at/spool`, `/usr/lib/cron/spool`, `/private/var/at/at.deny`, `/usr/lib/cron/at.allow`, `/usr/lib/cron/at.deny`<br>
 **Source code**: `internal/modules/system/at_jobs.go`<br>
-**Last updated**: 2026-11-27
+**Last updated**: 2026-11-28
 
 ## Description
 
@@ -144,11 +144,11 @@ Spool control basename: `.SEQ` or `.lockfile`. These are control artifacts, not 
 
 Access-control usernames parsed from full newline-terminated entries. Null when no accepted users exist.
 
-### `data.content_raw`, `data.content_raw_base64`
+### `data.content_raw`, `data.content_binary`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-All content, read with no error. `content_raw` holds valid UTF-8 text. `content_raw_base64` holds the bytes in base64 when they are not valid UTF-8. Not included on read error.
+All content, read with no error. `content_raw` holds valid UTF-8 text. When the bytes are not valid UTF-8, `content_base64` holds them in base64 and `content_binary` is `true`. Not included on read error.
 
 ### `data.sha1`
 
@@ -166,7 +166,7 @@ Read failure, link refusal, or integrity failure. Content fields are included on
 
 **Source:** Job, control, or output spool artifact
 
-The bytes that Kangal read before a read error, in base64. Included only when the read fails after some bytes.
+All content in base64 when the bytes are not valid UTF-8 (`content_binary: true`). On a read that fails after some bytes, the bytes that Kangal read before the error (`content_truncated: true`).
 
 ### `data.content_prefix_sha1`, `data.content_original_length`, `data.content_truncated`
 

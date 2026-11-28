@@ -1645,3 +1645,32 @@ func TestArchiveObjectFieldsOwnedObjectsAreReferences(t *testing.T) {
 		t.Errorf("top = %v, want uid references only", top)
 	}
 }
+
+// An empty store does not decode, but the record keeps all of its zero
+// bytes: stores_unparsed_count, not partial (R4).
+func TestBTMLoginItemsEmptyStoreNotPartial(t *testing.T) {
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 parse-error record, got %d", len(recs))
+	}
+	data := recs[0].Data
+	if data["parse_error"] == nil || data["raw_btm_base64"] != "" || data["raw_btm_sha1"] != sha1Sum(nil) {
+		t.Errorf("record = %v, want parse_error and the empty raw store", data)
+	}
+	if _, ok := data["evidence_partial"]; ok {
+		t.Errorf("evidence_partial = %v, want absent", data["evidence_partial"])
+	}
+}

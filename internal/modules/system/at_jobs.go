@@ -276,7 +276,6 @@ type atFilename struct {
 
 // atBody captures structured fields from the at-generated shell wrapper.
 type atBody struct {
-	ContentRaw  string
 	UID         string
 	GID         string
 	MailTo      string
@@ -382,7 +381,7 @@ func streamAtACL(ctx context.Context, st *collection.Status, files []string, col
 				addReadFailurePrefix(data, "content", err)
 				atAddReadError(st, path, err)
 			} else {
-				setTextField(data, "content_raw", string(content))
+				setContentRaw(data, content)
 				data["sha1"] = sha1Sum(content)
 				if len(openIssues) == 0 {
 					setFileObjectSHA1(data, "file", data["sha1"].(string))
@@ -473,7 +472,7 @@ func emitJobSpoolControlFile(ctx context.Context, st *collection.Status, path st
 			addReadFailurePrefix(data, "content", readErr)
 			atAddReadError(st, path, readErr)
 		} else {
-			setTextField(data, "content_raw", string(content))
+			setContentRaw(data, content)
 			data["sha1"] = sha1Sum(content)
 			if len(openIssues) == 0 {
 				setFileObjectSHA1(data, "file", data["sha1"].(string))
@@ -884,9 +883,7 @@ func parseAtJobBodyPreambleLine(out *atBody, trimmed string) bool {
 }
 
 func parseAtJobBody(content []byte) atBody {
-	out := atBody{
-		ContentRaw: string(content),
-	}
+	var out atBody
 	var commands []string
 	phase := atBodyPhasePreamble
 	sawCdBlock := false
@@ -1575,7 +1572,7 @@ func buildAtJobRecord(entry *atFileEntry, daemon *atDaemonStatus, collectedAt ti
 			addReadFailurePrefix(data, "content", entry.readErr)
 		}
 	} else {
-		setTextField(data, "content_raw", entry.Body.ContentRaw)
+		setContentRaw(data, entry.Content)
 		data["sha1"] = sha1Sum(entry.Content)
 		if entry.ContentMatchesStat {
 			setFileObjectSHA1(data, "file", data["sha1"].(string))
@@ -2081,7 +2078,7 @@ func streamAtOutputSpool(ctx context.Context, st *collection.Status, dirs []stri
 					addReadFailurePrefix(data, "content", readErr)
 					atAddReadError(st, path, readErr)
 				} else {
-					setTextField(data, "content_raw", string(content))
+					setContentRaw(data, content)
 					data["sha1"] = sha1Sum(content)
 					if len(openIssues) == 0 {
 						setFileObjectSHA1(data, "file", data["sha1"].(string))

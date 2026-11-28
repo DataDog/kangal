@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-27
+**Last updated**: 2026-11-28
 
 ## Description
 
@@ -150,7 +150,7 @@ Derived: `item`, `container`, `file`, `unresolved_reference`, `collection_error`
 
 **file conditions**
 
-Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no `file` record. A store that Kangal does not read by design has a `file` record with `read_error`.
+Kangal includes all raw bytes with each decode failure, also for a 0-byte store. A read failure has no `file` record. A store that Kangal does not read by design has a `file` record with `read_error`.
 
 **unresolved_reference conditions**
 
@@ -709,7 +709,7 @@ The bytes that Kangal read before the read error, in base64. Kangal does not dec
 
 **Source:** BTM archive or Kangal derivation
 
-SHA-1 of non-empty bytes from a failed decode. Otherwise Kangal does not include this field.
+SHA-1 of all bytes of a store that does not decode, also when it has 0 bytes. Otherwise Kangal does not include this field.
 
 ### `data.raw_btm_base64`
 

@@ -1861,3 +1861,23 @@ func TestDyldEnvironmentNaNEnvironmentEncodes(t *testing.T) {
 		t.Errorf("environment_variables = %v, want WEIGHT as NaN text", env)
 	}
 }
+
+// An empty plist decodes as an empty dictionary: no plist_error record, and
+// the status is not partial. No evidence is lost.
+func TestDyldEnvironmentEmptyPlistNotPartial(t *testing.T) {
+	root, overrides := prepareDyldEnvironmentTest(t)
+	plistPath := filepath.Join(root, "empty.plist")
+	if err := os.WriteFile(plistPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overrides.launchdPlists = []string{plistPath}
+
+	recs := collectDyldEnvironment(t, overrides)
+	status := dyldStatusRecord(t, recs)
+	if status.Data["plist_unparsed_count"] != 0 || status.Data["plist_read_errors"] != 0 || status.Data["partial"] != false {
+		t.Fatalf("status = %v, want no unparsed or failed plist and partial false", status.Data)
+	}
+	if fileErrors := dyldRecordData(recs, "plist_error"); len(fileErrors) != 0 {
+		t.Fatalf("plist_error records = %v, want none", fileErrors)
+	}
+}
