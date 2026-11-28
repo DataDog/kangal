@@ -1725,10 +1725,6 @@ func cronExecError(err error) error {
 	return err
 }
 
-// cronCommandWaitDelay bounds the wait for the crontab command's pipes after
-// it is killed (BOUNDS).
-const cronCommandWaitDelay = 5 * time.Second
-
 // newCrontabCommand builds the crontab command from its fixed system path, so
 // it is found when PATH is empty or lacks /usr/bin (env -i, minimal wrappers).
 func newCrontabCommand(ctx context.Context, args []string) *exec.Cmd {
@@ -1751,7 +1747,7 @@ func defaultCrontabRunner(ctx context.Context, username string) (cronCommandRun,
 	defer cancel()
 
 	cmd := crontabCommand(callCtx, args)
-	cmd.WaitDelay = cronCommandWaitDelay
+	cmd.WaitDelay = commandWaitDelay
 	// Capture stderr in full: Output keeps only part of a large stderr.
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf

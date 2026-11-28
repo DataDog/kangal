@@ -637,7 +637,9 @@ var (
 		}
 	}
 	launchctlCommand = func(ctx context.Context, args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, launchctlPath, args...)
+		cmd := exec.CommandContext(ctx, launchctlPath, args...)
+		cmd.WaitDelay = commandWaitDelay
+		return cmd
 	}
 )
 
