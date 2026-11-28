@@ -301,3 +301,41 @@ func TestPlistErrorStopsOnCallbackFailure(t *testing.T) {
 		t.Fatal("cancelled callback was called")
 	}
 }
+
+// A plist read that fails after some bytes is a plist_error record with the
+// prefix, evidence_partial, plist_read_errors, a read issue and a partial run
+// (R2).
+func TestPlistErrorPartialReadSetsPartial(t *testing.T) {
+	prefix := []byte("<?xml")
+	readErr := &partialFileReadError{cause: errors.New("read fixture.plist: input/output error"), raw: prefix, originalLength: 100}
+	var recs []types.Record
+	st := collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(record types.Record) error {
+		recs = append(recs, record)
+		return nil
+	})
+	walk := dyldEnvironmentWalk{stats: &dyldEnvironmentStats{}, st: st}
+	if err := walk.reportPlistError(t.Context(), "fixture.plist", readErr, nil, fileMetadata{}, userHome{}); err != nil {
+		t.Fatal(err)
+	}
+	walk.addStatus()
+	if err := st.Finish(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want the plist_error and the status", len(recs))
+	}
+	evidence, status := recs[0], recs[1]
+	if evidence.Data["record_kind"] != "plist_error" || evidence.Data["error"] != "plist read failed: "+readErr.Error() {
+		t.Errorf("plist_error = kind %v error %q, want the read failure", evidence.Data["record_kind"], evidence.Data["error"])
+	}
+	if evidence.Data["raw_base64"] != base64.StdEncoding.EncodeToString(prefix) || evidence.Data["raw_truncated"] != true || evidence.Data["evidence_partial"] != true {
+		t.Errorf("plist_error = %v, want the prefix and evidence_partial", evidence.Data)
+	}
+	if status.Data["plist_read_errors"] != 1 || status.Data["plist_unparsed_count"] != 0 || status.Data["partial"] != true {
+		t.Errorf("status plist_read_errors/plist_unparsed_count/partial = %v/%v/%v, want 1/0/true", status.Data["plist_read_errors"], status.Data["plist_unparsed_count"], status.Data["partial"])
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "read" || issues[0]["path"] != "fixture.plist" {
+		t.Errorf("source_issues = %v, want one read issue for fixture.plist", status.Data["source_issues"])
+	}
+}

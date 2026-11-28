@@ -2213,6 +2213,9 @@ func TestTCCStagingLargeComponent(t *testing.T) {
 	if got := acq.StagedFiles["wal_original_length"]; got != int64(size) {
 		t.Errorf("staged wal_original_length = %v, want all %d bytes", got, size)
 	}
+	if got, want := acq.StagedFiles["wal_sha1"], sha1Sum(make([]byte, size)); got != want {
+		t.Errorf("staged wal_sha1 = %v, want %s, the SHA-1 of all bytes", got, want)
+	}
 }
 
 // Every table is read; rows outside the grant tables are emitted verbatim as
@@ -2725,6 +2728,9 @@ func TestTCCLargeComputedCellReads(t *testing.T) {
 	big, _ := rows[0].Data["columns"].(map[string]any)["big"].(map[string]any)
 	if big["length"] != size {
 		t.Errorf("big length = %v, want %d", big["length"], size)
+	}
+	if sum := sha256.Sum256(make([]byte, size)); big["sha256"] != hex.EncodeToString(sum[:]) {
+		t.Errorf("big sha256 = %v, want %x, the SHA-256 of all bytes", big["sha256"], sum)
 	}
 }
 

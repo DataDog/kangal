@@ -3042,3 +3042,32 @@ func TestReadAtJobFileNoFollowRefusesFIFO(t *testing.T) {
 	}
 }
 
+// Command output that is not valid UTF-8 goes to the _base64 field with
+// every byte: at -c output and atq output.
+func TestAtCommandOutputNonUTF8KeepsExactBase64(t *testing.T) {
+	const raw = "echo hi\xff\xfe\n"
+	want := base64.StdEncoding.EncodeToString([]byte(raw))
+
+	m := newAtJobsModule()
+	m.atcRunner = func(context.Context, string) (string, string, error) {
+		return raw, "at -c 1", nil
+	}
+	st := collection.NewStatus(collection.StatusEnvelope{Module: atModuleName, Category: atCategory}, func(types.Record) error { return nil })
+	rec := types.Record{Data: map[string]any{}}
+	m.enrichWithAtC(t.Context(), st, &rec, "1", 1, false, true)
+	if rec.Data["at_c_output_base64"] != want {
+		t.Errorf("at_c_output_base64 = %#v, want %q", rec.Data["at_c_output_base64"], want)
+	}
+	if _, ok := rec.Data["at_c_output"]; ok {
+		t.Errorf("at_c_output = %#v, want absent", rec.Data["at_c_output"])
+	}
+
+	data := map[string]any{}
+	addAtqCommandStatusFields(data, false, &atqResult{Attempted: true, Raw: raw})
+	if data["atq_output_raw_base64"] != want {
+		t.Errorf("atq_output_raw_base64 = %#v, want %q", data["atq_output_raw_base64"], want)
+	}
+	if _, ok := data["atq_output_raw"]; ok {
+		t.Errorf("atq_output_raw = %#v, want absent", data["atq_output_raw"])
+	}
+}

@@ -1938,3 +1938,27 @@ func TestLoginHooksLargeProfilesStderrKeptWhole(t *testing.T) {
 		t.Fatalf("profiles_command_stderr = %d bytes, want all %d bytes", len(fmt.Sprint(out.Data["profiles_command_stderr"])), len(strings.TrimSpace(stderr)))
 	}
 }
+
+// profiles stdout and stderr that are not valid UTF-8 go to the _base64
+// fields with every byte. trimValidText trims only valid UTF-8 text, so the
+// white space around invalid bytes stays.
+func TestLoginHooksProfilesNonUTF8KeepsExactBase64(t *testing.T) {
+	const stdout = " <plist>\xff\xfe</plist>\n"
+	const stderr = "\tprofiles: bad \xff\xfe\n"
+	if got := trimValidText(stdout); got != stdout {
+		t.Fatalf("trimValidText(invalid) = %q, want %q", got, stdout)
+	}
+	if got := trimValidText("  ok \n"); got != "ok" {
+		t.Fatalf("trimValidText(valid) = %q, want %q", got, "ok")
+	}
+	data := map[string]any{}
+	addProfilesStatus(data, false, profilesCommandResult{Attempted: true, Stdout: stdout, Stderr: stderr})
+	for field, raw := range map[string]string{"profiles_output_raw": stdout, "profiles_command_stderr": stderr} {
+		if want := base64.StdEncoding.EncodeToString([]byte(raw)); data[field+"_base64"] != want {
+			t.Errorf("%s_base64 = %#v, want %q", field, data[field+"_base64"], want)
+		}
+		if _, ok := data[field]; ok {
+			t.Errorf("%s = %#v, want absent", field, data[field])
+		}
+	}
+}

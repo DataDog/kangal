@@ -1862,3 +1862,48 @@ func TestLaunchItemsEmptyPlistNotPartial(t *testing.T) {
 		}
 	}
 }
+
+// A launch item plist whose read fails with no bytes lost its evidence: the
+// record has evidence_partial, and the status gets plist_errors, a plist
+// issue and partial (R2).
+func TestLaunchItemsPlistReadWithoutBytesSetsPartial(t *testing.T) {
+	agents := t.TempDir()
+	path := filepath.Join(agents, "com.example.gone.plist")
+	if err := os.WriteFile(path, []byte(`<plist version="1.0"><dict/></plist>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setLaunchdFixture(t, []string{agents}, nil, nil, nil)
+	oldCommand := launchctlCommand
+	launchctlCommand = func(ctx context.Context, _ ...string) *exec.Cmd { return exec.CommandContext(ctx, "/usr/bin/true") }
+	t.Cleanup(func() { launchctlCommand = oldCommand })
+	// After the lstat, a directory replaces the plist, so the read gets no
+	// bytes.
+	launchdAfterLstat = func(p string) {
+		if err := os.Remove(p); err != nil {
+			t.Errorf("remove plist: %v", err)
+		}
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Errorf("replace plist: %v", err)
+		}
+	}
+	t.Cleanup(func() { launchdAfterLstat = nil })
+
+	recs, err := collectSystemTestModule(t.Context(), launchdModule{}, newSystemTestEnrichmentHandles())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want the item and the status", len(recs))
+	}
+	item, status := recs[0], recs[1]
+	if item.Data["evidence_partial"] != true || item.Data["plist_error"] == nil || item.Data["plist_raw_base64"] != nil {
+		t.Errorf("item = %v, want evidence_partial, plist_error and no bytes", item.Data)
+	}
+	if status.Data["plist_errors"] != 1 || status.Data["plist_unparsed_count"] != 0 || status.Data["partial"] != true {
+		t.Errorf("status plist_errors/plist_unparsed_count/partial = %v/%v/%v, want 1/0/true", status.Data["plist_errors"], status.Data["plist_unparsed_count"], status.Data["partial"])
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "plist" || issues[0]["path"] != path {
+		t.Errorf("source_issues = %v, want one plist issue for %s", status.Data["source_issues"], path)
+	}
+}
