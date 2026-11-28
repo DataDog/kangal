@@ -1548,6 +1548,18 @@ func TestLoginHooksManagedScriptWrongFiledataType(t *testing.T) {
 	if script.Data["filedata_type_issue"] == nil {
 		t.Fatal("expected filedata_type_issue")
 	}
+	// The record keeps the non-byte filedata, so nothing is lost: no item
+	// failure, no evidence_partial and no partial run.
+	if other, _ := script.Data["item_other_keys"].(map[string]any); other["filedata"] != "not-bytes" {
+		t.Errorf("item_other_keys = %#v, want the non-byte filedata", script.Data["item_other_keys"])
+	}
+	if _, ok := script.Data["evidence_partial"]; ok {
+		t.Errorf("evidence_partial = %v, want absent", script.Data["evidence_partial"])
+	}
+	status := firstRecordByKind(t, recs, kindStatus)
+	if status.Data["partial"] != false || status.Data["item_errors"] != 0 {
+		t.Errorf("status partial/item_errors = %v/%v, want false/0", status.Data["partial"], status.Data["item_errors"])
+	}
 }
 
 func TestLoginHooksProfilesRunnerErrorCaptured(t *testing.T) {
@@ -1787,9 +1799,10 @@ func itemFailed(data map[string]any) bool {
 	return ok
 }
 
-// D7: a failure key nested inside a decoded container (a filedata of the
-// wrong type inside the payload) is a surfaced item failure. Large filedata
-// is kept whole and is not a failure.
+// D7: a failure key nested inside a decoded container (a script array of
+// the wrong shape inside the payload) is a surfaced item failure. Large
+// filedata is kept whole, and a non-byte filedata stays, so neither is a
+// failure.
 func TestItemFailedNestedPayloadFailure(t *testing.T) {
 	large := bytes.Repeat([]byte{'Z'}, 256<<10+1)
 	payload := map[string]any{
@@ -1800,10 +1813,13 @@ func TestItemFailedNestedPayloadFailure(t *testing.T) {
 	if rec := payloadProfileRecord(payload, mcxScriptsDomain, "root", &hooksState{}); itemFailed(rec.Data) {
 		t.Error("profile payload with large loginscripts filedata = failure, want no failure")
 	}
-	if !itemFailed(map[string]any{"payload": map[string]any{"loginscripts": []any{map[string]any{"filedata_type_issue": "x"}}}}) {
-		t.Error("nested filedata_type_issue = not a failure, want failure")
+	if !itemFailed(map[string]any{"payload": map[string]any{"loginscripts": map[string]any{"scripts_parse_error": "x"}}}) {
+		t.Error("nested scripts_parse_error = not a failure, want failure")
 	}
-	if itemFailed(map[string]any{"other": map[string]any{"plist": map[string]any{"filedata_type_issue": "x"}}}) {
+	if itemFailed(map[string]any{"payload": map[string]any{"loginscripts": []any{map[string]any{"filedata": "x", "filedata_type_issue": "x"}}}}) {
+		t.Error("nested filedata_type_issue = failure, want no failure")
+	}
+	if itemFailed(map[string]any{"other": map[string]any{"plist": map[string]any{"scripts_parse_error": "x"}}}) {
 		t.Error("plist-shaped key outside the known containers = failure, want no failure")
 	}
 }
@@ -1811,7 +1827,6 @@ func TestItemFailedNestedPayloadFailure(t *testing.T) {
 // These payload item failures reach Stream and set partial.
 func TestLoginHooksProfilePayloadItemFailureSetsPartial(t *testing.T) {
 	for name, scripts := range map[string]any{
-		"filedata type issue": []any{map[string]any{"filename": "x.sh", "filedata": "not-bytes"}},
 		"scripts parse error": "not-an-array",
 	} {
 		t.Run(name, func(t *testing.T) {

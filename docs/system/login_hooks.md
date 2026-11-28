@@ -76,7 +76,7 @@ This module adds:
 - `hooks_emitted`: classic `LoginHook` and `LogoutHook` records.
 - `managed_scripts_emitted`: `loginscripts` and `logoutscripts` entry records, malformed entries included.
 - `profile_payloads_emitted`: `com.apple.loginwindow` and `com.apple.mcxloginscripts` payloads from `profiles` stdout.
-- `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts. Each of these records has `evidence_partial: true` and one issue in `source_issues`.
+- `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `target_read_error`, `stat_error` or `scripts_parse_error`. A `filedata_type_issue` is not an item failure, because the record keeps the non-byte `filedata`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts. Each of these records has `evidence_partial: true` and one issue in `source_issues`.
 - `plist_unparsed_count`: `file` records with `plist_error`. The record keeps all of the plist bytes, so this count does not set `partial`.
 - `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: from [home discovery](../output/coverage.md#home-discovery).
@@ -85,7 +85,7 @@ This module adds:
 `source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
 
 - `stderr`: the `profiles` command succeeded and wrote to stderr. This kind does not set `partial`.
-- One kind for each item failure: `read`, `target_read`, `stat`, `scripts_parse` or `filedata_type`. The kind is the failure field without `_error` or `_issue`. `path` is the record `source_path`.
+- One kind for each item failure: `read`, `target_read`, `stat` or `scripts_parse`. The kind is the failure field without `_error`. `path` is the record `source_path`.
 
 ## Data formatting
 
@@ -535,7 +535,7 @@ Dictionary script entries in `data.plist`, `data.extracted`, and `data.payload` 
 The values can be string, number, boolean, null, array, or object. Kangal replaces byte `filedata` with these fields in that same script object:
 
 `filedata_size`, `filedata_sha1`, and `filedata_base64` occur together, including for an empty byte value.
-A non-byte `filedata` stays, and `filedata_type_issue` is added. Other source values keep their source types.
+A non-byte `filedata` stays, and `filedata_type_issue` is added. Other values that JSON can carry keep their source types. Values that JSON cannot carry become text stand-ins (see `data.plist_values`).
 
 ### `data.payload_walk_path`
 

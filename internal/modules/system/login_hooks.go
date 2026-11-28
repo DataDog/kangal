@@ -214,8 +214,9 @@ type hooksState struct {
 // acquisition error or a value of an unexpected shape (D7). Below the top
 // level it walks only the Kangal-built decoded containers (plist, extracted,
 // payload), including their arrays, for example
-// payload.loginscripts[i].filedata_type_issue. A plist_error is not a
-// failure, because the record keeps the plist bytes (R4).
+// payload.loginscripts.scripts_parse_error. A plist_error and a
+// filedata_type_issue are not failures, because the record keeps the plist
+// bytes and the non-byte filedata (R4).
 func itemFailure(data map[string]any) (key string, value any, ok bool) {
 	for _, k := range slices.Sorted(maps.Keys(data)) {
 		v := data[k]
@@ -233,7 +234,7 @@ func itemFailure(data map[string]any) (key string, value any, ok bool) {
 
 func failureKey(k string) bool {
 	switch k {
-	case "read_error", "target_read_error", "stat_error", "scripts_parse_error", "filedata_type_issue":
+	case "read_error", "target_read_error", "stat_error", "scripts_parse_error":
 		return true
 	}
 	return false
