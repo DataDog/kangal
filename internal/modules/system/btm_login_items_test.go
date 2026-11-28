@@ -1718,7 +1718,67 @@ func TestBTMLoginItemsStoreRecordKeepsRootValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, ok := recs[0].Data["code_signing"]; ok {
+		t.Errorf("store record has code_signing: %#v", recs[0].Data["code_signing"])
+	}
 	if !strings.Contains(string(item), `"top":{"root":{"uid":1}}`) {
 		t.Errorf("item archive view is not reference-only: %s", item)
+	}
+}
+
+// The modern store record keeps root values, such as $top.version, and shows
+// an owned item record as a uid reference, because the item has its own
+// record.
+func TestBTMModernStoreRecordKeepsRootValues(t *testing.T) {
+	dir := t.TempDir()
+	const userUUID = "00000000-0000-4000-8000-000000000105"
+	if err := writeFixtureModernBTM(dir, userUUID, 3, 2); err != nil {
+		t.Fatalf("writeFixtureModernBTM failed: %v", err)
+	}
+	setBTMSystemStoreFixtures(t, dir)
+	origResolver := btmUserNameResolver
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{userUUID: "alice"}, nil
+	}
+	t.Cleanup(func() { btmUserNameResolver = origResolver })
+
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	btmWithoutStoreRecord(t, recs)
+	store, err := json.Marshal(recs[0].Data["archive"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"version":16`, `"NS.objects":[{"class_name":"ItemRecord","uid":5}]`, userUUID} {
+		if !strings.Contains(string(store), want) {
+			t.Errorf("store archive view lacks %s: %s", want, store)
+		}
+	}
+	if strings.Contains(string(store), "TestModernHelper") {
+		t.Errorf("store archive view expands the owned item record: %s", store)
+	}
+}
+
+// The store file record names the .btm plist, not a login item. It has no
+// code-signing target, so Kangal does not hash or inspect it.
+func TestEnrichBTMLoginItemSigningSkipsStoreRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "BackgroundItems-v16.btm")
+	if err := os.WriteFile(path, []byte("store"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handles := newSystemTestEnrichmentHandles()
+	record := types.Record{Data: map[string]any{"record_kind": btmLoginItemKindFile, "path": path}}
+
+	if err := enrichBTMLoginItemSigning(t.Context(), &record, handles.SHA1, handles.CodeSign, handles.Bundle); err != nil {
+		t.Fatalf("enrich signing: %v", err)
+	}
+	sha1Handle := handles.SHA1.(*systemTestSHA1Handle)
+	if len(sha1Handle.ObserveCalls) != 0 || len(handles.CodeSign.FileCalls) != 0 || len(handles.CodeSign.BundleCalls) != 0 || len(handles.Bundle.Calls) != 0 {
+		t.Fatalf("store record calls: sha1=%v codesign=%v/%v bundle=%v, want none", sha1Handle.ObserveCalls, handles.CodeSign.FileCalls, handles.CodeSign.BundleCalls, handles.Bundle.Calls)
+	}
+	if _, ok := record.Data["code_signing"]; ok {
+		t.Fatalf("store record has code_signing: %#v", record.Data["code_signing"])
 	}
 }

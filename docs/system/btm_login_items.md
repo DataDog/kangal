@@ -32,6 +32,8 @@ A legacy container without a reference to a `BackgroundItem`. Item-derived field
 
 Each store that Kangal parses produces one `file` record first. Its `archive.top` is the full `$top` view, so values that have no record of their own (for example the legacy root version) are in the output once.
 
+The `file` record has these keys: `record_kind`, `path`, `source_type`, `file` (the `Lstat` metadata), `archive`, and `source_home` and `btm_store_version` when they are known. The `file` record names the store, not a login item. Thus it has no `code_signing`.
+
 A store that Kangal reads but cannot decode or parse produces a `file` record with `parse_error`. The record keeps all bytes of the store in `raw_btm_base64`, so no evidence is missing.
 
 A store that Kangal does not read by design also produces a `file` record. The record has `read_error` and the `Lstat` metadata in `file`. Kangal does not read the content of these stores:

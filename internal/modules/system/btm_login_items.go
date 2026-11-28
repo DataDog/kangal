@@ -2011,7 +2011,12 @@ func enrichBTMLoginItemSigning(
 	return nil
 }
 
+// btmLoginItemSigningTarget returns the code-signing target of a record. The
+// store file record names the .btm plist, not a login item, so it has no target.
 func btmLoginItemSigningTarget(data map[string]any) (string, bool) {
+	if kind, _ := data["record_kind"].(string); kind == btmLoginItemKindFile {
+		return "", false
+	}
 	if executablePath, _ := data["executable_path"].(string); filepath.IsAbs(executablePath) &&
 		executablePath == filepath.Clean(executablePath) {
 		return executablePath, true
