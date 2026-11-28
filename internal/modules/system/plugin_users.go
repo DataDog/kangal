@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -106,14 +105,22 @@ func discoverPluginHomes(ctx context.Context) ([]pluginHome, []pluginDiscoveryIs
 		}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	command := exec.CommandContext(callCtx, "/usr/bin/dscl", pluginAccountQuery...)
+	command := homeDiscoveryCommand(callCtx, "/usr/bin/dscl", pluginAccountQuery...)
 	command.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "LANG=C"}
-	var output bytes.Buffer
+	command.WaitDelay = commandWaitDelay
+	// A buffer keeps all of stderr, as in the home discovery dscl call.
+	var output, stderr bytes.Buffer
 	command.Stdout = &output
+	command.Stderr = &stderr
 	commandErr := command.Run()
 	cancel()
 	if commandErr != nil {
-		issues = append(issues, pluginDiscoveryIssue{Path: "directory_service", Error: fmt.Sprintf("discover account homes: %v", commandErr), Stage: "run"})
+		text := fmt.Sprintf("discover account homes: %v", commandErr)
+		// The directory-service error code is on stderr.
+		if detail := bytes.TrimSpace(stderr.Bytes()); len(detail) > 0 {
+			text += "; " + dsclStderrDetail(detail)
+		}
+		issues = append(issues, pluginDiscoveryIssue{Path: "directory_service", Error: text, Stage: "run"})
 	} else {
 		accounts, parseIssues := parseAccountHomes(output.Bytes())
 		issues = append(issues, parseIssues...)

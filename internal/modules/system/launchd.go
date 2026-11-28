@@ -42,6 +42,10 @@ const (
 	launchdCategory   = "system"
 	launchctlTimeout  = 3 * time.Second
 	dsclTimeout       = 3 * time.Second
+	// commandWaitDelay bounds the wait for the pipes of a command after the
+	// context kills it, so that a child process that keeps a pipe open
+	// cannot stop the run (ACQ-5).
+	commandWaitDelay = 5 * time.Second
 )
 
 type launchdModule struct{}
@@ -633,9 +637,13 @@ var (
 		}
 	}
 	launchctlCommand = func(ctx context.Context, args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "/bin/launchctl", args...)
+		return exec.CommandContext(ctx, launchctlPath, args...)
 	}
 )
+
+// launchctlPath is the absolute launchctl path, also for the inner command of
+// launchctl asuser, so that PATH does not choose the tool.
+const launchctlPath = "/bin/launchctl"
 
 type launchdStatusResolver func(context.Context, string, launchdKind, uint64, string) statusInfo
 
@@ -1182,6 +1190,7 @@ func dsclUsersDetailed(ctx context.Context) ([]userHome, []dsclDiscoveryIssue) {
 	// publish it as a listable attribute, which silently dropped every
 	// account and fell back to filesystem enumeration.
 	cmd := homeDiscoveryCommand(callCtx, "/usr/bin/dscl", "-plist", ".", "-readall", "/Users", "RecordName", "UniqueID", "NFSHomeDirectory")
+	cmd.WaitDelay = commandWaitDelay
 	// A Kangal buffer keeps all of stderr: with a nil Stderr, Output
 	// keeps only a prefix and a suffix in the ExitError.
 	var stderr bytes.Buffer

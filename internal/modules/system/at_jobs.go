@@ -2195,6 +2195,7 @@ func defaultAtcRunner(ctx context.Context, jobID string) (string, string, error)
 // runAtCommand runs cmd and returns all of its stdout and stderr. When cmd
 // exits with an error, the error also keeps all of its stderr.
 func runAtCommand(cmd *exec.Cmd) (string, string, error) {
+	cmd.WaitDelay = commandWaitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

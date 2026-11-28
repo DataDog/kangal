@@ -1514,7 +1514,7 @@ func resolveLaunchctlEnvironmentVariable(ctx context.Context, scope dyldLaunchct
 	defer cancel()
 	args := []string{"getenv", variable}
 	if strings.HasPrefix(scope.Name, "gui/") {
-		args = []string{"asuser", strconv.FormatUint(scope.UID, 10), "launchctl", "getenv", variable}
+		args = []string{"asuser", strconv.FormatUint(scope.UID, 10), launchctlPath, "getenv", variable}
 	}
 	cmd := launchctlCommand(callCtx, args...)
 	output, err := cmd.CombinedOutput()

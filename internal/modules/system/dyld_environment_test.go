@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1879,5 +1880,25 @@ func TestDyldEnvironmentEmptyPlistNotPartial(t *testing.T) {
 	}
 	if fileErrors := dyldRecordData(recs, "plist_error"); len(fileErrors) != 0 {
 		t.Fatalf("plist_error records = %v, want none", fileErrors)
+	}
+}
+
+// A GUI scope runs launchctl asuser with the absolute launchctl path, so PATH
+// does not choose the inner tool.
+func TestResolveLaunchctlEnvironmentVariableAsUserUsesAbsolutePath(t *testing.T) {
+	oldCommand := launchctlCommand
+	t.Cleanup(func() { launchctlCommand = oldCommand })
+	var got []string
+	launchctlCommand = func(ctx context.Context, args ...string) *exec.Cmd {
+		got = args
+		return exec.CommandContext(ctx, "/usr/bin/true")
+	}
+
+	if _, err := resolveLaunchctlEnvironmentVariable(t.Context(), dyldLaunchctlScope{Name: "gui/501", UID: 501}, "DYLD_INSERT_LIBRARIES"); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	want := []string{"asuser", "501", "/bin/launchctl", "getenv", "DYLD_INSERT_LIBRARIES"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("launchctl args = %q, want %q", got, want)
 	}
 }

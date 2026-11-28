@@ -1477,6 +1477,7 @@ func loadBTMGeneratedUIDMap(ctx context.Context) (map[string]string, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(callCtx, "/usr/bin/dscl", ".", "-list", "/Users", "GeneratedUID")
+	cmd.WaitDelay = commandWaitDelay
 	// A buffer keeps all of stderr, as in the home discovery dscl call.
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
