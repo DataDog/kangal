@@ -26,8 +26,11 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 )
 
+// unifiedLogBinary is a variable so that a test can run the default runner
+// against a stand-in program.
+var unifiedLogBinary = "/usr/bin/log"
+
 const (
-	unifiedLogBinary        = "/usr/bin/log"
 	unifiedLogQueueCapacity = 16
 	unifiedLogMaxLineBytes  = 8 << 20
 	unifiedLogWaitDelay     = 5 * time.Second

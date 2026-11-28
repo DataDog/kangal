@@ -3046,8 +3046,7 @@ func TestTCCSearchOnlyFoldersReportAbsent(t *testing.T) {
 }
 
 // The status record keeps every failed source and its full text, and it is
-// partial. Finish keeps the record under the output limit by dropping
-// issues only; the output writer splits a record that is still too large.
+// partial. The output writer splits a large record.
 func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

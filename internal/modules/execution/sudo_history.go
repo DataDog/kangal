@@ -312,8 +312,8 @@ func (sudoHistoryModule) finalize(ctx context.Context, st *collection.Status, st
 
 // addSudoHistoryStatus writes the module counters, the Unified Log query and
 // provider summary, and the failed sources without a collection_error record
-// to st (OUT-4). Emit counts the records with evidence_partial: true. Finish
-// keeps the record under the output limit.
+// to st (OUT-4). Emit counts the records with evidence_partial: true. The
+// output writer splits a large record.
 func addSudoHistoryStatus(st *collection.Status, stats *sudoHistoryStats) {
 	for counter, n := range map[string]int{
 		"sudo_routed_count":                stats.sudoRouted,
