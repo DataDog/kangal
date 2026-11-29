@@ -753,7 +753,7 @@ func TestDsclCommandOutcomes(t *testing.T) {
 		{name: "execution failure", exit: "23", reason: "dscl_exec_failed", cause: "exit status 23"},
 		{name: "execution failure with stderr", stderr: "DS Error: -14136 (eDSRecordNotFound)\n", exit: "23", reason: "dscl_exec_failed", cause: `exit status 23; stderr: "DS Error: -14136 (eDSRecordNotFound)"`},
 		{name: "failed partial stdout", output: string(partial), exit: "23", reason: "dscl_exec_failed", cause: "exit status 23"},
-		{name: "long stderr", stderr: strings.Repeat("E", 600), exit: "23", reason: "dscl_exec_failed", cause: `exit status 23; stderr: "` + strings.Repeat("E", 512) + `" [truncated after 512 bytes]`},
+		{name: "long stderr", stderr: strings.Repeat("E", 100000), exit: "23", reason: "dscl_exec_failed", cause: `exit status 23; stderr: "` + strings.Repeat("E", 100000) + `"`},
 		{name: "non-UTF-8 stderr", stderr: "DS\xff\xfe", exit: "23", reason: "dscl_exec_failed", cause: "exit status 23; stderr_base64: RFP//g=="},
 		{name: "dscl deadline", exit: "0", deadline: true, reason: "dscl_deadline_exceeded", cause: context.DeadlineExceeded.Error()},
 		// A done run context is a cancellation, never a dscl failure.
@@ -1614,6 +1614,13 @@ func TestLaunchItemsStatusCounters(t *testing.T) {
 	if err := os.WriteFile(badPath, []byte("not a plist"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A NaN real decodes and gets a stand-in: it is neither unparsed nor an
+	// error, and its record encodes.
+	nan := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>com.example.nan</string><key>KeepAlive</key><real>nan</real></dict></plist>`
+	if err := os.WriteFile(filepath.Join(agents, "com.example.nan.plist"), []byte(nan), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	absent := filepath.Join(t.TempDir(), "absent")
 	setLaunchdFixture(t, []string{agents}, []string{absent}, nil, nil)
 	overridePath := filepath.Join(launchdOverridesDir, "com.apple.launchd", "overrides.plist")
@@ -1629,8 +1636,8 @@ func TestLaunchItemsStatusCounters(t *testing.T) {
 		t.Fatalf("collect: %v", err)
 	}
 	want := map[string]any{
-		"directories_count": 2, "directories_excluded": 1, "items_emitted": 2,
-		"plist_errors": 0, "plist_unparsed_count": 1, "plist_truncated_skipped": 0,
+		"directories_count": 2, "directories_excluded": 1, "items_emitted": 3,
+		"plist_errors": 0, "plist_unparsed_count": 1,
 		"partial": true, "termination": "completed",
 	}
 	for key, value := range want {
@@ -1645,11 +1652,16 @@ func TestLaunchItemsStatusCounters(t *testing.T) {
 	if _, present := status.Data["source_issues"]; present {
 		t.Errorf("source_issues = %v, want none", status.Data["source_issues"])
 	}
-	if len(recs) != 4 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != overridePath ||
-		recs[3].Data["record_kind"] != "excluded_entry" || recs[3].Data["path"] != absent {
-		t.Fatalf("records = %v, want the override collection_error, two items, then the excluded_entry of %s", recs, absent)
+	if len(recs) != 5 || recs[0].Data["record_kind"] != "collection_error" || recs[0].Data["source"] != overridePath ||
+		recs[4].Data["record_kind"] != "excluded_entry" || recs[4].Data["path"] != absent {
+		t.Fatalf("records = %v, want the override collection_error, three items, then the excluded_entry of %s", recs, absent)
 	}
-	for _, rec := range recs[1:3] {
+	for _, rec := range recs {
+		if _, err := rec.JSONLine(); err != nil {
+			t.Errorf("record %v does not encode: %v", rec.Data["path"], err)
+		}
+	}
+	for _, rec := range recs[1:4] {
 		if rec.SourcePath == badPath && (rec.Data["plist_raw_base64"] == nil || rec.Data["evidence_partial"] != nil) {
 			t.Errorf("bad plist record = %v, want plist_raw_base64 and no evidence_partial", rec.Data)
 		}
@@ -1813,4 +1825,79 @@ func TestLaunchItemsKeepDirectoryOrderWithWorkers(t *testing.T) {
 		want[i] = fmt.Sprintf("com.example.item%d.plist", i)
 	}
 	work.assertOrder(t, paths, want)
+}
+
+// An empty plist decodes as an empty dictionary: the record has no
+// plist_error and is not partial. No evidence is lost.
+func TestLaunchItemsEmptyPlistNotPartial(t *testing.T) {
+	agents := t.TempDir()
+	emptyPath := filepath.Join(agents, "com.example.empty.plist")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setLaunchdFixture(t, []string{agents}, nil, nil, nil)
+
+	recs, status, err := collectLaunchd(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	want := map[string]any{"items_emitted": 1, "plist_errors": 0, "plist_unparsed_count": 0, "partial": false}
+	for key, value := range want {
+		if status.Data[key] != value {
+			t.Errorf("status %s = %#v, want %#v", key, status.Data[key], value)
+		}
+	}
+	if len(recs) != 1 || recs[0].SourcePath != emptyPath {
+		t.Fatalf("records = %v, want one record of %s", recs, emptyPath)
+	}
+	for _, key := range []string{"plist_error", "evidence_partial"} {
+		if _, ok := recs[0].Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, recs[0].Data[key])
+		}
+	}
+}
+
+// A launch item plist whose read fails with no bytes lost its evidence: the
+// record has evidence_partial, and the status gets plist_errors, a plist
+// issue and partial (R2).
+func TestLaunchItemsPlistReadWithoutBytesSetsPartial(t *testing.T) {
+	agents := t.TempDir()
+	path := filepath.Join(agents, "com.example.gone.plist")
+	if err := os.WriteFile(path, []byte(`<plist version="1.0"><dict/></plist>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setLaunchdFixture(t, []string{agents}, nil, nil, nil)
+	oldCommand := launchctlCommand
+	launchctlCommand = func(ctx context.Context, _ ...string) *exec.Cmd { return exec.CommandContext(ctx, "/usr/bin/true") }
+	t.Cleanup(func() { launchctlCommand = oldCommand })
+	// After the lstat, a directory replaces the plist, so the read gets no
+	// bytes.
+	launchdAfterLstat = func(p string) {
+		if err := os.Remove(p); err != nil {
+			t.Errorf("remove plist: %v", err)
+		}
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Errorf("replace plist: %v", err)
+		}
+	}
+	t.Cleanup(func() { launchdAfterLstat = nil })
+
+	recs, err := collectSystemTestModule(t.Context(), launchdModule{}, newSystemTestEnrichmentHandles())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("records = %d, want the item and the status", len(recs))
+	}
+	item, status := recs[0], recs[1]
+	if item.Data["evidence_partial"] != true || item.Data["plist_error"] == nil || item.Data["plist_raw_base64"] != nil {
+		t.Errorf("item = %v, want evidence_partial, plist_error and no bytes", item.Data)
+	}
+	if status.Data["plist_errors"] != 1 || status.Data["plist_unparsed_count"] != 0 || status.Data["partial"] != true {
+		t.Errorf("status plist_errors/plist_unparsed_count/partial = %v/%v/%v, want 1/0/true", status.Data["plist_errors"], status.Data["plist_unparsed_count"], status.Data["partial"])
+	}
+	issues, _ := status.Data["source_issues"].([]map[string]any)
+	if len(issues) != 1 || issues[0]["kind"] != "plist" || issues[0]["path"] != path {
+		t.Errorf("source_issues = %v, want one plist issue for %s", status.Data["source_issues"], path)
+	}
 }

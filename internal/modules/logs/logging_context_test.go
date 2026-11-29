@@ -29,7 +29,7 @@ func TestEmitRawLineKeepsErrorEvidenceAndLogsByteCount(t *testing.T) {
 	var record types.Record
 	stats := &streamStats{}
 	st := collection.NewStatus(collection.StatusEnvelope{Module: moduleName, Category: category}, func(r types.Record) error { record = r; return nil })
-	err := emitRawLine(raw, time.Now(), stats, st, detail, collection.UnifiedLogRawEvidence{})
+	err := emitRawLine(raw, time.Now(), stats, st, detail)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -96,7 +96,7 @@ applies its own device filter. `sudo_history` uses the focused
 focused queries, Kangal runs one query that matches the events of all of them.
 Each focused module receives only its own matches.
 
-Malformed and oversized lines keep bounded raw evidence and diagnostics.
+Malformed lines keep all their raw bytes and diagnostics.
 A combined query delivers each malformed line to every focused consumer that is
 reading.
 Source counts and the counts that each module receives have different meanings. A broad or combined

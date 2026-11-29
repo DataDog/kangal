@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -24,14 +23,12 @@ import (
 
 const (
 	defaultSecurityToolConcurrency = 4
-	securityToolOutputBytes        = 64 << 10
 	maxCachedSecurityResultBytes   = 8 << 10
 	cachedAuthorityOverheadBytes   = 32
 	securityToolWaitDelay          = 500 * time.Millisecond
 )
 
 var errSecurityServiceClosed = errors.New("shared Darwin security service is closed")
-var errSecurityToolOutputTruncated = errors.New("security tool output exceeded the collection limit")
 
 type securityToolLimiter struct {
 	tokens chan struct{}
@@ -64,47 +61,19 @@ func (l *securityToolLimiter) release() {
 }
 
 type securityCommandOutput struct {
-	text      string
-	truncated bool
+	text string
 }
 
 type securityCommandRunner func(context.Context, string, ...string) (securityCommandOutput, error)
 
-type boundedCommandBuffer struct {
-	mu        sync.Mutex
-	buffer    bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *boundedCommandBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	original := len(p)
-	remaining := b.limit - b.buffer.Len()
-	if remaining <= 0 {
-		b.truncated = b.truncated || original > 0
-		return original, nil
-	}
-	if len(p) > remaining {
-		p = p[:remaining]
-		b.truncated = true
-	}
-	_, _ = b.buffer.Write(p)
-	return original, nil
-}
-
-func (b *boundedCommandBuffer) output() securityCommandOutput {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return securityCommandOutput{text: b.buffer.String(), truncated: b.truncated}
-}
-
 func runSecurityCommand(ctx context.Context, executable string, args ...string) (securityCommandOutput, error) {
-	buffer := &boundedCommandBuffer{limit: securityToolOutputBytes}
+	// The security tools keep all of their output (OUT-7, BOUNDS). Stdout and
+	// Stderr share one writer, so exec.Cmd calls Write from one goroutine at
+	// a time.
+	var buffer bytes.Buffer
 	cmd := exec.CommandContext(ctx, executable, args...)
-	cmd.Stdout = buffer
-	cmd.Stderr = buffer
+	cmd.Stdout = &buffer
+	cmd.Stderr = &buffer
 	cmd.WaitDelay = securityToolWaitDelay
 	cmd.Dir = string(filepath.Separator)
 	cmd.Env = []string{
@@ -113,7 +82,7 @@ func runSecurityCommand(ctx context.Context, executable string, args ...string) 
 		"LC_ALL=C",
 	}
 	err := cmd.Run()
-	output := buffer.output()
+	output := securityCommandOutput{text: buffer.String()}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return output, context.Cause(ctx)
 	}
@@ -121,20 +90,16 @@ func runSecurityCommand(ctx context.Context, executable string, args ...string) 
 }
 
 type securityToolError struct {
-	tool      string
-	path      string
-	output    string
-	truncated bool
-	err       error
+	tool   string
+	path   string
+	output string
+	err    error
 }
 
 func (e *securityToolError) Error() string {
 	message := fmt.Sprintf("%s assessment for %q: %v", e.tool, e.path, e.err)
 	if output := strings.TrimSpace(e.output); output != "" {
 		message += ": " + output
-	}
-	if e.truncated {
-		message += " (output truncated)"
 	}
 	return message
 }
@@ -146,11 +111,10 @@ func commandAssessmentError(tool, path string, output securityCommandOutput, err
 		return nil
 	}
 	return &securityToolError{
-		tool:      tool,
-		path:      path,
-		output:    output.text,
-		truncated: output.truncated,
-		err:       err,
+		tool:   tool,
+		path:   path,
+		output: output.text,
+		err:    err,
 	}
 }
 
@@ -291,7 +255,7 @@ func errorIsNonCacheableEnrichmentError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errSecurityToolOutputTruncated) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var integrityErr *collection.FileIntegrityError

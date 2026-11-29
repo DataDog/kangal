@@ -65,7 +65,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 	}
 	st := collection.NewStatus(env, emit)
 	st.Add("roots_count", len(roots))
-	for _, counter := range []string{"roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "source_read_errors", "chunks_emitted", "loaded_reports_emitted", "command_errors", "enrichment_failed_count", "symlinks_excluded"} {
+	for _, counter := range []string{"roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "source_read_errors", "loaded_reports_emitted", "command_errors", "enrichment_failed_count", "symlinks_excluded"} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -82,7 +82,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 				rec.Username, _ = file["owner_user"].(string)
 			}
 		}
-		return emitPluginRecord(ctx, st, rec)
+		return st.Emit(rec)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -148,7 +148,7 @@ func (m directoryPluginsModule) Stream(ctx context.Context, run *collection.Run,
 func directoryReportHasOutput(data map[string]any) bool {
 	for _, key := range []string{"stdout", "stderr"} {
 		if stream, ok := data[key].(map[string]any); ok {
-			if length, ok := stream["retained_length"].(int); ok && length > 0 {
+			if length, ok := stream["stream_length"].(int); ok && length > 0 {
 				return true
 			}
 		}

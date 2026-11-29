@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 	"howett.net/plist"
@@ -27,17 +26,6 @@ import (
 const (
 	emondModuleName = "emond"
 	emondCategory   = "system"
-
-	// maxEmondFileBytes caps how much of a rule/marker file we read. emond rule
-	// files are tiny in practice; anything larger is captured up to the cap and
-	// flagged truncated so evidence is never silently dropped.
-	maxEmondFileBytes = 4 * 1024 * 1024
-	// maxEmondDataFieldBytes caps base64 emission of an individual decoded plist
-	// <data> blob. The whole-blob SHA1 and length are always preserved.
-	maxEmondDataFieldBytes = 256 * 1024
-	// maxEmondWalkDepth bounds directory recursion to defend against deep or
-	// looping layouts; emond directories are flat in practice.
-	maxEmondWalkDepth = 16
 )
 
 type emondSourceType string
@@ -95,11 +83,9 @@ type emondStats struct {
 	plistUnparsed   int
 	symlinks        int
 	dirErrors       int
-	depthSkipped    int
 }
 
-// addTo writes the counters to the status. A read error or a directory left
-// out by the depth limit sets partial (U6). An unparsed rule plist keeps its
+// addTo writes the counters to the status. A read error sets partial (U6). An unparsed rule plist keeps its
 // raw content, so it does not set partial (R4).
 func (s *emondStats) addTo(st *collection.Status) {
 	st.Add("dirs_scanned_count", s.dirsScanned)
@@ -111,7 +97,6 @@ func (s *emondStats) addTo(st *collection.Status) {
 	st.Add("read_errors", s.unreadableFiles)
 	st.Add("error_records_emitted", s.dirErrors)
 	st.Add("plist_unparsed_count", s.plistUnparsed)
-	st.Add("depth_limit_skipped", s.depthSkipped)
 	st.Add("symlink_dirs_excluded", 0)
 }
 
@@ -188,16 +173,6 @@ func (w *emondWalk) walkDir(ctx context.Context, dir string, sourceType emondSou
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if depth > maxEmondWalkDepth {
-		log.Debug().Str("path", dir).Int("depth", depth).Msg("emond: max directory recursion depth reached; not descending further")
-		// A limit leaves the directory out (U5): partial, no collection_error.
-		// The directory has its own item record with skip_reason (R11).
-		w.stats.depthSkipped++
-		msg := fmt.Sprintf("max recursion depth %d reached; directory not read", maxEmondWalkDepth)
-		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: msg})
-		return w.emitUncollected(dir, sourceType, "skip_reason", msg)
-	}
-
 	// Lstat (no-follow) before reading so a symlinked directory is never
 	// traversed: os.ReadDir follows symlinks, so an attacker-planted symlink at a
 	// configured root would redirect collection to an unrelated location and
@@ -323,7 +298,7 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 	}
 
-	content, truncated, openIssues, readErr := readAtOutputSpoolFileNoFollow(path, fi, maxEmondFileBytes)
+	content, openIssues, readErr := readFileNoFollow(path, fi)
 	if len(openIssues) > 0 {
 		data["integrity_issues"] = openIssues
 	}
@@ -331,21 +306,16 @@ func (w *emondWalk) processFile(ctx context.Context, path string, fi os.FileInfo
 		w.stats.unreadableFiles++
 		data["read_error"] = readErr.Error()
 		data["evidence_partial"] = true
+		addReadFailurePrefix(data, "content", readErr)
 		w.st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error()})
 		log.Debug().Str("path", path).Err(readErr).Msg("emond: file content unreadable; emitting partial record")
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, path, data))
 	}
 
-	setEmondContent(data, content, truncated)
-	if !truncated && len(openIssues) == 0 {
+	setContent(data, content)
+	if len(openIssues) == 0 {
 		// The whole content of the file that the object describes.
 		setFileObjectSHA1(data, "file", data["content_sha1"].(string))
-	}
-	if truncated {
-		// The record keeps only a prefix of the file (R5).
-		data["evidence_partial"] = true
-		w.st.Issue(collection.Issue{Kind: "file_truncated", Path: path, Error: fmt.Sprintf("file is larger than the read limit of %d bytes; content is a prefix", maxEmondFileBytes)})
-		log.Debug().Str("path", path).Int("cap", maxEmondFileBytes).Int64("file_size", fi.Size()).Msg("emond: file exceeded read cap; captured truncated content")
 	}
 
 	// Rule files are plists (XML or binary); parse the full structure dynamically.
@@ -393,24 +363,6 @@ func emondDedupeKey(path string, fi os.FileInfo) string {
 	return canonicalPath(path)
 }
 
-// setEmondContent records file content faithfully: SHA1 and size always, the
-// raw text when the bytes are valid UTF-8 (rule plists are XML), or base64 for
-// binary content (binary plists) so nothing is lost. When truncated, the hash
-// and content cover only the captured prefix.
-func setEmondContent(data map[string]any, content []byte, truncated bool) {
-	data["content_size"] = len(content)
-	data["content_sha1"] = sha1Sum(content)
-	if truncated {
-		data["content_truncated"] = true
-	}
-	if utf8.Valid(content) {
-		data["content_raw"] = string(content)
-		return
-	}
-	data["content_binary"] = true
-	data["content_base64"] = base64.StdEncoding.EncodeToString(content)
-}
-
 func decodeEmondPlist(content []byte) (any, error) {
 	var v any
 	if err := plist.NewDecoder(bytes.NewReader(content)).Decode(&v); err != nil {
@@ -448,24 +400,18 @@ func normalizeEmondValue(v any) any {
 	case time.Time:
 		return t.UTC().Format(time.RFC3339Nano)
 	default:
-		return v
+		return encodePayloadValue(v)
 	}
 }
 
 // emondBinaryField renders a decoded <data> blob with its full-blob SHA1 and
-// length preserved, and base64 capped at maxEmondDataFieldBytes.
+// length and its whole base64.
 func emondBinaryField(b []byte) map[string]any {
-	out := map[string]any{
+	return map[string]any{
 		"length": len(b),
 		"sha1":   sha1Sum(b),
+		"base64": base64.StdEncoding.EncodeToString(b),
 	}
-	content := b
-	if len(b) > maxEmondDataFieldBytes {
-		content = b[:maxEmondDataFieldBytes]
-		out["truncated"] = true
-	}
-	out["base64"] = base64.StdEncoding.EncodeToString(content)
-	return out
 }
 
 // record builds a file/marker record stamped with the run's shared collectedAt
@@ -488,20 +434,14 @@ func (w *emondWalk) record(meta fileMetadata, eventTime time.Time, eventDesc, so
 
 // emitUnreadable emits a partial record for a listed entry that could not be
 // lstat'd, so the path is preserved even without metadata. The path is audit
-// evidence that must not be lost.
+// evidence that must not be lost: read_error holds the cause, and
+// evidence_partial is true (R2).
 func (w *emondWalk) emitUnreadable(path string, sourceType emondSourceType, errMsg string) error {
-	return w.emitUncollected(path, sourceType, "read_error", errMsg)
-}
-
-// emitUncollected emits a partial record for one path that the run does not
-// collect: field (read_error or skip_reason) holds the cause, and
-// evidence_partial is true (R2, R11).
-func (w *emondWalk) emitUncollected(path string, sourceType emondSourceType, field, msg string) error {
 	data := map[string]any{
 		"source_type":      string(sourceType),
 		"record_kind":      emondKindFile,
 		"path":             path,
-		field:              msg,
+		"read_error":       errMsg,
 		"evidence_partial": true,
 	}
 	return w.st.Emit(types.Record{

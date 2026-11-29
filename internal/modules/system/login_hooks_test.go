@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -448,16 +449,14 @@ func TestLoginHooksPaddedPreferencePlistStillEmitsHooks(t *testing.T) {
 	pref := filepath.Join(dir, "prefs.plist")
 	target := filepath.Join(dir, "hook.sh")
 	writeBytes(t, target, readLoginHooksFixture(t, "hook_target.sh"))
-	padding := string(bytes.Repeat([]byte{'X'}, plistRawMaxBytes+1024))
+	// Padding past the old 4 MiB read limit.
+	padding := string(bytes.Repeat([]byte{'X'}, 4<<20+1024))
 	plistBytes := []byte(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>LoginHook</key><string>` + target + `</string>
 <key>Padding</key><string>` + padding + `</string>
 </dict></plist>`)
-	if len(plistBytes) > plistDecodeMaxBytes {
-		t.Fatalf("test plist size %d exceeds decode cap %d", len(plistBytes), plistDecodeMaxBytes)
-	}
 	writeBytes(t, pref, plistBytes)
 
 	recs := collectLoginHooks(t, testHooksModule([]string{pref}, nil, nil))
@@ -470,7 +469,7 @@ func TestLoginHooksPaddedPreferencePlistStillEmitsHooks(t *testing.T) {
 	}
 }
 
-func TestLoginHooksTargetCappedUsesOpenedSizeOnStaleLstat(t *testing.T) {
+func TestLoginHooksTargetReadUsesOpenedSizeOnStaleLstat(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "target.sh")
 	writeBytes(t, path, []byte("small"))
@@ -478,23 +477,21 @@ func TestLoginHooksTargetCappedUsesOpenedSizeOnStaleLstat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lstat %q: %v", path, err)
 	}
-	writeBytes(t, path, bytes.Repeat([]byte{'A'}, hookTargetMaxBytes+1024))
+	large := bytes.Repeat([]byte{'A'}, 256<<10+1024)
+	writeBytes(t, path, large)
 
-	content, openedSize, truncated, issues, err := readTargetCapped(path, fi, hookTargetMaxBytes)
+	content, opened, issues, err := readFileNoFollowInfo(path, fi)
 	if err != nil {
-		t.Fatalf("readTargetCapped(%q): %v", path, err)
+		t.Fatalf("readFileNoFollowInfo(%q): %v", path, err)
 	}
-	if !truncated {
-		t.Fatalf("truncated = %v, want true", truncated)
-	}
-	if openedSize != int64(hookTargetMaxBytes+1024) {
-		t.Fatalf("openedSize = %d, want %d", openedSize, hookTargetMaxBytes+1024)
+	if opened.Size() != int64(len(large)) {
+		t.Fatalf("opened size = %d, want %d", opened.Size(), len(large))
 	}
 	if len(issues) == 0 {
 		t.Fatalf("integrity issues = %v, want non-empty", issues)
 	}
-	if len(content) != hookTargetMaxBytes {
-		t.Fatalf("content len = %d, want %d", len(content), hookTargetMaxBytes)
+	if !bytes.Equal(content, large) {
+		t.Fatalf("content len = %d, want all %d bytes", len(content), len(large))
 	}
 }
 
@@ -607,11 +604,8 @@ func TestLoginHooksFileRecordSanitizesPlistFiledata(t *testing.T) {
 	}
 }
 
-func TestLoginHooksFileRecordOversizedFiledataInPlist(t *testing.T) {
-	large := make([]byte, filedataMaxBytes+100)
-	for i := range large {
-		large[i] = 'Z'
-	}
+func TestLoginHooksFileRecordLargeFiledataInPlist(t *testing.T) {
+	large := bytes.Repeat([]byte{'Z'}, 256<<10+100)
 	parsed := map[string]any{
 		"loginscripts": []any{
 			map[string]any{
@@ -623,51 +617,38 @@ func TestLoginHooksFileRecordOversizedFiledataInPlist(t *testing.T) {
 	sanitized := sanitizePrefPlist(parsed)
 	scripts, _ := sanitized["loginscripts"].([]any)
 	item, _ := scripts[0].(map[string]any)
-	if item["filedata_truncated"] != true {
-		t.Fatal("expected filedata_truncated in sanitized plist")
+	if _, ok := item["filedata_truncated"]; ok {
+		t.Fatal("filedata_truncated present in sanitized plist")
 	}
-	if item["filedata_size"] != len(large) {
-		t.Fatalf("filedata_size = %v, want %d", item["filedata_size"], len(large))
+	if item["filedata_size"] != len(large) || item["filedata_base64"] != base64.StdEncoding.EncodeToString(large) {
+		t.Fatalf("filedata_size = %v, want %d and the whole base64", item["filedata_size"], len(large))
 	}
 }
 
-func TestLoginHooksPlistExceedsDecodeCap(t *testing.T) {
+// A preference plist larger than the old 4 MiB limit decodes.
+func TestLoginHooksLargePlistDecodes(t *testing.T) {
 	dir := t.TempDir()
-	pref := filepath.Join(dir, "oversized.plist")
-	// Minimal valid plist header plus padding beyond decode cap.
-	padding := string(bytes.Repeat([]byte{'X'}, plistDecodeMaxBytes+1024))
+	pref := filepath.Join(dir, "large.plist")
+	padding := string(bytes.Repeat([]byte{'X'}, 4<<20+1024))
 	plistBytes := []byte(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>Padding</key><string>` + padding + `</string></dict></plist>`)
 	writeBytes(t, pref, plistBytes)
 
 	recs := collectLoginHooks(t, testHooksModule([]string{pref}, nil, nil))
-	if len(recordsByKind(recs, kindHook)) != 0 {
-		t.Fatal("expected no hook records when plist exceeds decode cap")
-	}
 	files := recordsByKind(recs, kindFile)
 	if len(files) != 1 {
 		t.Fatalf("file records = %d, want 1", len(files))
 	}
-	if files[0].Data["plist"] != nil {
-		t.Fatal("expected no decoded plist when file exceeds decode cap")
+	if files[0].Data["read_error"] != nil || files[0].Data["plist_error"] != nil || files[0].Data["plist"] == nil {
+		t.Fatalf("file record = read_error %v plist_error %v, want the decoded plist", files[0].Data["read_error"], files[0].Data["plist_error"])
 	}
-	if files[0].Data["read_error"] == nil && files[0].Data["plist_error"] == nil {
-		t.Fatalf("expected read_error or plist_error, data = %#v", files[0].Data)
-	}
-	errMsg, _ := files[0].Data["read_error"].(string)
-	if errMsg == "" {
-		errMsg, _ = files[0].Data["plist_error"].(string)
-	}
-	if !strings.Contains(errMsg, "preference plist exceeds") {
-		t.Fatalf("error = %q, want containing %q", errMsg, "preference plist exceeds")
+	if decoded, _ := files[0].Data["plist"].(map[string]any); decoded["Padding"] != padding {
+		t.Fatalf("decoded Padding is not the whole %d-byte value", len(padding))
 	}
 	status := firstRecordByKind(t, recs, kindStatus)
-	if status.Data["files_count"] != 1 {
-		t.Fatalf("files_count = %v, want 1", status.Data["files_count"])
-	}
-	if status.Data["files_parsed_count"] != 0 {
-		t.Fatalf("files_parsed_count = %v, want 0", status.Data["files_parsed_count"])
+	if status.Data["files_parsed_count"] != 1 {
+		t.Fatalf("files_parsed_count = %v, want 1", status.Data["files_parsed_count"])
 	}
 }
 
@@ -692,23 +673,6 @@ func TestLoginHooksPrefPlistErrorChain(t *testing.T) {
 		t.Fatalf("I/O error: inner ENOENT not reachable through chain, err = %v", res.err)
 	}
 
-	// Too-large: errFileTooLarge must be dropped from chain; only errPrefPlistRead remains.
-	largePath := filepath.Join(dir, "large.plist")
-	writeBytes(t, largePath, bytes.Repeat([]byte{'x'}, plistDecodeMaxBytes+1))
-	largeFI, err := os.Lstat(largePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	largeRes := readPreferencePlist(largePath, largeFI)
-	if !errors.Is(largeRes.err, errPrefPlistRead) {
-		t.Fatalf("too-large: errors.Is(err, errPrefPlistRead) = false, err = %v", largeRes.err)
-	}
-	if errors.Is(largeRes.err, errFileTooLarge) {
-		t.Fatal("too-large: errFileTooLarge must be dropped from chain")
-	}
-	if largeRes.err == nil || !strings.Contains(largeRes.err.Error(), "preference plist exceeds") {
-		t.Fatalf("too-large: error = %q, want containing %q", largeRes.err, "preference plist exceeds")
-	}
 }
 
 func TestLoginHooksManagedMCXScripts(t *testing.T) {
@@ -896,9 +860,9 @@ func TestLoginHooksProfilesEmitWithStatus(t *testing.T) {
 }
 
 // partial is true when any item failure was surfaced (D7): a record
-// carrying read_error, target_read_error or a capped field, a preference
-// path whose Lstat failed for a reason other than absence (a placeholder
-// record), or a cut profiles output. A plist or a profiles output that does
+// carrying read_error or target_read_error, or a preference path whose
+// Lstat failed for a reason other than absence (a placeholder record). A
+// large hook target is read whole. A plist or a profiles output that does
 // not decode, but whose bytes the record keeps, is a neutral count (R4). An
 // absent path is a counter only.
 func TestLoginHooksPartialFromItemFailures(t *testing.T) {
@@ -906,7 +870,7 @@ func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 	notDir := filepath.Join(dir, "regular")
 	writeBytes(t, notDir, []byte("x"))
 	bigTarget := filepath.Join(dir, "big-hook.sh")
-	writeBytes(t, bigTarget, bytes.Repeat([]byte("A"), hookTargetMaxBytes+1))
+	writeBytes(t, bigTarget, bytes.Repeat([]byte("A"), 256<<10+1))
 	hookPlist := func(name, target string) string {
 		path := filepath.Join(dir, name)
 		writeBytes(t, path, buildLoginHookPlist("LoginHook", target))
@@ -926,10 +890,9 @@ func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 		{name: "preference read error", pref: dir, wantPartial: true},
 		{name: "preference plist error", pref: undecodable, wantCounts: map[string]any{"plist_unparsed_count": 1, "item_errors": 0}},
 		{name: "hook target read error", pref: hookPlist("absent-target.plist", filepath.Join(dir, "absent-hook.sh")), wantPartial: true},
-		{name: "hook target truncated", pref: hookPlist("big-target.plist", bigTarget), wantPartial: true},
+		{name: "large hook target", pref: hookPlist("big-target.plist", bigTarget)},
 		{name: "readable hook", pref: hookPlist("readable.plist", notDir)},
 		{name: "profiles output not plist", profiles: &profilesCommandResult{Attempted: true, Stdout: "plain text"}, wantCounts: map[string]any{"profiles_output_unparsed_count": 1}},
-		{name: "profiles stdout truncated", profiles: &profilesCommandResult{Attempted: true, Stdout: "<plist>", StdoutTruncated: true}, wantPartial: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := testHooksModule(nil, nil, nil)
@@ -983,9 +946,7 @@ func TestLoginHooksPartialFromItemFailures(t *testing.T) {
 		wantPartial bool
 	}{
 		{name: "profiles command error", res: profilesCommandResult{Attempted: true, err: errors.New("exit status 1")}, wantPartial: true},
-		{name: "profiles stdout truncated", res: profilesCommandResult{Attempted: true, StdoutTruncated: true}, wantPartial: true},
-		{name: "profiles stderr truncated", res: profilesCommandResult{Attempted: true, StderrTruncated: true}, wantPartial: true},
-		{name: "disabled profiles command error", res: profilesCommandResult{Attempted: true, err: errors.New("exit status 1"), StdoutTruncated: true, StderrTruncated: true}, disabled: true},
+		{name: "disabled profiles command error", res: profilesCommandResult{Attempted: true, err: errors.New("exit status 1")}, disabled: true},
 	} {
 		t.Run("status "+tc.name, func(t *testing.T) {
 			m := newProfilesOnlyModule(func(context.Context) profilesCommandResult { return tc.res })
@@ -1077,33 +1038,35 @@ func TestLoginHooksProfilesNonZeroWithStdoutStillParses(t *testing.T) {
 	}
 }
 
-func TestLoginHooksProfilesOutputOnlyOnProfilesOutputRecord(t *testing.T) {
-	raw := strings.Repeat("x", profilesMaxBytes+100)
+// A profiles output larger than the old 256 KiB limit is parsed: its
+// managed login script payload is emitted, and the output is kept whole
+// only on the profiles_output record.
+func TestLoginHooksLargeProfilesOutputParsed(t *testing.T) {
+	padding := "\t<key>Padding</key><string>" + strings.Repeat("x", 256<<10+100) + "</string>\n"
+	raw := strings.Replace(string(readLoginHooksFixture(t, "profiles_mcx.xml")), "<dict>\n", "<dict>\n"+padding, 1)
 	m := newProfilesOnlyModule(func(_ context.Context) profilesCommandResult {
-		return profilesCommandResult{
-			Attempted:       true,
-			Stdout:          raw,
-			StdoutTruncated: true,
-		}
+		return profilesCommandResult{Attempted: true, Stdout: raw}
 	})
 	recs := collectLoginHooks(t, m)
-	status := firstRecordByKind(t, recs, kindProfiles)
-	if status.Data["profiles_output_raw"] == nil {
-		t.Fatalf("profiles_output_raw = %v, want non-nil", status.Data["profiles_output_raw"])
+	out := firstRecordByKind(t, recs, kindProfiles)
+	if out.Data["profiles_output_raw"] != strings.TrimSpace(raw) {
+		t.Fatal("profiles_output_raw is not the whole output")
 	}
-	if status.Data["profiles_output_truncated"] != true {
-		t.Fatalf("profiles_output_truncated = %v, want true", status.Data["profiles_output_truncated"])
+	for _, key := range []string{"profiles_output_truncated", "profiles_output_plist_error", "evidence_partial"} {
+		if _, ok := out.Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, out.Data[key])
+		}
 	}
-	if got := len(recordsByKind(recs, kindProfile)); got != 0 {
-		t.Fatalf("profile payload records = %d, want 0", got)
-	}
-	if status.Data["profiles_output_plist_error"] == nil {
-		t.Fatalf("profiles_output_plist_error = %v, want non-nil", status.Data["profiles_output_plist_error"])
+	if got := len(recordsByKind(recs, kindProfile)); got != 1 {
+		t.Fatalf("profile payload records = %d, want 1", got)
 	}
 	for _, r := range recs {
 		if r.Data["record_kind"] != string(kindProfiles) && r.Data["profiles_output_raw"] != nil {
 			t.Fatalf("profiles_output_raw duplicated on %s record", r.Data["record_kind"])
 		}
+	}
+	if status := firstRecordByKind(t, recs, kindStatus); status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false", status.Data["partial"])
 	}
 }
 
@@ -1197,98 +1160,6 @@ func TestLoginHooksProfilesCommandDisabled(t *testing.T) {
 	if status.Data["profiles_command_attempted"] != false {
 		t.Fatalf("profiles_command_attempted = %v, want false", status.Data["profiles_command_attempted"])
 	}
-}
-
-func TestLoginHooksCappedBufferTruncates(t *testing.T) {
-	t.Run("single write over limit", func(t *testing.T) {
-		buf := newCappedBuffer(4)
-		if _, err := buf.Write([]byte("abcdef")); err != nil {
-			t.Fatal(err)
-		}
-		if buf.String() != "abcd" {
-			t.Fatalf("buf = %q, want abcd", buf.String())
-		}
-		if !buf.truncated {
-			t.Fatalf("truncated = %v, want true", buf.truncated)
-		}
-	})
-	t.Run("write exactly max", func(t *testing.T) {
-		buf := newCappedBuffer(4)
-		if _, err := buf.Write([]byte("abcd")); err != nil {
-			t.Fatal(err)
-		}
-		if buf.String() != "abcd" {
-			t.Fatalf("buf = %q, want abcd", buf.String())
-		}
-		if buf.truncated {
-			t.Fatalf("truncated = %v, want false", buf.truncated)
-		}
-	})
-	t.Run("two writes over limit", func(t *testing.T) {
-		buf := newCappedBuffer(4)
-		if _, err := buf.Write([]byte("ab")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := buf.Write([]byte("cdef")); err != nil {
-			t.Fatal(err)
-		}
-		if buf.String() != "abcd" {
-			t.Fatalf("buf = %q, want abcd", buf.String())
-		}
-		if !buf.truncated {
-			t.Fatalf("truncated = %v, want true", buf.truncated)
-		}
-	})
-	t.Run("zero byte write", func(t *testing.T) {
-		buf := newCappedBuffer(4)
-		if _, err := buf.Write(nil); err != nil {
-			t.Fatal(err)
-		}
-		if buf.String() != "" {
-			t.Fatalf("buf = %q, want empty", buf.String())
-		}
-		if buf.truncated {
-			t.Fatalf("truncated = %v, want false", buf.truncated)
-		}
-	})
-	t.Run("max zero truncates immediately", func(t *testing.T) {
-		buf := newCappedBuffer(0)
-		if _, err := buf.Write([]byte("x")); err != nil {
-			t.Fatal(err)
-		}
-		if buf.String() != "" {
-			t.Fatalf("buf = %q, want empty", buf.String())
-		}
-		if !buf.truncated {
-			t.Fatalf("truncated = %v, want true", buf.truncated)
-		}
-	})
-}
-
-func TestLoginHooksCapProfilesCommandResultMarksTruncation(t *testing.T) {
-	t.Run("stdout", func(t *testing.T) {
-		res := capProfilesResult(profilesCommandResult{
-			Stdout: strings.Repeat("a", profilesMaxBytes+10),
-		})
-		if !res.StdoutTruncated {
-			t.Fatalf("StdoutTruncated = %v, want true", res.StdoutTruncated)
-		}
-		if len(res.Stdout) != profilesMaxBytes {
-			t.Fatalf("stdout len = %d, want %d", len(res.Stdout), profilesMaxBytes)
-		}
-	})
-	t.Run("stderr", func(t *testing.T) {
-		res := capProfilesResult(profilesCommandResult{
-			StdoutTruncated: true,
-			Stderr:          strings.Repeat("b", profilesMaxBytes+10),
-		})
-		if !res.StderrTruncated {
-			t.Fatalf("StderrTruncated = %v, want true", res.StderrTruncated)
-		}
-		if len(res.Stderr) != profilesMaxBytes {
-			t.Fatalf("stderr len = %d, want %d", len(res.Stderr), profilesMaxBytes)
-		}
-	})
 }
 
 func TestLoginHooksContextCanceledBeforeProfiles(t *testing.T) {
@@ -1526,43 +1397,28 @@ func TestLoginHooksProfilesIdentifiedPayloadsDedupedAcrossPaths(t *testing.T) {
 	}
 }
 
-func TestLoginHooksOversizedHookTargetTruncated(t *testing.T) {
+// A hook target larger than the old 256 KiB limit is kept whole, with
+// target_sha1 and the file object SHA-1.
+func TestLoginHooksLargeHookTargetKeptWhole(t *testing.T) {
 	dir := t.TempDir()
 	pref := filepath.Join(dir, "prefs.plist")
 	target := filepath.Join(dir, "big.sh")
-	large := string(bytes.Repeat([]byte{'A'}, hookTargetMaxBytes+1024))
-	writeBytes(t, target, []byte(large))
+	large := bytes.Repeat([]byte{'A'}, 256<<10+1024)
+	writeBytes(t, target, large)
 	writeBytes(t, pref, buildLoginHookPlist("LoginHook", target))
 	recs := collectLoginHooks(t, testHooksModule([]string{pref}, nil, nil))
 	hook := firstRecordByKind(t, recs, kindHook)
-	if hook.Data["target_content_truncated"] != true {
-		t.Fatal("expected target_content_truncated")
+	if _, ok := hook.Data["target_content_truncated"]; ok {
+		t.Fatal("target_content_truncated present")
 	}
-	if hook.Data["target_content_size"] != int64(len(large)) {
-		t.Fatalf("target_content_size = %v, want %d", hook.Data["target_content_size"], len(large))
+	if hook.Data["target_content_size"] != int64(len(large)) || hook.Data["target_content_base64"] != base64.StdEncoding.EncodeToString(large) {
+		t.Fatalf("target_content_size = %v, want %d and the whole base64", hook.Data["target_content_size"], len(large))
 	}
-	b64, _ := hook.Data["target_content_base64"].(string)
-	if len(b64) == 0 {
-		t.Fatal("expected target_content_base64")
+	if hook.Data["target_read_error"] != nil || hook.Data["evidence_partial"] != nil {
+		t.Fatalf("target_read_error = %v evidence_partial = %v, want neither", hook.Data["target_read_error"], hook.Data["evidence_partial"])
 	}
-	decoded, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		t.Fatalf("DecodeString target_content_base64: %v", err)
-	}
-	if len(decoded) != hookTargetMaxBytes {
-		t.Fatalf("decoded len = %d, want %d", len(decoded), hookTargetMaxBytes)
-	}
-	if hook.Data["target_read_error"] != nil {
-		t.Fatalf("unexpected target_read_error: %v", hook.Data["target_read_error"])
-	}
-	if hook.Data["target_sha1"] != nil {
-		t.Fatalf("target_sha1 = %v, want nil when truncated", hook.Data["target_sha1"])
-	}
-	if got, ok := hook.Data["target_file"].(map[string]any)["sha1"]; ok {
-		t.Fatalf("target_file.sha1 = %v, want absent when truncated", got)
-	}
-	if hook.Data["target_content_sha1"] == nil {
-		t.Fatal("expected target_content_sha1 hash of emitted prefix")
+	if want := sha1Sum(large); hook.Data["target_sha1"] != want || hook.Data["target_file"].(map[string]any)["sha1"] != want {
+		t.Fatalf("target_sha1 = %v, want %s in the record and its file object", hook.Data["target_sha1"], want)
 	}
 }
 
@@ -1636,21 +1492,18 @@ func TestLoginHooksHookTargetRejectsNonRegularAfterOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lstat %q: %v", regular, err)
 	}
-	_, _, _, _, err = readTargetCapped(fifo, regularFI, hookTargetMaxBytes)
+	_, _, _, err = readFileNoFollowInfo(fifo, regularFI)
 	if err == nil {
-		t.Fatal("readTargetCapped = nil, want error for non-regular opened file")
+		t.Fatal("readFileNoFollowInfo = nil, want error for non-regular opened file")
 	}
-	if !errors.Is(err, errHookNotRegular) {
-		t.Fatalf("error = %v, want %v", err, errHookNotRegular)
+	if !errors.Is(err, errOpenedNotRegular) {
+		t.Fatalf("error = %v, want %v", err, errOpenedNotRegular)
 	}
 }
 
-func TestLoginHooksProfilePayloadCapsLargeFiledata(t *testing.T) {
-	large := make([]byte, filedataMaxBytes+100)
-	for i := range large {
-		large[i] = 'Z'
-	}
-	bounded := sanitizeProfilePayload(map[string]any{
+func TestLoginHooksProfilePayloadKeepsLargeFiledata(t *testing.T) {
+	large := bytes.Repeat([]byte{'Z'}, 256<<10+100)
+	payload := sanitizeProfilePayload(map[string]any{
 		"PayloadType":       "com.apple.mcxloginscripts",
 		"PayloadIdentifier": "com.example.large",
 		"loginscripts": []any{
@@ -1660,28 +1513,26 @@ func TestLoginHooksProfilePayloadCapsLargeFiledata(t *testing.T) {
 			},
 		},
 	})
-	if bounded["PayloadIdentifier"] != "com.example.large" {
-		t.Fatalf("PayloadIdentifier = %v, want %q", bounded["PayloadIdentifier"], "com.example.large")
+	if payload["PayloadIdentifier"] != "com.example.large" {
+		t.Fatalf("PayloadIdentifier = %v, want %q", payload["PayloadIdentifier"], "com.example.large")
 	}
-	scripts, _ := bounded["loginscripts"].([]any)
+	scripts, _ := payload["loginscripts"].([]any)
 	item, _ := scripts[0].(map[string]any)
-	if item["filedata_truncated"] != true {
-		t.Fatal("expected filedata_truncated in bounded profile payload")
+	if _, ok := item["filedata_truncated"]; ok {
+		t.Fatal("filedata_truncated present in profile payload")
 	}
-	if item["filedata_size"] != len(large) {
-		t.Fatalf("filedata_size = %v, want %d", item["filedata_size"], len(large))
+	if item["filedata_size"] != len(large) || item["filedata_base64"] != base64.StdEncoding.EncodeToString(large) {
+		t.Fatalf("filedata_size = %v, want %d and the whole base64", item["filedata_size"], len(large))
 	}
 }
 
-func TestLoginHooksManagedScriptOversizedFiledata(t *testing.T) {
-	large := make([]byte, filedataMaxBytes+50)
+func TestLoginHooksSetBytesFieldKeepsAllBytes(t *testing.T) {
+	large := bytes.Repeat([]byte{'Z'}, 256<<10+50)
 	data := map[string]any{}
-	setCappedField(data, "filedata", large, filedataMaxBytes)
-	if data["filedata_truncated"] != true {
-		t.Fatal("expected filedata_truncated")
-	}
-	if data["filedata_size"] != len(large) {
-		t.Fatalf("filedata_size = %v, want %d", data["filedata_size"], len(large))
+	setBytesField(data, "filedata", large)
+	want := map[string]any{"filedata_size": len(large), "filedata_sha1": sha1Sum(large), "filedata_base64": base64.StdEncoding.EncodeToString(large)}
+	if !reflect.DeepEqual(data, want) {
+		t.Fatal("setBytesField did not keep all bytes")
 	}
 }
 
@@ -1696,6 +1547,18 @@ func TestLoginHooksManagedScriptWrongFiledataType(t *testing.T) {
 	script := firstRecordByKind(t, recs, kindManagedScript)
 	if script.Data["filedata_type_issue"] == nil {
 		t.Fatal("expected filedata_type_issue")
+	}
+	// The record keeps the non-byte filedata, so nothing is lost: no item
+	// failure, no evidence_partial and no partial run.
+	if other, _ := script.Data["item_other_keys"].(map[string]any); other["filedata"] != "not-bytes" {
+		t.Errorf("item_other_keys = %#v, want the non-byte filedata", script.Data["item_other_keys"])
+	}
+	if _, ok := script.Data["evidence_partial"]; ok {
+		t.Errorf("evidence_partial = %v, want absent", script.Data["evidence_partial"])
+	}
+	status := firstRecordByKind(t, recs, kindStatus)
+	if status.Data["partial"] != false || status.Data["item_errors"] != 0 {
+		t.Errorf("status partial/item_errors = %v/%v, want false/0", status.Data["partial"], status.Data["item_errors"])
 	}
 }
 
@@ -1936,33 +1799,34 @@ func itemFailed(data map[string]any) bool {
 	return ok
 }
 
-// D7: a capped field nested inside a decoded container (a truncated filedata
-// value inside the plist map) is a surfaced item failure.
-func TestItemFailedProfilePayloadTruncation(t *testing.T) {
-	large := bytes.Repeat([]byte{'Z'}, filedataMaxBytes+1)
+// D7: a failure key nested inside a decoded container (a script array of
+// the wrong shape inside the payload) is a surfaced item failure. Large
+// filedata is kept whole, and a non-byte filedata stays, so neither is a
+// failure.
+func TestItemFailedNestedPayloadFailure(t *testing.T) {
+	large := bytes.Repeat([]byte{'Z'}, 256<<10+1)
 	payload := map[string]any{
 		"PayloadType":       mcxScriptsDomain,
 		"PayloadIdentifier": "com.example.large",
 		"loginscripts":      []any{map[string]any{"filename": "x.sh", "filedata": large}},
 	}
-	rec := payloadProfileRecord(payload, mcxScriptsDomain, "root", &hooksState{})
-	if !itemFailed(rec.Data) {
-		t.Error("profile payload with truncated loginscripts filedata = not a failure, want failure")
+	if rec := payloadProfileRecord(payload, mcxScriptsDomain, "root", &hooksState{}); itemFailed(rec.Data) {
+		t.Error("profile payload with large loginscripts filedata = failure, want no failure")
 	}
-	if itemFailed(map[string]any{"other": map[string]any{"plist": map[string]any{"filedata_truncated": true}}}) {
+	if !itemFailed(map[string]any{"payload": map[string]any{"loginscripts": map[string]any{"scripts_parse_error": "x"}}}) {
+		t.Error("nested scripts_parse_error = not a failure, want failure")
+	}
+	if itemFailed(map[string]any{"payload": map[string]any{"loginscripts": []any{map[string]any{"filedata": "x", "filedata_type_issue": "x"}}}}) {
+		t.Error("nested filedata_type_issue = failure, want no failure")
+	}
+	if itemFailed(map[string]any{"other": map[string]any{"plist": map[string]any{"scripts_parse_error": "x"}}}) {
 		t.Error("plist-shaped key outside the known containers = failure, want no failure")
 	}
-	if itemFailed(map[string]any{"plist": map[string]any{"filedata_truncated": false}}) {
-		t.Error("nested filedata_truncated false = failure, want no failure")
-	}
-
 }
 
-// The profiles stdout cap equals the filedata cap, so a truncated filedata
-// cannot reach Stream; these payload item failures can.
+// These payload item failures reach Stream and set partial.
 func TestLoginHooksProfilePayloadItemFailureSetsPartial(t *testing.T) {
 	for name, scripts := range map[string]any{
-		"filedata type issue": []any{map[string]any{"filename": "x.sh", "filedata": "not-bytes"}},
 		"scripts parse error": "not-an-array",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1992,4 +1856,109 @@ func TestLoginHooksStatusContract(t *testing.T) {
 		t.Errorf("partial = %v, want false on an empty fixture", rec.Data["partial"])
 	}
 	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+}
+
+// A login script item keeps every key: the file record plist keeps the whole
+// item, and the managed_script record keeps the keys that it does not
+// promote in item_other_keys.
+func TestLoginHooksScriptItemKeepsEveryKey(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "com.apple.mcxloginscripts.plist")
+	writeBytes(t, managed, []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>loginscripts</key><array><dict>
+<key>filename</key><string>a.sh</string>
+<key>filedata</key><data>ZWNobyBoaQo=</data>
+<key>ExtraKey</key><string>kept</string>
+<key>Weight</key><real>nan</real>
+</dict></array></dict></plist>`))
+
+	recs := collectLoginHooks(t, testHooksModule(nil, []string{managed}, nil))
+	scripts := recordsByKind(recs, kindManagedScript)
+	if len(scripts) != 1 {
+		t.Fatalf("managed_script records = %d, want 1", len(scripts))
+	}
+	other, _ := scripts[0].Data["item_other_keys"].(map[string]any)
+	if scripts[0].Data["filename"] != "a.sh" || scripts[0].Data["filedata_sha1"] == nil || other["ExtraKey"] != "kept" || other["Weight"] != "NaN" {
+		t.Fatalf("managed_script record = %v, want filename, filedata fields and item_other_keys", scripts[0].Data)
+	}
+	files := recordsByKind(recs, kindFile)
+	if len(files) != 1 {
+		t.Fatalf("file records = %d, want 1", len(files))
+	}
+	plistValue, _ := files[0].Data["plist"].(map[string]any)
+	items, _ := plistValue["loginscripts"].([]any)
+	item, _ := items[0].(map[string]any)
+	if item["ExtraKey"] != "kept" || item["Weight"] != "NaN" || item["filedata_base64"] == nil {
+		t.Fatalf("file record plist item = %v, want every key", item)
+	}
+	for _, rec := range recs {
+		if _, err := rec.JSONLine(); err != nil {
+			t.Fatalf("record %v does not encode: %v", rec.Data["record_kind"], err)
+		}
+	}
+}
+
+// A preference plist read that fails after some bytes keeps them on the file
+// record as a prefix, and the record and the status are partial.
+func TestLoginHooksPlistReadFailureKeepsPrefix(t *testing.T) {
+	dir := t.TempDir()
+	pref := filepath.Join(dir, "prefs.plist")
+	writeBytes(t, pref, buildLoginHookPlist("LoginHook", "/tmp/hook.sh"))
+	prefix := []byte("<?xml version=")
+	oldRead := loginHooksReadFile
+	t.Cleanup(func() { loginHooksReadFile = oldRead })
+	loginHooksReadFile = func(p string, _ os.FileInfo) ([]byte, []string, error) {
+		return nil, nil, &partialFileReadError{cause: fmt.Errorf("read %s: %w", p, syscall.EIO), raw: prefix, originalLength: 512}
+	}
+
+	recs := collectLoginHooks(t, testHooksModule([]string{pref}, nil, nil))
+	files := recordsByKind(recs, kindFile)
+	if len(files) != 1 {
+		t.Fatalf("file records = %d, want 1", len(files))
+	}
+	d := files[0].Data
+	if d["read_error"] == nil || d["plist_raw_base64"] != base64.StdEncoding.EncodeToString(prefix) || d["plist_raw_prefix_sha1"] != sha1Sum(prefix) ||
+		d["plist_raw_original_length"] != int64(512) || d["plist_raw_truncated"] != true || d["evidence_partial"] != true {
+		t.Fatalf("file record = %v, want read_error and the plist_raw prefix fields with evidence_partial", d)
+	}
+	if status := firstRecordByKind(t, recs, kindStatus); status.Data["partial"] != true {
+		t.Errorf("partial = %v, want true", status.Data["partial"])
+	}
+}
+
+// profiles stderr larger than 1 MiB is kept whole on the profiles_output
+// record.
+func TestLoginHooksLargeProfilesStderrKeptWhole(t *testing.T) {
+	stderr := strings.Repeat("warning: padding\n", (1<<20)/17+1)
+	m := newProfilesOnlyModule(func(context.Context) profilesCommandResult {
+		return profilesCommandResult{Attempted: true, Stderr: stderr}
+	})
+	out := firstRecordByKind(t, collectLoginHooks(t, m), kindProfiles)
+	if out.Data["profiles_command_stderr"] != strings.TrimSpace(stderr) {
+		t.Fatalf("profiles_command_stderr = %d bytes, want all %d bytes", len(fmt.Sprint(out.Data["profiles_command_stderr"])), len(strings.TrimSpace(stderr)))
+	}
+}
+
+// profiles stdout and stderr that are not valid UTF-8 go to the _base64
+// fields with every byte. trimValidText trims only valid UTF-8 text, so the
+// white space around invalid bytes stays.
+func TestLoginHooksProfilesNonUTF8KeepsExactBase64(t *testing.T) {
+	const stdout = " <plist>\xff\xfe</plist>\n"
+	const stderr = "\tprofiles: bad \xff\xfe\n"
+	if got := trimValidText(stdout); got != stdout {
+		t.Fatalf("trimValidText(invalid) = %q, want %q", got, stdout)
+	}
+	if got := trimValidText("  ok \n"); got != "ok" {
+		t.Fatalf("trimValidText(valid) = %q, want %q", got, "ok")
+	}
+	data := map[string]any{}
+	addProfilesStatus(data, false, profilesCommandResult{Attempted: true, Stdout: stdout, Stderr: stderr})
+	for field, raw := range map[string]string{"profiles_output_raw": stdout, "profiles_command_stderr": stderr} {
+		if want := base64.StdEncoding.EncodeToString([]byte(raw)); data[field+"_base64"] != want {
+			t.Errorf("%s_base64 = %#v, want %q", field, data[field+"_base64"], want)
+		}
+		if _, ok := data[field]; ok {
+			t.Errorf("%s = %#v, want absent", field, data[field])
+		}
+	}
 }

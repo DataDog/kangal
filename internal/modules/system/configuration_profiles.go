@@ -32,12 +32,11 @@ const (
 	configProfilesTimeout    = 10 * time.Second
 	configProfilesSource     = "profiles show -all -output stdout-xml"
 
-	recordKindConfigProfile            = "configuration_profile"
-	recordKindConfigProfilesStatus     = collection.StatusRecordKind
-	recordKindUnparsedOutput           = "unparsed_output"
-	recordKindMalformedScope           = "malformed_scope"
-	recordKindMalformedProfileEntry    = "malformed_profile_entry"
-	maxConfigProfileRecordEncodedBytes = 920 << 10 // 920 KiB, mirrors git_hooks maxHookRecordEncodedBytes.
+	recordKindConfigProfile         = "configuration_profile"
+	recordKindConfigProfilesStatus  = collection.StatusRecordKind
+	recordKindUnparsedOutput        = "unparsed_output"
+	recordKindMalformedScope        = "malformed_scope"
+	recordKindMalformedProfileEntry = "malformed_profile_entry"
 )
 
 var configProfilesReportedCountRE = regexp.MustCompile(`There (?:are|is) ([0-9]+) configuration profiles? installed`)
@@ -116,7 +115,6 @@ type configProfilesStats struct {
 	outputsUnparsed       int
 	payloadEntriesSkipped int
 	payloadTypesUnparsed  int
-	payloadItemsSkipped   int
 	profilesReported      *int
 }
 
@@ -284,7 +282,6 @@ func addConfigProfilesStats(st *collection.Status, stats *configProfilesStats) {
 	st.Add("outputs_unparsed_count", stats.outputsUnparsed)
 	st.Add("payload_entries_skipped", stats.payloadEntriesSkipped)
 	st.Add("payload_types_unparsed_count", stats.payloadTypesUnparsed)
-	st.Add("payload_items_skipped", stats.payloadItemsSkipped)
 	if stats.profilesReported != nil {
 		st.Add("profiles_reported_count", *stats.profilesReported)
 	}
@@ -388,7 +385,7 @@ func (m configProfilesModule) buildRecord(profile map[string]any, scope, hostnam
 		data["evidence_partial"] = true
 	}
 
-	rec := newRecord(
+	return newRecord(
 		configProfilesModuleName,
 		configProfilesCategory,
 		"kangal",
@@ -400,17 +397,6 @@ func (m configProfilesModule) buildRecord(profile map[string]any, scope, hostnam
 		username,
 		data,
 	)
-	if encoded, err := rec.JSONLine(); err != nil {
-		log.Debug().Msg("configuration_profiles: could not size-check profile record")
-	} else if len(encoded) > maxConfigProfileRecordEncodedBytes {
-		delete(data, "payload_items")
-		data["payload_items_omitted"] = true
-		data["payload_items_bytes"] = len(encoded)
-		data["evidence_partial"] = true
-		stats.payloadItemsSkipped++
-		rec.Data = data
-	}
-	return rec
 }
 
 // extractPayloadItems walks the ProfileItems array of a profile dict and

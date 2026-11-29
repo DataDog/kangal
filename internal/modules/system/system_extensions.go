@@ -1039,7 +1039,7 @@ func normalizePlistValue(v any) any {
 	case time.Time:
 		return t.UTC().Format(time.RFC3339Nano)
 	default:
-		return t
+		return encodePayloadValue(t)
 	}
 }
 

@@ -38,7 +38,7 @@ func TestDirectoryReportRawSnapshotAndErrors(t *testing.T) {
 			})
 			out := data["stdout"].(map[string]any)
 			bytes, err := base64.StdEncoding.DecodeString(out["base64"].(string))
-			if err != nil || string(bytes) != raw || out["stream_sha1"] != sha1Sum([]byte(raw)) || out["stream_length"] != int64(len(raw)) || out["truncated"] != false || out["capture_completed"] != true {
+			if err != nil || string(bytes) != raw || out["stream_sha1"] != sha1Sum([]byte(raw)) || out["stream_length"] != len(raw) || out["capture_completed"] != true {
 				t.Fatalf("raw evidence=%v", out)
 			}
 			if data["evidence_partial"] != fail || data["command_file"] == nil || data["finished_at"] == nil {
@@ -61,8 +61,8 @@ func TestDirectoryReportRawSnapshotAndErrors(t *testing.T) {
 		})
 	}
 }
-func TestDirectoryReportCombinedBoundAndWholeHashes(t *testing.T) {
-	first := strings.Repeat("a", directoryReportLimit-4)
+func TestDirectoryReportKeepsLargeOutputWhole(t *testing.T) {
+	first := strings.Repeat("a", 9<<20)
 	last := strings.Repeat("z", 1024)
 	data := collectDirectoryReport(t.Context(), func(_ context.Context, stdout, stderr io.Writer) error {
 		if _, err := io.WriteString(stdout, first); err != nil {
@@ -72,8 +72,24 @@ func TestDirectoryReportCombinedBoundAndWholeHashes(t *testing.T) {
 		return err
 	})
 	out, diagnostic := data["stdout"].(map[string]any), data["stderr"].(map[string]any)
-	if out["retained_length"].(int)+diagnostic["retained_length"].(int) != directoryReportLimit || diagnostic["retained_length"] != 4 || diagnostic["stream_length"] != int64(1024) || diagnostic["stream_sha1"] != sha1Sum([]byte(last)) || diagnostic["truncated"] != true || data["evidence_partial"] != true {
-		t.Fatal("combined prefix/hash limit failed")
+	if out["text"] != first || out["stream_length"] != len(first) || out["stream_sha1"] != sha1Sum([]byte(first)) {
+		t.Errorf("stdout keeps %d of %d bytes, want the whole stream", out["stream_length"], len(first))
+	}
+	if diagnostic["text"] != last || diagnostic["stream_length"] != len(last) || diagnostic["stream_sha1"] != sha1Sum([]byte(last)) {
+		t.Errorf("stderr = %v, want the whole stream", diagnostic["stream_length"])
+	}
+	if data["evidence_partial"] != false || len(data["errors"].([]string)) != 0 {
+		t.Errorf("evidence_partial = %v, errors = %v, want a complete report", data["evidence_partial"], data["errors"])
+	}
+	for _, key := range []string{"retention_limit"} {
+		if _, ok := data[key]; ok {
+			t.Errorf("report has %s, want no retention limit", key)
+		}
+	}
+	for _, key := range []string{"truncated", "retained_length"} {
+		if _, ok := out[key]; ok {
+			t.Errorf("stdout has %s, want no retention keys", key)
+		}
 	}
 }
 func TestDirectoryReportCancellation(t *testing.T) {

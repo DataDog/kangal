@@ -8,16 +8,12 @@ package system
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 
-	"github.com/DataDog/kangal/internal/types"
 	"howett.net/plist"
 )
-
-const maxPlistFileBytes = 8 << 20 // BOUNDS
 
 func decodePlist(path string) (map[string]any, []byte, error) {
 	parsed, raw, _, err := decodePlistOpened(path)
@@ -27,7 +23,7 @@ func decodePlist(path string) (map[string]any, []byte, error) {
 // decodePlistOpened is decodePlist that also returns the fstat of the file
 // that it read (nil when the open or the fstat fails).
 func decodePlistOpened(path string) (map[string]any, []byte, os.FileInfo, error) {
-	raw, opened, err := readRegularFileInfo(path, maxPlistFileBytes)
+	raw, opened, err := readRegularFileInfo(path)
 	if err != nil {
 		return nil, nil, opened, err
 	}
@@ -85,6 +81,9 @@ func normalizeRelaxedAppleXMLPlist(raw []byte) ([]byte, bool) {
 }
 
 // addPlistReadEvidence keeps failed reads separate from full-file hashes.
+// evidence_partial is true only when bytes are lost: a read that failed
+// after some bytes, or a failure that kept no bytes. A plist that does not
+// decode but whose bytes the record keeps whole is not partial (OUT-7).
 func addPlistReadEvidence(data map[string]any, field string, raw []byte, readErr error) {
 	var partial *partialFileReadError
 	if errors.As(readErr, &partial) {
@@ -101,35 +100,9 @@ func addPlistReadEvidence(data map[string]any, field string, raw []byte, readErr
 		if readErr != nil {
 			data[field+"_base64"] = base64.StdEncoding.EncodeToString(raw)
 		}
+		return
 	}
 	if readErr != nil {
 		data["evidence_partial"] = true
-	}
-}
-
-// keepPlistBytesForLargeValue keeps the file bytes when the decoded plist is large.
-func keepPlistBytesForLargeValue(record *types.Record, raw []byte) {
-	data := record.Data
-	if data["plist"] == nil {
-		return
-	}
-	const maxPlistValueBytes = 920 << 10 // BOUNDS
-	encoded, err := record.JSONLine()
-	if err != nil || len(encoded)+1 > maxPlistValueBytes {
-		var value bytes.Buffer
-		encoder := json.NewEncoder(&value)
-		encoder.SetEscapeHTML(false)
-		valueErr := encoder.Encode(data["plist"])
-		data["plist"] = nil
-		data["plist_truncated"] = true
-		if err == nil {
-			if valueErr == nil {
-				data["plist_encoded_length"] = value.Len() - 1
-			}
-		} else {
-			data["parse_error"] = err.Error()
-			data["evidence_partial"] = true
-		}
-		data["plist_raw_base64"] = base64.StdEncoding.EncodeToString(raw)
 	}
 }

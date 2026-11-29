@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -33,9 +32,6 @@ const (
 	dyldEnvironmentCategory   = "system"
 
 	dyldRecordKindVariable = "dyld_variable"
-	// dyldRecordKindSkipped is the item record of a path that a limit
-	// leaves out of the DYLD check, fully or in part (R11).
-	dyldRecordKindSkipped = "skipped_path"
 
 	dyldSourceLaunchd          = "launchd_environment"
 	dyldSourceAppLSEnvironment = "app_lsenvironment"
@@ -50,9 +46,6 @@ const (
 	dyldRoleVersionedLibrarySearchPath   = "versioned_library_search_path"
 	dyldRoleVersionedFrameworkSearchPath = "versioned_framework_search_path"
 	dyldRoleNonPathVariable              = "non_path_dyld_variable"
-
-	maxDyldAppWalkDepth     = 12
-	maxDyldDylibEnrichments = 32
 )
 
 var (
@@ -175,14 +168,10 @@ type dyldEnvironmentStats struct {
 	launchctlGUIScopesUnavailable int
 	dyldVariablesFound            int
 	dylibsEnriched                int
-	dylibEnrichmentsCapped        int
 	checksumFailed                int
 	malformedEnvironmentBlocks    int
 	plistUnparsed                 int
 	plistReadErrors               int
-	depthSkipped                  int
-	shellTruncatedSkipped         int
-	shellLimitSkipped             int
 	shellSymlinks                 int
 	shellNonRegularFiles          int
 	errorRecords                  int
@@ -317,7 +306,6 @@ func (w *dyldEnvironmentWalk) reportPlistError(ctx context.Context, path string,
 		w.st.Issue(collection.Issue{Kind: "read", Path: path, Error: readErr.Error()})
 	} else {
 		// The record keeps every byte of the file (R4).
-		delete(data, "evidence_partial")
 		w.stats.plistUnparsed++
 	}
 	data["path"] = path
@@ -345,7 +333,7 @@ func (w *dyldEnvironmentWalk) emitMalformedEnvironment(path, sourceType, field s
 		"source_type": sourceType,
 		"path":        path,
 		"error":       errMsg,
-		field:         raw,
+		field:         encodePayloadValue(raw),
 	})
 }
 
@@ -587,22 +575,6 @@ func (w *dyldEnvironmentWalk) walkAppRoot(ctx context.Context, root string, home
 		if path == root {
 			return nil
 		}
-		depth := pathDepth(root, path)
-		if depth > maxDyldAppWalkDepth {
-			if d.IsDir() {
-				log.Debug().Str("path", path).Int("depth", depth).Msg("dyld_environment: max app walk depth reached; not descending further")
-				if err := w.depthSkipped(path, fmt.Sprintf("max app walk depth %d reached; directory not read", maxDyldAppWalkDepth), home); err != nil {
-					return err
-				}
-				return filepath.SkipDir
-			}
-			if strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
-				log.Debug().Str("path", path).Int("depth", depth).Msg("dyld_environment: max app walk depth reached; app entry not inspected")
-				return w.depthSkipped(path, fmt.Sprintf("max app walk depth %d reached; app entry not inspected", maxDyldAppWalkDepth), home)
-			}
-			return nil
-		}
-
 		if !strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
 			return nil
 		}
@@ -691,115 +663,104 @@ func (w *dyldEnvironmentWalk) scanShellStartupFiles(ctx context.Context) error {
 		resolver = func(context.Context) shellStartupTargets { return targets }
 	}
 	shellStartup := shellStartupModule{targetsResolver: resolver}
-	err := shellStartup.Stream(ctx, w.run, func(r types.Record) error {
-		if r.Data == nil {
-			return nil
-		}
-		if r.Data["record_kind"] == collection.StatusRecordKind {
-			// Keep the nested status also after cancellation.
-			w.stats.shellStartupStatus = cloneMapAny(r.Data)
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch r.Data["record_kind"] {
-		case collection.ErrorRecordKind:
-			return w.forwardShellStartupError(r)
-		case collection.ExcludedRecordKind:
-			// A path that the shell startup scan leaves out by design is
-			// left out here too (R6).
-			return w.forwardShellStartupExclusion(r)
-		case shellStartupKindFile:
-		default:
-			log.Debug().
-				Str("source_path", r.SourcePath).
-				Interface("record_kind", r.Data["record_kind"]).
-				Msg("dyld_environment: shell startup record kind not inspected for DYLD assignments")
-			return w.shellFileFailure(ctx, r, "inspect", fmt.Errorf("shell startup record kind %v not inspected for DYLD assignments", r.Data["record_kind"]))
-		}
-		if reason, ok := r.Data["skip_reason"].(string); ok && reason != "" {
-			// The shell startup scan left the path out because of a limit:
-			// the path is skipped here too (R11).
-			w.stats.shellLimitSkipped++
-			return w.emitSkippedPath(r.SourcePath, "shell startup file not collected: "+reason, r.Username, shellFileFields(r))
-		}
-		if issue := shellNotReadByDesign(r.Data); issue != "" {
-			// The nested scan does not read a symbolic link or a file that is
-			// not regular, by design. Its record is complete and the nested
-			// scan queues the link target, so this is not a failed source.
-			log.Debug().Str("path", r.SourcePath).Str("integrity_issue", issue).Msg("dyld_environment: shell startup entry not read by design; no DYLD check")
-			if issue == "symbolic_link" {
-				w.stats.shellSymlinks++
-			} else {
-				w.stats.shellNonRegularFiles++
-			}
-			return nil
-		}
-		content, ok, contentErr := shellRecordContent(r.Data)
-		if !ok {
-			return w.addShellStartupFileIssue(ctx, r, contentErr)
-		}
-		w.stats.shellFilesChecked++
-		sourceTruncated := boolFromAny(r.Data["content_truncated"]) || boolFromAny(r.Data["directives_possibly_incomplete"])
-		if sourceTruncated {
-			log.Debug().Str("path", r.SourcePath).Msg("dyld_environment: shell startup content truncated; DYLD assignments may be incomplete")
-			// The DYLD check reads only the captured prefix (U6).
-			w.stats.shellTruncatedSkipped++
-			msg := "shell startup content truncated; DYLD assignments after captured content may be missed"
-			w.st.Issue(collection.Issue{Kind: "file_truncated", Path: r.SourcePath, Error: msg, Account: r.Username})
-			if err := w.emitSkippedPath(r.SourcePath, msg, r.Username, shellFileFields(r)); err != nil {
-				return err
-			}
-		}
-		assignments := parseDyldShellAssignments(content)
-		if len(assignments) == 0 {
-			return nil
-		}
-		carrier := map[string]any{
-			"scope":        r.Data["scope"],
-			"load_phase":   r.Data["load_phase"],
-			"shell_family": r.Data["shell_family"],
-			"home":         r.Data["home"],
-			"home_user":    r.Data["home_user"],
-		}
-		for _, key := range []string{"source_type", "referenced_by", "reference_kind", "reference_directive", "ref_depth"} {
-			if v, ok := r.Data[key]; ok {
-				carrier[key] = v
-			}
-		}
-		if sourceTruncated {
-			carrier["source_content_truncated"] = true
-		}
-		file, _ := r.Data["file"].(map[string]any)
-		home, _ := r.Data["home"].(string)
-		for _, a := range assignments {
-			source := dyldSource{
-				SourceType: dyldSourceShell,
-				SourcePath: r.SourcePath,
-				Hostname:   r.Hostname,
-				Username:   r.Username,
-				EventTime:  r.EventTime,
-				EventDesc:  r.EventTimeDesc,
-				File:       file,
-				Carrier:    carrier,
-				Assignment: a.Raw,
-				Home:       home,
-			}
-			if err := w.emitVariableRecord(ctx, source, dyldVariableMatch{
-				Name:      a.Variable,
-				Value:     a.Value,
-				ValueText: stripMatchingQuotes(a.Value),
-				ValueType: "string",
-				PathRole:  dyldPathRole(a.Variable),
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	err := shellStartup.Stream(ctx, w.run, func(r types.Record) error { return w.inspectShellRecord(ctx, r) })
 	w.addShellStartupPartial()
 	return err
+}
+
+// inspectShellRecord checks one record of the nested shell startup scan for
+// DYLD assignments, and forwards its failures and exclusions.
+func (w *dyldEnvironmentWalk) inspectShellRecord(ctx context.Context, r types.Record) error {
+	if r.Data == nil {
+		return nil
+	}
+	if r.Data["record_kind"] == collection.StatusRecordKind {
+		// Keep the nested status also after cancellation.
+		w.stats.shellStartupStatus = cloneMapAny(r.Data)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch r.Data["record_kind"] {
+	case collection.ErrorRecordKind:
+		return w.forwardShellStartupError(r)
+	case collection.ExcludedRecordKind:
+		// A path that the shell startup scan leaves out by design is
+		// left out here too (R6).
+		return w.forwardShellStartupExclusion(r)
+	case shellStartupKindFile:
+	default:
+		log.Debug().
+			Str("source_path", r.SourcePath).
+			Interface("record_kind", r.Data["record_kind"]).
+			Msg("dyld_environment: shell startup record kind not inspected for DYLD assignments")
+		return w.shellFileFailure(ctx, r, "inspect", fmt.Errorf("shell startup record kind %v not inspected for DYLD assignments", r.Data["record_kind"]))
+	}
+	if issue := shellNotReadByDesign(r.Data); issue != "" {
+		// The nested scan does not read a symbolic link or a file that is
+		// not regular, by design. Its record is complete and the nested
+		// scan queues the link target, so this is not a failed source.
+		log.Debug().Str("path", r.SourcePath).Str("integrity_issue", issue).Msg("dyld_environment: shell startup entry not read by design; no DYLD check")
+		if issue == "symbolic_link" {
+			w.stats.shellSymlinks++
+		} else {
+			w.stats.shellNonRegularFiles++
+		}
+		return nil
+	}
+	if readErr, _ := r.Data["read_error"].(string); readErr != "" {
+		// The nested scan could not read the whole file. A prefix that
+		// it kept is not the whole file, so the DYLD check fails here.
+		return w.addShellStartupFileIssue(ctx, r, nil)
+	}
+	content, ok, contentErr := shellRecordContent(r.Data)
+	if !ok {
+		return w.addShellStartupFileIssue(ctx, r, contentErr)
+	}
+	w.stats.shellFilesChecked++
+	assignments := parseDyldShellAssignments(content)
+	if len(assignments) == 0 {
+		return nil
+	}
+	carrier := map[string]any{
+		"scope":        r.Data["scope"],
+		"load_phase":   r.Data["load_phase"],
+		"shell_family": r.Data["shell_family"],
+		"home":         r.Data["home"],
+		"home_user":    r.Data["home_user"],
+	}
+	for _, key := range []string{"source_type", "referenced_by", "reference_kind", "reference_directive", "ref_depth"} {
+		if v, ok := r.Data[key]; ok {
+			carrier[key] = v
+		}
+	}
+	file, _ := r.Data["file"].(map[string]any)
+	home, _ := r.Data["home"].(string)
+	for _, a := range assignments {
+		source := dyldSource{
+			SourceType: dyldSourceShell,
+			SourcePath: r.SourcePath,
+			Hostname:   r.Hostname,
+			Username:   r.Username,
+			EventTime:  r.EventTime,
+			EventDesc:  r.EventTimeDesc,
+			File:       file,
+			Carrier:    carrier,
+			Assignment: a.Raw,
+			Home:       home,
+		}
+		if err := w.emitVariableRecord(ctx, source, dyldVariableMatch{
+			Name:      a.Variable,
+			Value:     a.Value,
+			ValueText: stripMatchingQuotes(a.Value),
+			ValueType: "string",
+			PathRole:  dyldPathRole(a.Variable),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // forwardShellStartupError records a failed source of the nested shell
@@ -840,37 +801,6 @@ func (w *dyldEnvironmentWalk) forwardShellStartupExclusion(r types.Record) error
 	return w.st.Excluded("shell_entries_excluded", path, reason)
 }
 
-// depthSkipped records a path that the app walk leaves out because of the
-// depth limit (U5): an issue, app_depth_limit_skipped and a skipped_path
-// item record (R11).
-func (w *dyldEnvironmentWalk) depthSkipped(path, errMsg string, home userHome) error {
-	w.stats.depthSkipped++
-	w.st.Issue(collection.Issue{Kind: "max_depth", Path: path, Error: errMsg, Account: home.Username})
-	fields := map[string]any{"source_type": dyldSourceAppLSEnvironment}
-	if home.Home != "" {
-		fields["home"] = home.Home
-	}
-	if home.Username != "" {
-		fields["home_user"] = home.Username
-	}
-	return w.emitSkippedPath(path, errMsg, home.Username, fields)
-}
-
-// emitSkippedPath emits one skipped_path item record for a path that a limit
-// leaves out of the DYLD check, fully or in part (R11). The record has
-// skip_reason and evidence_partial, so the status is partial (R5). fields
-// are more descriptive keys.
-func (w *dyldEnvironmentWalk) emitSkippedPath(path, reason, username string, fields map[string]any) error {
-	data := make(map[string]any, len(fields)+4)
-	maps.Copy(data, fields)
-	data["record_kind"] = dyldRecordKindSkipped
-	data["path"] = path
-	data["skip_reason"] = reason
-	data["evidence_partial"] = true
-	return w.st.Emit(newRecord(dyldEnvironmentModuleName, dyldEnvironmentCategory, "kangal", w.collectedAt, w.collectedAt,
-		"collection_time (path skipped by a limit)", path, cachedHostname(), username, data))
-}
-
 // dyldShellRecordFields maps the keys of a nested shell startup record to
 // the keys that this module keeps for the file (R10).
 var dyldShellRecordFields = map[string]string{
@@ -878,9 +808,7 @@ var dyldShellRecordFields = map[string]string{
 	"record_kind":         "shell_record_kind",
 	"file":                "file",
 	"read_error":          "read_error",
-	"skip_reason":         "shell_skip_reason",
 	"integrity_issues":    "integrity_issues",
-	"content_truncated":   "content_truncated",
 	"scope":               "shell_scope",
 	"load_phase":          "shell_load_phase",
 	"shell_family":        "shell_family",
@@ -1054,7 +982,7 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 	}
 	if match.Value != nil {
 		if rawString, ok := match.Value.(string); !ok || rawString != match.ValueText {
-			data["value_raw"] = match.Value
+			data["value_raw"] = encodePayloadValue(match.Value)
 		}
 	}
 	if source.File != nil {
@@ -1064,7 +992,7 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 		data["carrier"] = source.Carrier
 	}
 	if source.EnvBlock != nil {
-		data["environment_variables"] = source.EnvBlock
+		data["environment_variables"] = encodePayloadValue(source.EnvBlock)
 	}
 	if source.Assignment != "" {
 		data["assignment"] = source.Assignment
@@ -1080,7 +1008,6 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 	if role == dyldRoleInsertedLibrary {
 		var dylibs []map[string]any
 		seenDylibs := map[string]struct{}{}
-		skippedEnrichments := 0
 		for _, p := range paths {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1094,10 +1021,6 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 				continue
 			}
 			seenDylibs[canon] = struct{}{}
-			if len(dylibs) >= maxDyldDylibEnrichments {
-				skippedEnrichments++
-				continue
-			}
 			info, reasons := w.buildDyldDylibInfo(ctx, p.Path)
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1105,19 +1028,6 @@ func (w *dyldEnvironmentWalk) emitVariableRecord(ctx context.Context, source dyl
 			dylibs = append(dylibs, info)
 			anomalyReasons = append(anomalyReasons, reasons...)
 			w.stats.dylibsEnriched++
-		}
-		if skippedEnrichments > 0 {
-			// The record keeps every dylib path in the variable value. The
-			// cap only stops the enrichment of more dylibs, so it does not
-			// set evidence_partial (R20).
-			data["dylib_enrichment_truncated"] = true
-			data["dylib_enrichment_skipped_count"] = skippedEnrichments
-			w.stats.dylibEnrichmentsCapped += skippedEnrichments
-			log.Debug().
-				Str("source_path", source.SourcePath).
-				Int("max_enrichments", maxDyldDylibEnrichments).
-				Int("skipped", skippedEnrichments).
-				Msg("dyld_environment: inserted dylib enrichment cap reached")
 		}
 		if len(dylibs) > 0 {
 			data["dylibs"] = dylibs
@@ -1177,14 +1087,10 @@ func (w *dyldEnvironmentWalk) addStatus() {
 	st.Add("launchctl_gui_scopes_excluded", w.stats.launchctlGUIScopesUnavailable)
 	st.Add("dyld_variables_emitted", w.stats.dyldVariablesFound)
 	st.Add("dylibs_enriched_count", w.stats.dylibsEnriched)
-	st.Add("dylib_enrichments_capped_count", w.stats.dylibEnrichmentsCapped)
 	st.Add("checksum_failed_count", w.stats.checksumFailed)
 	st.Add("malformed_environment_emitted", w.stats.malformedEnvironmentBlocks)
 	st.Add("plist_unparsed_count", w.stats.plistUnparsed)
 	st.Add("plist_read_errors", w.stats.plistReadErrors)
-	st.Add("app_depth_limit_skipped", w.stats.depthSkipped)
-	st.Add("shell_truncated_files_skipped", w.stats.shellTruncatedSkipped)
-	st.Add("shell_limit_skipped", w.stats.shellLimitSkipped)
 	st.Add("shell_symlinks_count", w.stats.shellSymlinks)
 	st.Add("shell_non_regular_files_count", w.stats.shellNonRegularFiles)
 	st.Add("shell_entries_excluded", 0)
@@ -1608,7 +1514,7 @@ func resolveLaunchctlEnvironmentVariable(ctx context.Context, scope dyldLaunchct
 	defer cancel()
 	args := []string{"getenv", variable}
 	if strings.HasPrefix(scope.Name, "gui/") {
-		args = []string{"asuser", strconv.FormatUint(scope.UID, 10), "launchctl", "getenv", variable}
+		args = []string{"asuser", strconv.FormatUint(scope.UID, 10), launchctlPath, "getenv", variable}
 	}
 	cmd := launchctlCommand(callCtx, args...)
 	output, err := cmd.CombinedOutput()
@@ -1709,12 +1615,4 @@ func dedupeCleanPaths(paths []string) []string {
 		out = append(out, path)
 	}
 	return out
-}
-
-func pathDepth(root, path string) int {
-	rel, err := filepath.Rel(root, path)
-	if err != nil || rel == "." {
-		return 0
-	}
-	return strings.Count(rel, string(os.PathSeparator)) + 1
 }

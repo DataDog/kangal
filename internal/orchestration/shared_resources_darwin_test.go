@@ -227,7 +227,7 @@ func TestPlanExecuteRunsOneUnifiedLogProcessForMultipleModules(t *testing.T) {
 	providers := resourceProviders{
 		unifiedLog: func(ctx context.Context, request unifiedLogRequest) (liveSource, collection.RunOption, error) {
 			factoryCalls.Add(1)
-			source, handles, err := newUnifiedLogSource(ctx, request, runner.run, 2, unifiedLogMaxLineBytes)
+			source, handles, err := newUnifiedLogSource(ctx, request, runner.run, 2)
 			if err != nil {
 				return nil, nil, err
 			}

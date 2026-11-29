@@ -187,17 +187,6 @@ func (m btmLoginItemsModule) collect(ctx context.Context, run *collection.Run, s
 		eventTime, eventDesc := meta.eventTime()
 
 		var notRead *btmStoreNotReadError
-		var oversize *btmStoreOversizeError
-		if errors.As(readErr, &oversize) {
-			// The store is above the BOUNDS limit: the file record keeps the
-			// prefix that Kangal read (never drop data), and evidence_partial
-			// marks the missing tail (R11).
-			log.Debug().Err(readErr).Str("path", target.BTMPath).Str("user", target.Username).Msg("btm_login_items: store above read limit; emitting file record with prefix")
-			if err := emit(buildBTMOversizeStoreRecord(target, meta, eventTime, eventDesc, oversize)); err != nil {
-				return err
-			}
-			continue
-		}
 		if errors.As(readErr, &notRead) {
 			// The store is not read by design (R18): the file record keeps
 			// the Lstat metadata. Except for a symbolic link,
@@ -411,8 +400,21 @@ type btmArchiveSummary struct {
 	Version     int64
 	ObjectCount int
 	Top         map[string]any
-	FileSHA1    string
-	FileLength  int
+	// StoreTop is the full $top view for the store record: only objects
+	// that have their own record (BackgroundItems, containers) are uid
+	// references, so root-only values stay in the output once.
+	StoreTop   map[string]any
+	FileSHA1   string
+	FileLength int
+}
+
+// storeMap is toMap with the full $top view, for the one store record.
+func (s btmArchiveSummary) storeMap() map[string]any {
+	out := s.toMap()
+	if len(s.StoreTop) > 0 {
+		out["top"] = s.StoreTop
+	}
+	return out
 }
 
 func (s btmArchiveSummary) toMap() map[string]any {
@@ -523,10 +525,10 @@ func btmStoreFailure(target btmLoginItemTarget, stage string, err error, meta *f
 }
 
 func buildBTMLoginItemsErrorRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, parseErr error, raw []byte) types.Record {
-	fields := map[string]any{"parse_error": parseErr.Error()}
-	if len(raw) > 0 {
-		fields["raw_btm_sha1"] = sha1Sum(raw)
-		fields["raw_btm_base64"] = base64.StdEncoding.EncodeToString(raw)
+	fields := map[string]any{
+		"parse_error":    parseErr.Error(),
+		"raw_btm_sha1":   sha1Sum(raw),
+		"raw_btm_base64": base64.StdEncoding.EncodeToString(raw),
 	}
 	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
 }
@@ -543,21 +545,6 @@ func buildBTMUnreadStoreRecord(target btmLoginItemTarget, meta fileMetadata, eve
 	}
 	if notRead.Issue != "" {
 		fields["integrity_issues"] = []string{notRead.Issue}
-	}
-	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
-}
-
-// buildBTMOversizeStoreRecord returns the file record of a store above the
-// BOUNDS limit. The record keeps the prefix that Kangal read, so
-// evidence_partial is true.
-func buildBTMOversizeStoreRecord(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, oversize *btmStoreOversizeError) types.Record {
-	fields := map[string]any{
-		"skip_reason":           oversize.Error(),
-		"evidence_partial":      true,
-		"raw_btm_truncated":     true,
-		"raw_btm_original_size": oversize.OriginalSize,
-		"raw_btm_prefix_sha1":   sha1Sum(oversize.Prefix),
-		"raw_btm_prefix_base64": base64.StdEncoding.EncodeToString(oversize.Prefix),
 	}
 	return buildBTMFileRecord(target, meta, eventTime, eventDesc, fields)
 }
@@ -602,7 +589,8 @@ func buildBTMFileRecord(target btmLoginItemTarget, meta fileMetadata, eventTime 
 }
 
 func buildBTMLoginItemRecords(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, archive parsedBTMArchive) []types.Record {
-	records := make([]types.Record, 0, len(archive.Items)+len(archive.UnreconciledItems)+len(archive.UnreconciledContainers)+len(archive.UnresolvedRefs))
+	records := make([]types.Record, 0, 1+len(archive.Items)+len(archive.UnreconciledItems)+len(archive.UnreconciledContainers)+len(archive.UnresolvedRefs))
+	records = append(records, buildBTMFileRecord(target, meta, eventTime, eventDesc, map[string]any{"archive": archive.Summary.storeMap()}))
 	for _, item := range archive.Items {
 		records = append(records, buildBTMLoginItemRecord(target, meta, eventTime, eventDesc, item))
 	}
@@ -770,19 +758,6 @@ func (e *btmStoreNotReadError) Error() string { return e.Reason }
 // isSymlink reports whether the store is a symbolic link.
 func (e *btmStoreNotReadError) isSymlink() bool { return e.Issue == "symbolic_link" }
 
-// btmStoreOversizeError reports a store above the BOUNDS limit. Prefix holds
-// the first maxPlistFileBytes bytes. OriginalSize is the largest of the
-// Lstat size, the Fstat size and the number of bytes read.
-type btmStoreOversizeError struct {
-	Path         string
-	Prefix       []byte
-	OriginalSize int64
-}
-
-func (e *btmStoreOversizeError) Error() string {
-	return fmt.Sprintf("store %s is %d bytes, above the read limit of %d bytes; the record keeps the first %d bytes", e.Path, e.OriginalSize, maxPlistFileBytes, len(e.Prefix))
-}
-
 // readBTMStoreWithMetadata returns the metadata of the store at path and
 // its content (see readBTMStore). lstat is the Lstat baseline of the
 // caller. For a symbolic link, the metadata keeps the link target or the
@@ -807,13 +782,11 @@ func readBTMStoreWithMetadata(path string, lstat os.FileInfo) (fileMetadata, []b
 // caller. A per-user store is user-writable and Kangal reads it as root, so
 // the read applies R18 through safefile, as tal_apps_relaunch does: it does
 // not follow a symbolic link, it does not open a FIFO or a device, and it
-// reads at most one byte more than the limit. safefile.ReadRegularSame
+// reads the whole file. safefile.ReadRegularSame
 // checks that the entry is the file of the caller's Lstat baseline before
 // it reads a byte, so a prefix kept after a read error comes from that
 // file. A store that Kangal does not read by design returns
-// *btmStoreNotReadError. A store above the BOUNDS limit returns
-// *btmStoreOversizeError with a prefix of the limit size. Other errors are
-// read failures. A read failure after some bytes returns
+// *btmStoreNotReadError. Other errors are read failures. A read failure after some bytes returns
 // *btmStoreReadError, which keeps these bytes.
 func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 	switch {
@@ -822,7 +795,7 @@ func readBTMStore(path string, lstat os.FileInfo) ([]byte, error) {
 	case !lstat.Mode().IsRegular():
 		return nil, &btmStoreNotReadError{Issue: "non_regular_file", Reason: fmt.Sprintf("store %s is not a regular file; content not read", path)}
 	}
-	raw, fi, err := safefile.ReadRegularSame(path, lstat, maxPlistFileBytes)
+	raw, fi, err := safefile.ReadAllSame(path, lstat)
 	return checkBTMStoreRead(path, lstat, raw, fi, err)
 }
 
@@ -845,8 +818,6 @@ func (e *btmStoreReadError) Unwrap() error { return e.Err }
 // file is kept.
 func checkBTMStoreRead(path string, lstat os.FileInfo, raw []byte, fi os.FileInfo, err error) ([]byte, error) {
 	var notRegular *safefile.NotRegularError
-	var truncated *safefile.TruncatedError
-	errors.As(err, &truncated)
 	switch {
 	case errors.As(err, &notRegular) && notRegular.IsSymlink(), errors.Is(err, unix.ELOOP):
 		return nil, &btmStoreNotReadError{Issue: "opened_file_mismatch", Reason: fmt.Sprintf("store %s became a symbolic link after lstat; content not read", path)}
@@ -855,17 +826,10 @@ func checkBTMStoreRead(path string, lstat os.FileInfo, raw []byte, fi os.FileInf
 		return nil, &btmStoreNotReadError{Issue: "opened_file_mismatch", Reason: fmt.Sprintf("store %s changed between lstat and open; content not read", path)}
 	case errors.As(err, &notRegular):
 		return nil, &btmStoreNotReadError{Issue: "non_regular_file", Reason: fmt.Sprintf("store %s is not a regular file after lstat; content not read", path)}
-	case truncated != nil:
-		return nil, &btmStoreOversizeError{Path: path, Prefix: truncated.Raw, OriginalSize: max(lstat.Size(), truncated.Size)}
 	case err != nil && len(raw) > 0:
 		return nil, &btmStoreReadError{Prefix: raw, Err: err}
 	case err != nil:
 		return nil, err
-	}
-	// The Lstat and Fstat sizes also find a file that changed size between
-	// the calls.
-	if size := max(lstat.Size(), fi.Size(), int64(len(raw))); size > maxPlistFileBytes {
-		return nil, &btmStoreOversizeError{Path: path, Prefix: raw, OriginalSize: size}
 	}
 	return raw, nil
 }
@@ -904,7 +868,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 		Archiver:    stringFromAny(archive["$archiver"]),
 		Version:     toInt64(archive["$version"]),
 		ObjectCount: len(objectsRaw),
-		Top:         normalizeArchiveMap(top, objectsRaw, 2),
+		Top:         normalizeArchiveMap(top, objectsRaw, allArchiveObjects(objectsRaw)),
 		FileSHA1:    sha1Sum(raw),
 		FileLength:  len(raw),
 	}
@@ -916,7 +880,7 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 	if _, hasItems := rootObj["itemsByUserIdentifier"]; modernRoot || hasItems {
 		return btmParseResult{
 			Schema: btmSchemaModern,
-			Modern: parseBTMModernStore(rootObj, objectsRaw, summary, toInt64(top["version"])),
+			Modern: parseBTMModernStore(rootObj, top, objectsRaw, summary, toInt64(top["version"])),
 		}, nil
 	}
 
@@ -928,20 +892,29 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 	backgroundItems := objectMap(resolveObj(backgroundItemsObj, objectsRaw))
 
 	result := parsedBTMArchive{Summary: summary}
-	allItems := collectBTMItems(objectsRaw)
-	seenItems := map[int]struct{}{}
 	containerRefs := collectionMemberRefs(backgroundItems["allContainers"], objectsRaw)
+	// Each BackgroundItem and each container has its own record, so another
+	// view shows it as a uid reference only.
+	owned := backgroundItemIndexes(objectsRaw)
+	for _, containerRef := range containerRefs {
+		if containerRef.Index >= 0 {
+			owned[containerRef.Index] = true
+		}
+	}
+	result.Summary.StoreTop = normalizeArchiveMap(top, objectsRaw, maps.Clone(owned))
+	allItems := collectBTMItems(objectsRaw, owned)
+	seenItems := map[int]struct{}{}
 	for _, containerRef := range containerRefs {
 		if containerRef.Index < 0 {
 			result.UnreconciledContainers = append(result.UnreconciledContainers, parsedBTMContainer{
 				ObjectIndex: -1,
 				Raw: map[string]any{
-					"unexpected_container_ref": normalizeArchiveValue(containerRef.Raw, objectsRaw, 2),
+					"unexpected_container_ref": normalizeArchiveValue(containerRef.Raw, objectsRaw, maps.Clone(owned)),
 				},
 			})
 			continue
 		}
-		container := parseBTMContainer(containerRef.Index, objectMap(containerRef.Value), objectsRaw)
+		container := parseBTMContainer(containerRef.Index, objectMap(containerRef.Value), objectsRaw, owned)
 		matched := 0
 		for _, itemUID := range container.InternalItemUIDs {
 			item, ok := allItems[itemUID]
@@ -951,7 +924,9 @@ func parseBTMBytes(path string, raw []byte) (btmParseResult, error) {
 				// object it points at) rather than dropping it.
 				var raw any
 				if itemUID >= 0 && itemUID < len(objectsRaw) {
-					raw = normalizeArchiveValue(objectsRaw[itemUID], objectsRaw, 2)
+					visited := maps.Clone(owned)
+					visited[itemUID] = true
+					raw = normalizeArchiveValue(objectsRaw[itemUID], objectsRaw, visited)
 				}
 				result.UnresolvedRefs = append(result.UnresolvedRefs, parsedBTMUnresolvedRef{
 					Container: container,
@@ -1039,7 +1014,7 @@ type modernItemRecord struct {
 	Raw                 map[string]any
 }
 
-func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchiveSummary, schemaVersion int64) parsedModernStore {
+func parseBTMModernStore(rootObj, top map[string]any, objects []any, summary btmArchiveSummary, schemaVersion int64) parsedModernStore {
 	store := parsedModernStore{Summary: summary, SchemaVersion: schemaVersion}
 
 	dict := objectMap(resolveObj(rootObj["itemsByUserIdentifier"], objects))
@@ -1053,6 +1028,17 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 		})
 	}
 	n := min(len(keyRefs), len(valRefs))
+	// Each item record has its own record, so another view shows it as a
+	// uid reference only.
+	owned := map[int]bool{}
+	for i := range n {
+		for _, itemRef := range collectionMemberRefs(valRefs[i].Value, objects) {
+			if itemRef.Index >= 0 {
+				owned[itemRef.Index] = true
+			}
+		}
+	}
+	store.Summary.StoreTop = normalizeArchiveMap(top, objects, maps.Clone(owned))
 	for i := range n {
 		userUUID := archiveString(keyRefs[i].Value)
 		itemRefs := collectionMemberRefs(valRefs[i].Value, objects)
@@ -1072,7 +1058,7 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 						UserUUID: userUUID,
 						Index:    j,
 						Reason:   "user bucket member is not an object",
-						Raw:      normalizeArchiveValue(itemRef.Value, objects, 2),
+						Raw:      normalizeArchiveValue(itemRef.Value, objects, maps.Clone(owned)),
 					})
 				}
 				continue
@@ -1080,14 +1066,14 @@ func parseBTMModernStore(rootObj map[string]any, objects []any, summary btmArchi
 			store.Items = append(store.Items, parsedModernItem{
 				UserUUID: userUUID,
 				Index:    j,
-				Record:   parseModernItemRecord(itemRef.Index, itemObj, objects),
+				Record:   parseModernItemRecord(itemRef.Index, itemObj, objects, owned),
 			})
 		}
 	}
 	return store
 }
 
-func parseModernItemRecord(idx int, m map[string]any, objects []any) modernItemRecord {
+func parseModernItemRecord(idx int, m map[string]any, objects []any, owned map[int]bool) modernItemRecord {
 	rec := modernItemRecord{
 		ObjectIndex:         idx,
 		Class:               classNameForObject(m, objects),
@@ -1108,7 +1094,7 @@ func parseModernItemRecord(idx int, m map[string]any, objects []any) modernItemR
 		AssociatedBundleIDs: decodeArchiveStringArray(m["associatedBundleIdentifiers"], objects),
 		ProgramArguments:    decodeArchiveStringArray(m["programArguments"], objects),
 		Bookmark:            decodeBookmark(resolveObj(m["bookmark"], objects), objects),
-		Raw:                 archiveObjectFields(idx, m, objects),
+		Raw:                 archiveObjectFields(idx, m, objects, owned),
 	}
 	// data.path must be a real filesystem path: it is handed to codesign and is
 	// read by analysts as a path. The item's url/executablePath/bookmark are
@@ -1132,7 +1118,8 @@ func parseModernItemRecord(idx int, m map[string]any, objects []any) modernItemR
 }
 
 func buildModernBTMRecords(target btmLoginItemTarget, meta fileMetadata, eventTime time.Time, eventDesc string, store parsedModernStore, userNames map[string]string) []types.Record {
-	records := make([]types.Record, 0, len(store.Items)+len(store.Anomalies))
+	records := make([]types.Record, 0, 1+len(store.Items)+len(store.Anomalies))
+	records = append(records, buildBTMFileRecord(target, meta, eventTime, eventDesc, map[string]any{"archive": store.Summary.storeMap()}))
 	for _, item := range store.Items {
 		records = append(records, buildModernBTMRecord(target, meta, eventTime, eventDesc, store, item, userNames))
 	}
@@ -1489,12 +1476,16 @@ func loadBTMGeneratedUIDMap(ctx context.Context) (map[string]string, error) {
 	callCtx, cancel := context.WithTimeout(ctx, dsclTimeout)
 	defer cancel()
 
-	out, err := exec.CommandContext(callCtx, "dscl", ".", "-list", "/Users", "GeneratedUID").Output()
+	cmd := exec.CommandContext(callCtx, "/usr/bin/dscl", ".", "-list", "/Users", "GeneratedUID")
+	cmd.WaitDelay = commandWaitDelay
+	// A buffer keeps all of stderr, as in the home discovery dscl call.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
 		log.Debug().Err(err).Msg("btm_login_items: dscl GeneratedUID enumeration failed")
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w; %s", err, dsclStderrDetail(exitErr.Stderr))
+		if stderr.Len() > 0 {
+			return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w; %s", err, dsclStderrDetail(stderr.Bytes()))
 		}
 		return nil, fmt.Errorf("dscl . -list /Users GeneratedUID: %w", err)
 	}
@@ -1512,19 +1503,36 @@ func loadBTMGeneratedUIDMap(ctx context.Context) (map[string]string, error) {
 	return names, nil
 }
 
-func collectBTMItems(objects []any) map[int]parsedBTMItem {
+func collectBTMItems(objects []any, owned map[int]bool) map[int]parsedBTMItem {
 	items := make(map[int]parsedBTMItem)
-	for idx, obj := range objects {
-		m := objectMap(obj)
-		if len(m) == 0 || classNameForObject(m, objects) != "BackgroundItem" {
-			continue
-		}
-		items[idx] = parseBTMItem(idx, m, objects)
+	for idx := range backgroundItemIndexes(objects) {
+		items[idx] = parseBTMItem(idx, objectMap(objects[idx]), objects, owned)
 	}
 	return items
 }
 
-func parseBTMContainer(idx int, container map[string]any, objects []any) parsedBTMContainer {
+// backgroundItemIndexes returns the indexes of the BackgroundItem objects.
+func backgroundItemIndexes(objects []any) map[int]bool {
+	out := map[int]bool{}
+	for idx, obj := range objects {
+		if m := objectMap(obj); len(m) > 0 && classNameForObject(m, objects) == "BackgroundItem" {
+			out[idx] = true
+		}
+	}
+	return out
+}
+
+// allArchiveObjects returns every object index, so that a view of it holds
+// uid references only.
+func allArchiveObjects(objects []any) map[int]bool {
+	out := make(map[int]bool, len(objects))
+	for idx := range objects {
+		out[idx] = true
+	}
+	return out
+}
+
+func parseBTMContainer(idx int, container map[string]any, objects []any, owned map[int]bool) parsedBTMContainer {
 	userElection := toInt64(container["userElection"])
 	enabled, enabledKnown, enabledState := mapUserElection(userElection)
 	refs := collectionMemberRefs(container["internalItems"], objects)
@@ -1536,10 +1544,10 @@ func parseBTMContainer(idx int, container map[string]any, objects []any) parsedB
 			continue
 		}
 		unexpectedRefs = append(unexpectedRefs, map[string]any{
-			"value": normalizeArchiveValue(ref.Raw, objects, 2),
+			"value": normalizeArchiveValue(ref.Raw, objects, maps.Clone(owned)),
 		})
 	}
-	raw := archiveObjectFields(idx, container, objects)
+	raw := archiveObjectFields(idx, container, objects, owned)
 	if len(unexpectedRefs) > 0 {
 		raw["unexpected_internal_item_refs"] = unexpectedRefs
 	}
@@ -1556,7 +1564,7 @@ func parseBTMContainer(idx int, container map[string]any, objects []any) parsedB
 	}
 }
 
-func parseBTMItem(idx int, item map[string]any, objects []any) parsedBTMItem {
+func parseBTMItem(idx int, item map[string]any, objects []any, owned map[int]bool) parsedBTMItem {
 	bookmarkRef := resolveObj(item["bookmark"], objects)
 	bookmark := decodeBookmark(bookmarkRef, objects)
 	itemID := decodeNSUUID(resolveObj(item["identifier"], objects))
@@ -1571,7 +1579,7 @@ func parseBTMItem(idx int, item map[string]any, objects []any) parsedBTMItem {
 		Path:        bookmark.Path,
 		Name:        itemNameFromPath(bookmark.Path),
 		Bookmark:    bookmark,
-		Raw:         archiveObjectFields(idx, item, objects),
+		Raw:         archiveObjectFields(idx, item, objects, owned),
 	}
 }
 
@@ -1725,15 +1733,24 @@ func objectMap(v any) map[string]any {
 	return m
 }
 
-func archiveObjectFields(idx int, obj map[string]any, objects []any) map[string]any {
+// archiveObjectFields returns the decoded view of the object idx. owned
+// holds the objects that have their own record: the view shows them as uid
+// references only, so each record holds its own object and not the whole
+// archive.
+func archiveObjectFields(idx int, obj map[string]any, objects []any, owned map[int]bool) map[string]any {
 	out := map[string]any{
 		"object_uid": idx,
 	}
 	if className := classNameForObject(obj, objects); className != "" {
 		out["class_name"] = className
 	}
+	visited := maps.Clone(owned)
+	if visited == nil {
+		visited = map[int]bool{}
+	}
+	visited[idx] = true
 	for _, key := range sortedKeys(obj) {
-		out[key] = normalizeArchiveValue(obj[key], objects, 2)
+		out[key] = normalizeArchiveValue(obj[key], objects, visited)
 	}
 	return out
 }
@@ -1744,33 +1761,30 @@ func classNameForObject(obj map[string]any, objects []any) string {
 	return name
 }
 
-func normalizeArchiveMap(in map[string]any, objects []any, depth int) map[string]any {
+func normalizeArchiveMap(in map[string]any, objects []any, visited map[int]bool) map[string]any {
 	out := make(map[string]any, len(in))
 	for _, key := range sortedKeys(in) {
-		out[key] = normalizeArchiveValue(in[key], objects, depth)
+		out[key] = normalizeArchiveValue(in[key], objects, visited)
 	}
 	return out
 }
 
-func normalizeArchiveValue(v any, objects []any, depth int) any {
+// normalizeArchiveValue returns the decoded view of an archive value. A UID
+// reference keeps its uid and class_name, and its resolved object in value
+// the first time the object is reached. visited holds the objects already
+// resolved in this view, so a cycle or a shared object ends at a uid
+// without value (loop guard, BOUNDS). Leaves pass through encodePayloadValue,
+// so a NaN or infinite real still encodes.
+func normalizeArchiveValue(v any, objects []any, visited map[int]bool) any {
 	if idx, ok := uidIndex(v); ok {
 		out := map[string]any{"uid": idx}
 		if idx >= 0 && idx < len(objects) {
 			if className := classNameForObject(objectMap(objects[idx]), objects); className != "" {
 				out["class_name"] = className
 			}
-			if depth > 0 {
-				resolved := objects[idx]
-				switch t := resolved.(type) {
-				case string, bool, int, int64, uint64, uint32, uint:
-					out["value"] = t
-				case []byte:
-					out["value"] = binaryDataMap(t)
-				case []any:
-					out["value"] = normalizeArchiveValue(t, objects, depth-1)
-				case map[string]any:
-					out["value"] = normalizeArchiveMap(t, objects, depth-1)
-				}
+			if !visited[idx] {
+				visited[idx] = true
+				out["value"] = normalizeArchiveValue(objects[idx], objects, visited)
 			}
 		}
 		return out
@@ -1782,13 +1796,13 @@ func normalizeArchiveValue(v any, objects []any, depth int) any {
 	case []any:
 		out := make([]any, 0, len(t))
 		for _, item := range t {
-			out = append(out, normalizeArchiveValue(item, objects, depth))
+			out = append(out, normalizeArchiveValue(item, objects, visited))
 		}
 		return out
 	case map[string]any:
-		return normalizeArchiveMap(t, objects, depth)
+		return normalizeArchiveMap(t, objects, visited)
 	default:
-		return t
+		return encodePayloadValue(t)
 	}
 }
 
@@ -1998,7 +2012,12 @@ func enrichBTMLoginItemSigning(
 	return nil
 }
 
+// btmLoginItemSigningTarget returns the code-signing target of a record. The
+// store file record names the .btm plist, not a login item, so it has no target.
 func btmLoginItemSigningTarget(data map[string]any) (string, bool) {
+	if kind, _ := data["record_kind"].(string); kind == btmLoginItemKindFile {
+		return "", false
+	}
 	if executablePath, _ := data["executable_path"].(string); filepath.IsAbs(executablePath) &&
 		executablePath == filepath.Clean(executablePath) {
 		return executablePath, true

@@ -4,7 +4,7 @@
 **Evidence type**: `profiles show -all -output stdout-xml` CLI output (XML plist)<br>
 **Default paths**: N/A — data is read from the `profiles` CLI, not directly from disk<br>
 **Source code**: `internal/modules/system/configuration_profiles.go`<br>
-**Last updated**: 2026-11-20
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -37,7 +37,7 @@ The last record of each run is the standard [status record](../output/status-rec
 This module adds:
 
 - `invocation`: the command string.
-- `profiles_emitted`, `malformed_scopes_emitted`, `malformed_entries_emitted`, `outputs_unparsed_count`, `payload_entries_skipped`, `payload_types_unparsed_count`, `payload_items_skipped`: always included.
+- `profiles_emitted`, `malformed_scopes_emitted`, `malformed_entries_emitted`, `outputs_unparsed_count`, `payload_entries_skipped` and `payload_types_unparsed_count`: always included.
 - `profiles_reported_count`: only when the output has a count comment.
 - `profiles_stderr`: the full stderr of the command, on success and on failure. When the stderr is not valid UTF-8, the bytes are in `profiles_stderr_base64`. Kangal adds this key only when the stderr is not empty.
 - `source_errors["profiles"]`: the command failed.
@@ -63,7 +63,7 @@ Forensic considerations:
 
 - The source artifact is the `profiles` CLI output, not files on disk. macOS does not document a stable location for profile storage files. The `profiles` tool is the supported interface, and its output is the authoritative source.
 - `ProfileInstallDate` is used as `event_time` when present and parseable. Where this field is missing or unparseable, the record uses collection time as `event_time` and sets `install_date_known: false`.
-- `payload_items` contains the full payload dictionaries from `ProfileItems`, including nested `PayloadContent`. Any plist `<data>` value is base64-encoded recursively, and a NaN or infinite real or a date outside the years 0-9999 is kept as text, so the record remains JSON serializable. If an assembled record would exceed the 920 KiB encoded-size guard, `payload_items` is omitted and the record carries `payload_items_omitted: true`, `payload_items_bytes` and `evidence_partial: true`.
+- `payload_items` contains the full payload dictionaries from `ProfileItems`, including nested `PayloadContent`. Any plist `<data>` value is base64-encoded recursively, and a NaN or infinite real or a date outside the years 0-9999 is kept as text, so the record remains JSON serializable. Kangal keeps all payloads, also large payloads. The output writer splits a large record into chunks with no loss.
 - `notable_payload_types` is a pre-filtered subset of `payload_types` highlighting payloads directly relevant to persistence, MDM control, and privilege escalation investigations. It is a convenience field; `payload_types` always contains the complete list of payloads that expose a `PayloadType` string.
 - Per-user profiles (profiles targeting a specific user account) are collected alongside device profiles. The `scope` field distinguishes them: `"device"` for `_computerlevel` profiles, or the username string for user-scoped profiles. The `username` field on the record is set to the username for user-scoped profiles and is empty for device-scoped profiles.
 
@@ -199,29 +199,11 @@ Selected types from `payload_types`. Null when none match. This does not prove t
 | `com.apple.webcontent-filter` | Web content filtering |
 | `com.apple.proxy.managed` | Network proxy settings |
 
-### `data.payload_items_omitted`
-
-**Source:** profiles command output or Kangal derivation
-
-True when the original encoded record is more than 920 KiB. Otherwise Kangal does not include this field. Kangal removes `payload_items` in this case and sets `evidence_partial: true`.
-
 ### `data.evidence_partial`
 
 **Source:** Kangal derivation
 
-`true` on a `configuration_profile` record when Kangal removed `payload_items` because of the size limit. It is also `true` when a payload entry is not in `payload_items`. This occurs when the `ProfileItems` value is not an array, or when a payload member is not a dictionary. Otherwise Kangal does not include this field.
-
-### `data.payload_items_skipped`
-
-**Source:** Kangal derivation
-
-Status counter. Number of profile records without `payload_items` because of the size limit.
-
-### `data.payload_items_bytes`
-
-**Source:** profiles command output or Kangal derivation
-
-Size of the original full encoded record, including all record fields and payloads. Kangal includes this field only on size omission.
+`true` on a `configuration_profile` record when a payload entry is not in `payload_items`. This occurs when the `ProfileItems` value is not an array, or when a payload member is not a dictionary. Otherwise Kangal does not include this field.
 
 ### `data.error`
 
@@ -361,7 +343,7 @@ Kangal converts binary values to base64 strings through nested dictionaries and 
 
 All paths below belong directly to `data` on `collection_status`. There is no nested status object.
 
-The command string and seven counters are always included on a status record.
+The command string and six counters are always included on a status record.
 `payload_entries_skipped` counts each wrong-shape `ProfileItems` and each non-dictionary payload member. These entries are not in `payload_items`.
 `payload_types_unparsed_count` counts each dictionary without a non-empty string `PayloadType`. Kangal keeps it in `payload_items`, but it does not enter `payload_types`. A missing `ProfileItems` does not increase either counter.
 

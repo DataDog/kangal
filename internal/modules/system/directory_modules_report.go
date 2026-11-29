@@ -6,16 +6,14 @@
 package system
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1" // #nosec G505 -- Forensic byte correlation only.
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"hash"
 	"io"
 	"os/exec"
-	"sync"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -23,31 +21,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const directoryReportLimit = 8 * 1024 * 1024
-
-type directoryReportBudget struct {
-	sync.Mutex
-	remaining int
-}
-type directoryReportStream struct {
-	budget   *directoryReportBudget
-	retained []byte
-	digest   hash.Hash
-	length   int64
-}
-
-func (s *directoryReportStream) Write(p []byte) (int, error) {
-	s.budget.Lock()
-	defer s.budget.Unlock()
-	_, _ = s.digest.Write(p) // hash.Hash.Write always succeeds.
-	s.length += int64(len(p))
-	retain := min(len(p), s.budget.remaining)
-	s.retained = append(s.retained, p[:retain]...)
-	s.budget.remaining -= retain
-	return len(p), nil
-}
-func (s *directoryReportStream) evidence(completed bool) map[string]any {
-	return map[string]any{"text": string(s.retained), "base64": base64.StdEncoding.EncodeToString(s.retained), "retained_length": len(s.retained), "stream_length": s.length, "stream_sha1": hex.EncodeToString(s.digest.Sum(nil)), "truncated": s.length > int64(len(s.retained)), "capture_completed": completed}
+// directoryReportEvidence keeps one whole output stream of odutil.
+func directoryReportEvidence(stream *bytes.Buffer, completed bool) map[string]any {
+	// SHA-1 identifies acquired bytes for forensic correlation, not authentication.
+	// no-dd-sa:datadog/go-weakhash
+	digest := sha1.Sum(stream.Bytes()) // #nosec G401 -- Forensic correlation hash, not authenticity.
+	return map[string]any{"text": stream.String(), "base64": base64.StdEncoding.EncodeToString(stream.Bytes()), "stream_length": stream.Len(), "stream_sha1": hex.EncodeToString(digest[:]), "capture_completed": completed}
 }
 
 type directoryReportCommand func(context.Context, io.Writer, io.Writer) error
@@ -68,7 +47,7 @@ func readDirectoryReport(ctx context.Context) map[string]any {
 func collectDirectoryReport(ctx context.Context, command directoryReportCommand) map[string]any {
 	const path = "/usr/bin/odutil"
 	started := time.Now().UTC()
-	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "retention_limit": directoryReportLimit, "command_file": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "evidence_partial": false, "errors": []string{}}
+	data := map[string]any{"source": "odutil show modules", "command_path": path, "arguments": []string{"show", "modules"}, "interpretation": "current reported loaded-module snapshot; not execution or historical load proof", "started_at": started.Format(time.RFC3339Nano), "finished_at": nil, "timeout_seconds": 5, "command_file": nil, "stdout": nil, "stderr": nil, "exit_code": nil, "evidence_partial": false, "errors": []string{}}
 	defer func() { data["finished_at"] = time.Now().UTC().Format(time.RFC3339Nano) }()
 	observed, err := openPluginPath(ctx, path, false)
 	if err != nil {
@@ -91,19 +70,15 @@ func collectDirectoryReport(ctx context.Context, command directoryReportCommand)
 		directoryReportError(data, err)
 		return data
 	}
-	budget := &directoryReportBudget{remaining: directoryReportLimit}
-	// SHA-1 identifies acquired bytes for forensic correlation, not authentication.
-	// no-dd-sa:datadog/go-weakhash
-	stdout := &directoryReportStream{budget: budget, digest: sha1.New()} // #nosec G401 -- Forensic correlation hash, not authenticity.
-	// SHA-1 identifies acquired bytes for forensic correlation, not authentication.
-	// no-dd-sa:datadog/go-weakhash
-	stderr := &directoryReportStream{budget: budget, digest: sha1.New()} // #nosec G401 -- Forensic correlation hash, not authenticity.
+	// exec.Cmd copies each stream in its own goroutine, so each stream has
+	// its own buffer.
+	var stdout, stderr bytes.Buffer
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	log.Debug().Str("module", directoryPluginsName).Str("source_path", path).Msg(directoryPluginsName + ": reading current loaded module report")
-	err = command(callCtx, stdout, stderr)
+	err = command(callCtx, &stdout, &stderr)
 	interrupted := callCtx.Err() != nil || errors.Is(err, exec.ErrWaitDelay)
-	data["stdout"], data["stderr"] = stdout.evidence(!interrupted), stderr.evidence(!interrupted)
+	data["stdout"], data["stderr"] = directoryReportEvidence(&stdout, !interrupted), directoryReportEvidence(&stderr, !interrupted)
 	exitCode := 0
 	if err != nil {
 		exitCode = -1
@@ -114,9 +89,6 @@ func collectDirectoryReport(ctx context.Context, command directoryReportCommand)
 	}
 	data["exit_code"] = exitCode
 	directoryReportError(data, errors.Join(err, callCtx.Err()))
-	if stdout.length > int64(len(stdout.retained)) || stderr.length > int64(len(stderr.retained)) {
-		directoryReportError(data, fmt.Errorf("raw report exceeds combined %d-byte retention limit; available complete streams hashed", directoryReportLimit))
-	}
 	directoryReportError(data, verifyPluginPath(ctx, path, identity, false))
 	return data
 }

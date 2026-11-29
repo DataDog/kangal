@@ -225,14 +225,6 @@ func (s *notarizationService) runAssessment(ctx context.Context, path string, as
 		result.Error = timeoutErr.Error()
 		return result, timeoutErr
 	}
-	if output.truncated {
-		truncationErr := fmt.Errorf("notarization assessment for %q: %w", path, errSecurityToolOutputTruncated)
-		assessmentErr := commandAssessmentError("spctl", path, output, err)
-		joined := errors.Join(truncationErr, assessmentErr)
-		result.AssessmentStatus = "assessment_error"
-		result.Error = joined.Error()
-		return result, joined
-	}
 	assessmentErr := commandAssessmentError("spctl", path, output, err)
 	if kext {
 		return kextAssessmentResult(result, output.text, err, assessmentErr)

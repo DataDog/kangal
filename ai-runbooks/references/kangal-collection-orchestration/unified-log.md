@@ -48,9 +48,7 @@ queries. Either query runs until completion or collection-context cancellation.
 This prevents an internal wall-clock cutoff from discarding retained evidence
 on a host where the Unified Log store takes longer to scan.
 
-Read each NDJSON line once, bounded by the provider's 8 MiB line limit
-(`unifiedLogMaxLineBytes`, a provider limit with no [BOUNDS](../kangal-module-conventions.md#bounds-limits)
-row; BOUNDS lists it as a known capped reader). Decode its one
+Read each NDJSON line once and whole, with no line size limit. Decode its one
 value into an object with `encoding/json/v2` and `json.DefaultOptionsV1()`,
 with numbers kept as `json.Number`. This decode accepts exactly one value. On
 an error or a `null` value, decode the line again with
@@ -58,14 +56,11 @@ an error or a `null` value, decode the line again with
 second `Decode` on the same line must return `io.EOF`. A `null` or non-object value, a second
 value or malformed trailing bytes make the line a malformed item ([ACQ-4](../kangal-module-conventions.md#acq-4-plist-and-json)'s
 object rule, applied per line). Create one immutable `UnifiedLogItem` that refers to
-the decoded fields and bounded raw line. Fan that item to fixed-capacity queues.
+the decoded fields and the whole raw line. Fan that item to fixed-capacity queues.
 Do not clone the full decoded object or raw bytes per consumer. `Fields()` gives
 the module a caller-owned top-level map, which it can change directly. `Raw()`
 is a read-only view, and nested decoded values remain read-only. A module must
 copy `Raw()` or a nested value before it changes that data.
-An over-limit line is a malformed item that is not decoded and retains its
-first 8 MiB plus exact original length and SHA-1. Never replace that evidence
-hash with SHA-256.
 
 Route every entry, trailer, and malformed item to an `all` consumer. Also route
 them to the consumer of a query with one focused interest, because the query
@@ -85,13 +80,13 @@ query, each consumer that lacks the `all` interest counts it as unroutable.
 
 A combined query has no `all` consumer. A consumer is reading until the module
 releases it or `Consume` returns. The provider delivers each malformed line,
-unchanged, to every consumer that is reading. Each consumer keeps the raw bytes,
-parse error, and truncation metadata as an unclassified source diagnostic.
+unchanged, to every consumer that is reading. Each consumer keeps the raw bytes
+and parse error as an unclassified source diagnostic.
 
 Each consumer counts the line as routed malformed. A combined query sends no gap
 control and counts no line as unroutable. One line can appear in several
-modules. Every copy has the same `Raw()` bytes and `RawEvidence()`. Use the
-line's SHA-1 to find the copies.
+modules. Every copy has the same `Raw()` bytes. Use the line's SHA-1 to find
+the copies.
 
 A consumer that is not reading does not receive the line. A consumer that is
 reading can miss its copy only in these cases:
@@ -106,8 +101,7 @@ or in its status record.
 On a broad query, a `sudo_commands` consumer gets one `UnifiedLogItemGap`
 control for each malformed line that it does not receive. The control is at the
 position of that line. The control uses the same bounded queue and comes before
-any later entry. It carries no fields, raw bytes, parse error, or truncation
-metadata.
+any later entry. It carries no fields, raw bytes or parse error.
 
 The control is not a source, routed, or malformed line, so routed counters
 exclude it. `UnroutableMalformed` still counts the original line once.

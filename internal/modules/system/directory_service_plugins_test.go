@@ -7,10 +7,6 @@ package system
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -491,7 +487,7 @@ func TestDirectoryPluginsThreeScopesAndLoadedReport(t *testing.T) {
 func TestDirectoryPluginsReportWithOutputIsSourceErrorOnly(t *testing.T) {
 	root := pluginTestRoot(t)
 	m := directoryPluginsModule{roots: []directoryPluginRoot{{Path: root, Scope: "legacy"}}, report: func(context.Context) map[string]any {
-		return map[string]any{"evidence_partial": true, "errors": []string{"exit status 1"}, "stdout": map[string]any{"text": "module\n", "retained_length": 7}}
+		return map[string]any{"evidence_partial": true, "errors": []string{"exit status 1"}, "stdout": map[string]any{"text": "module\n", "stream_length": 7}}
 	}}
 	records, _, err := pluginTestRecords(t, m, &pluginTestSign{})
 	if err != nil {
@@ -530,7 +526,7 @@ func TestDirectoryPluginsApprovedRoots(t *testing.T) {
 	}
 }
 
-func TestDirectoryPluginsLargeBundleAndReportChunks(t *testing.T) {
+func TestDirectoryPluginsLargeBundleAndReportEmittedWhole(t *testing.T) {
 	root := pluginTestRoot(t)
 	values := pluginTestValues()
 	values["LargeUnknownField"] = strings.Repeat("complete decoded source value", 40000)
@@ -544,102 +540,30 @@ func TestDirectoryPluginsLargeBundleAndReportChunks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summaries := map[string]types.Record{}
-	chunks := map[string][]byte{}
-	delivered := 0
+	kinds := map[any]int{}
 	for _, record := range records {
 		data := record.Data
-		if data["evidence_chunked"] == true {
-			summaries[data["evidence_id"].(string)] = record
-		}
-		if data["record_kind"] == "evidence_chunk" {
-			id := data["evidence_id"].(string)
-			bytes, err := base64.StdEncoding.DecodeString(data["data_base64"].(string))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if data["chunk_offset"] != len(chunks[id]) {
-				t.Fatal("unexpected chunk offset")
-			}
-			chunks[id] = append(chunks[id], bytes...)
-			delivered++
-		}
-	}
-	if len(summaries) != 2 {
-		t.Fatalf("summaries=%d", len(summaries))
-	}
-	for id, summary := range summaries {
-		rawData := chunks[id]
-		digest := sha256.Sum256(rawData)
-		if hex.EncodeToString(digest[:]) != summary.Data["evidence_sha256"] || len(rawData) != summary.Data["evidence_bytes"] {
-			t.Fatal("chunk completeness/hash")
-		}
-		var decoded map[string]any
-		if err := json.Unmarshal(rawData, &decoded); err != nil {
-			t.Fatal(err)
-		}
-		switch summary.Data["record_kind"] {
+		kinds[data["record_kind"]]++
+		switch data["record_kind"] {
 		case "bundle":
-			if decoded["info_plist"].(map[string]any)["LargeUnknownField"] != values["LargeUnknownField"] || summary.CollectionID != "fixture" {
-				t.Fatal("full decoded bundle lost")
+			if data["info_plist"].(map[string]any)["LargeUnknownField"] != values["LargeUnknownField"] || record.CollectionID != "fixture" {
+				t.Error("bundle record lost the whole decoded value")
 			}
 		case "loaded_modules_report":
-			if decoded["unknown_raw_output"] != raw || summary.SourcePath != "/usr/bin/odutil" {
-				t.Fatal("full raw report lost")
+			if data["unknown_raw_output"] != raw || record.SourcePath != "/usr/bin/odutil" {
+				t.Error("report record lost the whole raw output")
 			}
-		default:
-			t.Fatal("unexpected summary role")
 		}
+	}
+	if kinds["bundle"] != 1 || kinds["loaded_modules_report"] != 1 || kinds["evidence_chunk"] != 0 || kinds["evidence_manifest"] != 0 {
+		t.Errorf("record kinds = %v, want one whole bundle and one whole report, no module-written chunks", kinds)
 	}
 	status := pluginTestStatus(t, records)
-	if status["bundles_emitted"] != 1 || status["loaded_reports_emitted"] != 1 || status["chunks_emitted"] != delivered {
-		t.Fatalf("chunk counters=%v", status)
+	if status["bundles_emitted"] != 1 || status["loaded_reports_emitted"] != 1 {
+		t.Errorf("status = %v, want bundles_emitted 1 and loaded_reports_emitted 1", status)
 	}
-}
-func TestDirectoryPluginsChunkCallbackFailureStops(t *testing.T) {
-	m := directoryPluginsModule{roots: []directoryPluginRoot{}, report: func(context.Context) map[string]any {
-		return map[string]any{"evidence_partial": false, "raw": strings.Repeat("x", 1100000)}
-	}}
-	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
-	sentinel := errors.New("chunk callback failure")
-	calls, chunks := 0, 0
-	err := m.Stream(t.Context(), run, func(r types.Record) error {
-		calls++
-		if r.Data["record_kind"] == "evidence_chunk" {
-			chunks++
-			return sentinel
-		}
-		if r.Data["record_kind"] == "collection_status" {
-			t.Fatal("callback failure emitted final status")
-		}
-		return nil
-	})
-	if !errors.Is(err, sentinel) || calls != 2 || chunks != 1 {
-		t.Fatalf("err=%v calls=%d chunks=%d", err, calls, chunks)
-	}
-}
-
-func TestDirectoryPluginsChunkCancellationStatus(t *testing.T) {
-	m := directoryPluginsModule{roots: []directoryPluginRoot{}, report: func(context.Context) map[string]any {
-		return map[string]any{"evidence_partial": false, "raw": strings.Repeat("x", 1100000)}
-	}}
-	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var records []types.Record
-	err := m.Stream(ctx, run, func(r types.Record) error {
-		records = append(records, r)
-		if r.Data["record_kind"] == "evidence_chunk" {
-			cancel()
-		}
-		return nil
-	})
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err=%v", err)
-	}
-	status := pluginTestStatus(t, records)
-	if status["chunks_emitted"] != 1 || status["termination"] != "cancelled" || status["partial"] != true || len(records) != 3 {
-		t.Fatalf("records=%d status=%v", len(records), status)
+	if _, ok := status["chunks_emitted"]; ok {
+		t.Errorf("status has chunks_emitted = %v, want no chunk counter", status["chunks_emitted"])
 	}
 }
 
@@ -715,7 +639,7 @@ func TestStatusContractDirectoryServicePlugins(t *testing.T) {
 	m := emptyDirectoryPluginsModule()
 	run := pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{})
 	status := statustest.Completed(t, "directory_service_plugins", m, run)
-	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "chunks_emitted", "command_errors", "enrichment_failed_count", "symlinks_excluded"} {
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "command_errors", "enrichment_failed_count", "symlinks_excluded"} {
 		if status.Data[key] != 0 {
 			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
 		}
@@ -748,4 +672,60 @@ func TestDirectoryPluginsKeepDirectoryOrderWithWorkers(t *testing.T) {
 		paths = append(paths, rec.SourcePath)
 	}
 	work.assertOrder(t, paths, readDirOrder(t, root))
+}
+
+// A sink that rejects the record after the first bundle stops the run:
+// Stream returns the sink error after exactly that call, with no status.
+func TestDirectoryPluginsCallbackRejectsLaterRecord(t *testing.T) {
+	root := pluginTestRoot(t)
+	for _, name := range []string{"a.bundle", "b.bundle", "c.bundle"} {
+		pluginTestBundle(t, root, name, pluginTestValues(), plist.XMLFormat)
+	}
+	m := pluginFixtureModule(root)
+	sentinel := errors.New("later record rejected")
+	calls := 0
+	err := m.Stream(t.Context(), pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{}), func(r types.Record) error {
+		calls++
+		if r.Data["record_kind"] == "collection_status" {
+			t.Error("status record emitted after the sink failure")
+		}
+		if calls == 2 {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) || calls != 2 {
+		t.Fatalf("Stream = %v after %d calls, want the sink error after 2 calls", err, calls)
+	}
+}
+
+// A cancel after the first bundle record ends the run with the cause: the
+// status record says cancelled and partial.
+func TestDirectoryPluginsCancelAfterFirstBundle(t *testing.T) {
+	root := pluginTestRoot(t)
+	for _, name := range []string{"a.bundle", "b.bundle", "c.bundle"} {
+		pluginTestBundle(t, root, name, pluginTestValues(), plist.XMLFormat)
+	}
+	m := pluginFixtureModule(root)
+	cause := errors.New("fixture cancel")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	var records []types.Record
+	err := m.Stream(ctx, pluginTestRun(t, m, &pluginTestSHA{}, &pluginTestSign{}), func(r types.Record) error {
+		records = append(records, r)
+		if len(records) == 1 {
+			cancel(cause)
+		}
+		return nil
+	})
+	if !errors.Is(err, cause) {
+		t.Fatalf("Stream = %v, want the cancel cause", err)
+	}
+	status := pluginTestStatus(t, records)
+	if status["termination"] != "cancelled" || status["partial"] != true {
+		t.Fatalf("status = %v, want cancelled and partial", status)
+	}
+	if status["bundles_emitted"] == 3 {
+		t.Errorf("bundles_emitted = 3, want the run to stop before the last bundle")
+	}
 }

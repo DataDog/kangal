@@ -56,10 +56,8 @@ deviations that new code must not reuse:
   phases (use OUT-7's provider-failure rule);
 - the per-root `source_status` data records of the `system` plugin-bundle
   modules: data records, not a second status record (OUT-4);
-- module-written chunk records in `execution/process.go`,
-  `execution/shell_history.go`, `network/wireless.go`,
-  `system/connected_devices.go`, and `system/plugin_records.go` with its
-  callers (emit each record whole; the output writer splits it, BOUNDS).
+- module-written chunk records in `execution/process.go` (emit each record
+  whole; the output writer splits it, BOUNDS).
 
 ## FIELD: field naming
 
@@ -305,7 +303,7 @@ Use SHA-1 for evidence identity, matching the shared SHA-1 service.
   `<x>_unparsed_count`, or in `malformed_emitted` for a malformed-item
   record. Only a raw value that is cut or not kept sets `evidence_partial`
   and counts in an `_errors` or `_skipped` counter (for example
-  `malformed_truncated_skipped` for a line kept only as a prefix).
+  fsevents' `malformed_truncated_skipped` for a malformed record kept only in part).
 - **A failed enrichment is not partial.** An enrichment is an extra lookup
   that only adds context to a record that Kangal already collected, for
   example npm's `installed_by` lookup, DNS names, code-signing details or

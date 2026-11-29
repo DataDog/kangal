@@ -7,8 +7,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
-	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -32,7 +30,6 @@ var unifiedLogBinary = "/usr/bin/log"
 
 const (
 	unifiedLogQueueCapacity = 16
-	unifiedLogMaxLineBytes  = 8 << 20
 	unifiedLogWaitDelay     = 5 * time.Second
 
 	// unifiedLogSudoPredicate reduces a focused query to sudo command
@@ -218,7 +215,6 @@ type unifiedLogSource struct {
 	args           []string
 	env            []string
 	runner         unifiedLogRunner
-	lineCap        int
 	onBackpressure func(string)
 	consumers      []*unifiedLogConsumer
 	byModule       map[string]*unifiedLogConsumer
@@ -232,7 +228,7 @@ type unifiedLogSource struct {
 }
 
 func newUnifiedLogResource(ctx context.Context, request unifiedLogRequest) (liveSource, collection.RunOption, error) {
-	source, handles, err := newUnifiedLogSource(ctx, request, defaultUnifiedLogRunner, unifiedLogQueueCapacity, unifiedLogMaxLineBytes)
+	source, handles, err := newUnifiedLogSource(ctx, request, defaultUnifiedLogRunner, unifiedLogQueueCapacity)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -249,7 +245,6 @@ func newUnifiedLogSource(
 	request unifiedLogRequest,
 	runner unifiedLogRunner,
 	queueCapacity int,
-	lineCap int,
 ) (*unifiedLogSource, map[string]collection.UnifiedLogHandle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -259,9 +254,6 @@ func newUnifiedLogSource(
 	}
 	if queueCapacity <= 0 {
 		return nil, nil, fmt.Errorf("Unified Log queue capacity must be positive")
-	}
-	if lineCap <= 0 {
-		return nil, nil, fmt.Errorf("Unified Log line cap must be positive")
 	}
 	if len(request.consumers) == 0 {
 		return nil, nil, fmt.Errorf("Unified Log source requires at least one consumer")
@@ -299,7 +291,6 @@ func newUnifiedLogSource(
 			"LC_ALL=C",
 		},
 		runner:          runner,
-		lineCap:         lineCap,
 		byModule:        make(map[string]*unifiedLogConsumer, len(request.consumers)),
 		activeConsumers: len(request.consumers),
 		runDone:         make(chan struct{}),
@@ -609,11 +600,11 @@ func (s *unifiedLogSource) readAndRoute(ctx context.Context, stdout io.Reader) (
 	summary := collection.UnifiedLogSummary{}
 	reader := bufio.NewReaderSize(stdout, 64<<10)
 	for {
-		line, err := readUnifiedLogLine(reader, s.lineCap)
-		if errors.Is(err, io.EOF) && !line.present {
+		line, present, err := readUnifiedLogLine(reader)
+		if errors.Is(err, io.EOF) && !present {
 			return summary, nil
 		}
-		if line.present {
+		if present {
 			summary.SourceLines++
 			s.progress.Add(1)
 			item, fields, itemErr := newUnifiedLogItem(line)
@@ -764,7 +755,7 @@ func unifiedLogSudoCandidate(fields map[string]any) bool {
 // fails with the cancellation cause, and is skipped for a consumer that is
 // released or no longer reading. It changes no routed counter.
 func (s *unifiedLogSource) sendGap(ctx context.Context, consumer *unifiedLogConsumer) error {
-	gap, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemGap, nil, nil, "", collection.UnifiedLogRawEvidence{})
+	gap, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemGap, nil, nil, "")
 	if err != nil {
 		return err
 	}
@@ -892,87 +883,33 @@ func (s *unifiedLogSource) Close() error {
 	return nil
 }
 
-type unifiedLogLine struct {
-	raw     []byte
-	rawInfo collection.UnifiedLogRawEvidence
-	present bool
-}
-
-func readUnifiedLogLine(reader *bufio.Reader, limit int) (unifiedLogLine, error) {
-	var hasher interface {
-		Write([]byte) (int, error)
-		Sum([]byte) []byte
-	}
-	var retained []byte
-	total := 0
-	present := false
+// readUnifiedLogLine reads one whole NDJSON line without its line terminator.
+// The bool is false when the reader gave no bytes. A line that fits in the
+// reader buffer takes one copy; a longer line grows across buffer fragments.
+func readUnifiedLogLine(reader *bufio.Reader) ([]byte, bool, error) {
+	var line []byte
 	for {
 		fragment, err := reader.ReadSlice('\n')
-		if len(fragment) > 0 {
-			present = true
-		}
-		if err == nil && len(fragment) > 0 && fragment[len(fragment)-1] == '\n' {
+		if err == nil {
 			fragment = fragment[:len(fragment)-1]
-			if len(fragment) > 0 && fragment[len(fragment)-1] == '\r' {
-				fragment = fragment[:len(fragment)-1]
-			}
 		}
-		if len(fragment) > 0 {
-			previousTotal := total
-			total += len(fragment)
-			if hasher != nil {
-				_, _ = hasher.Write(fragment)
-			} else if total > limit {
-				hasher = sha1.New() // #nosec G401 -- SHA-1 is the required forensic evidence contract.
-				_, _ = hasher.Write(retained)
-				_, _ = hasher.Write(fragment)
-			}
-			if previousTotal < limit {
-				take := min(len(fragment), limit-previousTotal)
-				retained = append(retained, fragment[:take]...)
-			}
-		}
-
+		line = append(line, fragment...)
 		switch err {
-		case nil:
-			return makeUnifiedLogLine(retained, total, hasher, present), nil
 		case bufio.ErrBufferFull:
-			continue
-		case io.EOF:
-			if !present {
-				return unifiedLogLine{}, io.EOF
-			}
-			return makeUnifiedLogLine(retained, total, hasher, true), io.EOF
+		case nil:
+			return bytes.TrimSuffix(line, []byte{'\r'}), true, nil
 		default:
-			return makeUnifiedLogLine(retained, total, hasher, present), err
+			return line, len(line) > 0, err
 		}
 	}
 }
 
-func makeUnifiedLogLine(raw []byte, total int, hasher interface{ Sum([]byte) []byte }, present bool) unifiedLogLine {
-	line := unifiedLogLine{raw: raw, present: present}
-	if total > len(raw) {
-		line.rawInfo = collection.UnifiedLogRawEvidence{
-			Truncated:      true,
-			OriginalLength: total,
-			OriginalSHA1:   hex.EncodeToString(hasher.Sum(nil)),
-		}
-	}
-	return line
-}
-
-func newUnifiedLogItem(line unifiedLogLine) (collection.UnifiedLogItem, map[string]any, error) {
-	if line.rawInfo.Truncated {
-		parseError := fmt.Sprintf("Unified Log line exceeded %d-byte retention limit", len(line.raw))
-		item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, line.raw, parseError, line.rawInfo)
-		return item, nil, err
-	}
-
+func newUnifiedLogItem(raw []byte) (collection.UnifiedLogItem, map[string]any, error) {
 	var fields map[string]any
-	if err := jsonv2.Unmarshal(line.raw, &fields, unifiedLogJSONOptions); err != nil || fields == nil {
-		return decodeUnifiedLogItemV1(line.raw)
+	if err := jsonv2.Unmarshal(raw, &fields, unifiedLogJSONOptions); err != nil || fields == nil {
+		return decodeUnifiedLogItemV1(raw)
 	}
-	return unifiedLogEntryItem(line.raw, fields)
+	return unifiedLogEntryItem(raw, fields)
 }
 
 // unifiedLogJSONOptions decode one NDJSON line as the v1 decoder with
@@ -1000,11 +937,11 @@ func decodeUnifiedLogItemV1(raw []byte) (collection.UnifiedLogItem, map[string]a
 	decoder.UseNumber()
 	var fields map[string]any
 	if err := decoder.Decode(&fields); err != nil {
-		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error(), collection.UnifiedLogRawEvidence{})
+		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error())
 		return item, nil, itemErr
 	}
 	if fields == nil {
-		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, "decoded JSON value is null, want object", collection.UnifiedLogRawEvidence{})
+		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, "decoded JSON value is null, want object")
 		return item, nil, itemErr
 	}
 	var extra any
@@ -1012,7 +949,7 @@ func decodeUnifiedLogItemV1(raw []byte) (collection.UnifiedLogItem, map[string]a
 		if err == nil {
 			err = errors.New("multiple JSON values on one NDJSON line")
 		}
-		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error(), collection.UnifiedLogRawEvidence{})
+		item, itemErr := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, raw, err.Error())
 		return item, nil, itemErr
 	}
 	return unifiedLogEntryItem(raw, fields)
@@ -1023,7 +960,7 @@ func unifiedLogEntryItem(raw []byte, fields map[string]any) (collection.UnifiedL
 	if unifiedLogTrailer(fields) {
 		kind = collection.UnifiedLogItemTrailer
 	}
-	item, err := collection.NewUnifiedLogItem(kind, fields, raw, "", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(kind, fields, raw, "")
 	return item, fields, err
 }
 

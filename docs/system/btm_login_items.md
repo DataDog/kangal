@@ -4,7 +4,7 @@
 **Evidence type**: Background Task Manager keyed archive + filesystem + codesign<br>
 **Default paths**: `/private/var/db/com.apple.backgroundtaskmanagement/BackgroundItems-v*.btm` and `~/Library/Application Support/com.apple.backgroundtaskmanagementagent/backgrounditems.btm`<br>
 **Source code**: `internal/modules/system/btm_login_items.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-28
 
 ## Description
 
@@ -30,6 +30,10 @@ A legacy container without a reference to a `BackgroundItem`. Item-derived field
 
 ### `file`
 
+Each store that Kangal parses produces one `file` record first. Its `archive.top` is the full `$top` view, so values that have no record of their own (for example the legacy root version) are in the output once.
+
+The `file` record has these keys: `record_kind`, `path`, `source_type`, `file` (the `Lstat` metadata), `archive`, and `source_home` and `btm_store_version` when they are known. The `file` record names the store, not a login item. Thus it has no `code_signing`.
+
 A store that Kangal reads but cannot decode or parse produces a `file` record with `parse_error`. The record keeps all bytes of the store in `raw_btm_base64`, so no evidence is missing.
 
 A store that Kangal does not read by design also produces a `file` record. The record has `read_error` and the `Lstat` metadata in `file`. Kangal does not read the content of these stores:
@@ -38,7 +42,7 @@ A store that Kangal does not read by design also produces a `file` record. The r
 - A file that is not regular, for example a FIFO or a device. `integrity_issues` is `non_regular_file`, and the record has `evidence_partial: true`.
 - A file that changed between `Lstat` and open. `integrity_issues` is `opened_file_mismatch`, and the record has `evidence_partial: true`. A store that becomes a symbolic link, a FIFO or another file after the `Lstat` is also in this group, because the `file` metadata is of the earlier file. A symbolic link that another symbolic link replaces, also while Kangal reads the link target, is in this group too. Then `file` has no `symlink_target`.
 
-A store larger than 8 MiB also produces a `file` record. Kangal reads only the first 8 MiB and does not decode them. The record has `skip_reason`, `raw_btm_truncated: true`, `raw_btm_original_size`, `raw_btm_prefix_sha1`, `raw_btm_prefix_base64` and `evidence_partial: true`.
+Kangal reads each store whole, at any size.
 
 Kangal opens a store with `O_NOFOLLOW` and `O_NONBLOCK`, and it checks the open file with `Fstat`. Before Kangal reads a byte, the path must still be the file of the first `Lstat`. Thus the bytes that a `collection_error` record keeps after a read error come from that file. A per-user store is writable by its user, and Kangal reads it as root. `tal_apps_relaunch` reads its plists in the same way.
 
@@ -150,7 +154,7 @@ Derived: `item`, `container`, `file`, `unresolved_reference`, `collection_error`
 
 **file conditions**
 
-Kangal includes raw bytes with decode failures only when the read returned non-empty bytes. A read failure has no `file` record. A store that Kangal does not read by design has a `file` record with `read_error`. A store larger than 8 MiB has a `file` record with `skip_reason` and the first 8 MiB.
+Kangal includes all raw bytes with each decode failure, also for a 0-byte store. A read failure has no `file` record. A store that Kangal does not read by design has a `file` record with `read_error`.
 
 **unresolved_reference conditions**
 
@@ -173,9 +177,9 @@ The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the st
 - `decode`: Kangal cannot decode the output.
 - `list GeneratedUID`: the GeneratedUID list failed.
 
- For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+ For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
 
-The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
 ### `data.source_type`
 
@@ -463,7 +467,7 @@ Item snapshot. Kangal includes this field on modern items and legacy records wit
 
 **Source:** BTM archive or Kangal derivation
 
-Archive summary. Kangal includes this field on parsed records. Kangal does not include this field on file errors.
+Archive summary. Kangal includes this field on parsed records and on the `file` record of a parsed store. Kangal does not include this field on file errors.
 
 ### `data.archive.object_count`
 
@@ -500,6 +504,9 @@ BTM file byte count. Always in summary.
 **Source:** BTM archive or Kangal derivation
 
 Normalised `$top`. Kangal does not include this field when empty. Known keys include `root`, `store`, and `version`. Other keys keep their names.
+
+- On the `file` record of a parsed store, the view is full. Only an object that has its own record (a `BackgroundItem` or a container) is a reference with `uid` and `class_name`.
+- On item, container and reference records, every UID reference keeps only `uid` and `class_name`. The `file` record holds the values.
 
 ### `data.container.unexpected_container_ref`
 
@@ -577,19 +584,19 @@ UID reference wrapper. Keeps the object index, including invalid references.
 
 **Source:** BTM archive or Kangal derivation
 
-Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+The resolved object of the UID, at any depth. It is absent when the object has its own record, for example a background item or a container. It is also absent when the object was resolved earlier in the same view, so a cycle ends. Then the reference keeps only `uid` and `class_name`.
 
 ### `data.container.value`
 
 **Source:** BTM archive or Kangal derivation
 
-Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+The resolved object of the UID, at any depth. It is absent when the object has its own record, for example a background item or a container. It is also absent when the object was resolved earlier in the same view, so a cycle ends. Then the reference keeps only `uid` and `class_name`.
 
 ### `data.<archive_object>.value`
 
 **Source:** BTM archive or Kangal derivation
 
-Resolved UID value when supported and the depth limit permits it. Otherwise Kangal does not include this field. Expansion follows at most two UID levels.
+The resolved object of the UID, at any depth. It is absent when the object has its own record, for example a background item or a container. It is also absent when the object was resolved earlier in the same view, so a cycle ends. Then the reference keeps only `uid` and `class_name`.
 
 ### `data.file`
 
@@ -685,43 +692,31 @@ Why Kangal did not read the store content. See [`file`](#file) for the causes. O
 
 **Source:** Kangal derivation
 
-`true` on a `file` record with `skip_reason`, or with `read_error` for a store that is not a symbolic link. Kangal did not read all of the store content, so the status is `partial`. The status counts these records in `evidence_partial_emitted`.
-
-### `data.skip_reason`
-
-**Source:** Kangal derivation
-
-Why Kangal kept only a prefix of the store. It gives the store size and the read limit of 8 MiB. Only on `file` records of a store larger than 8 MiB.
+`true` on a `file` record with `read_error` for a store that is not a symbolic link. Kangal did not read all of the store content, so the status is `partial`. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.raw_btm_truncated`
 
 **Source:** Kangal derivation
 
-`true` when the record keeps only the first 8 MiB of the store. Same condition as `skip_reason`.
-
-### `data.raw_btm_original_size`
-
-**Source:** Filesystem metadata
-
-Size of the store in bytes: the largest of the `Lstat` size, the `Fstat` size and the bytes read. A store that grows during the read can be larger. Same condition as `skip_reason`.
+`true` when a read stops after some bytes: the record keeps only these bytes. Only on `collection_error` records of stage `read`.
 
 ### `data.raw_btm_prefix_sha1`
 
 **Source:** Kangal derivation
 
-SHA-1 of the first 8 MiB of the store. It is not the SHA-1 of the full file. Same condition as `skip_reason`.
+SHA-1 of the bytes that Kangal read before the read error. It is not the SHA-1 of the full file. Same condition as `raw_btm_truncated`.
 
 ### `data.raw_btm_prefix_base64`
 
 **Source:** BTM archive
 
-The first 8 MiB of the store in base64. Kangal does not decode these bytes. Same condition as `skip_reason`.
+The bytes that Kangal read before the read error, in base64. Kangal does not decode these bytes. Same condition as `raw_btm_truncated`.
 
 ### `data.raw_btm_sha1`
 
 **Source:** BTM archive or Kangal derivation
 
-SHA-1 of non-empty bytes from a failed decode. Otherwise Kangal does not include this field.
+SHA-1 of all bytes of a store that does not decode, also when it has 0 bytes. Otherwise Kangal does not include this field.
 
 ### `data.raw_btm_base64`
 
@@ -955,13 +950,13 @@ are not a macOS bookmark. The length and SHA-1 match these bytes.
     "record_kind": "collection_status",
     "termination": "completed",
     "partial": true,
-    "records_emitted": 8,
+    "records_emitted": 10,
     "stores_count": 4,
     "stores_excluded": 2,
     "stores_unparsed_count": 0,
     "items_emitted": 5,
     "containers_emitted": 0,
-    "files_emitted": 0,
+    "files_emitted": 2,
     "unresolved_references_emitted": 0,
     "accounts_excluded": 0,
     "homes_excluded": 0,

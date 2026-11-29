@@ -4,7 +4,7 @@
 **Evidence type**: Directory enumeration + file content + source/env-directive resolution<br>
 **Default paths**: per-user `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.zlogin`, `~/.zlogout` (under `$ZDOTDIR`), `~/.bash_profile`, `~/.bash_login`, `~/.bashrc`, `~/.bash_logout`, `~/.profile`, `~/.cshrc`, `~/.tcshrc`, `~/.login`, `~/.logout`; system-wide `/etc/zshenv`, `/etc/zprofile`, `/etc/zshrc`, `/etc/zlogin`, `/etc/zlogout`, `/etc/bashrc`, `/etc/profile`, `/etc/csh.cshrc`, `/etc/csh.login`, `/etc/csh.logout`, `/etc/paths`, `/etc/paths.d/*`, `/etc/profile.d/*`, and `/etc/{zshrc,bashrc,…}_$TERM_PROGRAM` variants; plus any file reached via a `source`/`.` directive.<br>
 **Source code**: `internal/modules/system/shell_startup_files.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -14,11 +14,11 @@ Shell startup files can hold commands for persistence. File content does not pro
 
 ### What Kangal collects
 
-Kangal reads system and user startup candidates and follows selected static references without executing commands. It does not model shell conditionals or inherited environment state. Reads stop at 640 KiB per file; reference following stops at depth 8 or 512 queued targets.
+Kangal reads system and user startup candidates and follows selected static references without executing commands. It does not model shell conditionals or inherited environment state. Kangal reads each file whole. It has no limit on the depth or the number of references. Each path goes into the queue one time only, so a cycle of references stops. A chain of links whose paths keep growing stops at the system link limit (`ELOOP`) or the path length limit, as a read error.
 
-The separate `ZDOTDIR` lookup reads regular files of at most 512 KiB. It follows dotfile symlinks that point to regular files. Kangal emits a `collection_error` record with the stage `zdotdir_lookup` for a device, FIFO or larger file. Kangal keeps the previous directory for that lookup and does not parse incomplete bytes.
+The separate `ZDOTDIR` lookup reads the whole regular file. It follows dotfile symlinks that point to regular files. Kangal emits a `collection_error` record with the stage `zdotdir_lookup` for a device or a FIFO. Kangal keeps the previous directory for that lookup and does not parse incomplete bytes.
 
-The final-component no-follow check does not protect every ancestor path or path-change race. Links keep metadata and queue their one-hop targets for other checks. A queued path does not prove that Kangal captured its content.
+The final-component no-follow check does not protect every ancestor path or path-change race. The directory walk follows a link only at a configured root. It enters only real subdirectories, so it cannot loop. For a subdirectory that is a link, Kangal writes a `file` record with the link metadata and queues its target as a referenced file. Links keep metadata and queue their one-hop targets for other checks. A queued path does not prove that Kangal captured its content.
 
 ## Record kinds
 
@@ -26,7 +26,7 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One startup candidate or referenced file. Some paths have a file record although Kangal did not read them. These are a file that Kangal could not stat or read, and a queued reference past the limit of 512 targets. A directory below the depth limit of 16 levels also has one. Each of these records has `read_error` or `skip_reason`, and `evidence_partial: true`.
+One startup candidate or referenced file. Some paths have a file record although Kangal did not read them. This is a file that Kangal could not stat or read. Such a record has `read_error` and `evidence_partial: true`.
 
 ### `collection_error`
 
@@ -59,27 +59,24 @@ The last record of each run uses the standard fields of the [status record](../o
 
 This module adds these fields. The [field reference](#field-reference) describes each field.
 
-- Scanned sets: `homes`, `system_roots`, `shell_families`, `user_startup_files`, `system_startup_files`, `system_startup_dirs`, `follows_source_directives` and `ref_cap_reached`.
+- Scanned sets: `homes`, `system_roots`, `shell_families`, `user_startup_files`, `system_startup_files`, `system_startup_dirs` and `follows_source_directives`.
 - Home discovery counters: `accounts_excluded` and `homes_excluded`.
 - Counters of the paths that macOS protects: `data_vaults_excluded` and `protected_by_macos_excluded`. They are always present.
 - Scan counters: `homes_scanned_count`, `system_roots_scanned_count`, `dirs_scanned_count`, `subdirs_recursed_count`, `symlinks_count`, `symlink_dirs_followed_count` and `non_regular_files_count`.
 - Emission counters: `user_files_emitted`, `system_files_emitted`, `referenced_files_emitted` and `error_records_emitted`.
-- Exclusion and skip counters: `referenced_files_excluded`, `unresolved_references_count`, `references_skipped`, `dirs_excluded`, `symlink_dirs_excluded`, `depth_limit_skipped`, `files_excluded` and `truncated_files_skipped`.
+- Exclusion counters: `referenced_files_excluded`, `unresolved_references_count`, `dirs_excluded`, `symlink_dirs_excluded` and `files_excluded`.
 - Error counters: `read_errors`, `readlink_errors` and `home_read_errors`.
 
 The `source_issues` kinds of this module are the home discovery kinds (see [Home discovery](../output/coverage.md#home-discovery)) and these kinds:
 
 - `read`: the file record has `read_error`.
 - `readlink`: the link target is unknown.
-- `file_truncated`: the content stops at 640 KiB.
-- `reference_cap`: a queued reference that Kangal did not collect because the limit of 512 queued targets was reached. Its file record has `skip_reason`.
-- `max_depth`: a directory is too deeply nested. Its file record has `skip_reason`.
 
 `shared_home` and `home_without_account` do not set `partial`. Every other kind sets `partial`.
 
 ## Data formatting
 
-- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content; records where content is intentionally not read (`read_error` set) carry no `content_*` fields. UTF-8 content (the normal case) is emitted verbatim in `content_raw`; non-UTF-8 content as `content_base64` with `content_binary: true`. Over the 640 KiB cap, `content_truncated: true` and the hash/content cover only the captured prefix.
+- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content; records where content is intentionally not read (`read_error` set) carry no `content_*` fields. A read that fails after some bytes keeps them in the `content_*` prefix fields. UTF-8 content (the normal case) is emitted verbatim in `content_raw`; non-UTF-8 content as `content_base64` with `content_binary: true`. A read that completes keeps the whole file.
 - **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 ## Field reference
@@ -88,7 +85,7 @@ The `source_issues` kinds of this module are the home discovery kinds (see [Home
 
 **Source:** Derived — source timestamp selection
 
-File records use creation time, then modification time. Status, `collection_error`, `excluded_entry`, skipped-reference and metadata-error records use collection time. File times do not prove when a command was added or executed.
+File records use creation time, then modification time. Status, `collection_error`, `excluded_entry` and metadata-error records use collection time. File times do not prove when a command was added or executed.
 
 ### `event_time_desc`
 
@@ -118,9 +115,9 @@ The failed source: `dscl`, `/Users` or the failed path. The same name is a key i
 
 **Source:** Kangal derivation — home discovery or path access
 
-The failure text of the failed source or path. For a `dscl` failure, it can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source or path. For a `dscl` failure, it can include all of the `dscl` standard error. Included only on `collection_error` records.
 
-The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
 For a path, the text starts with the stage:
 
@@ -214,43 +211,23 @@ Reference depth, starting at 1. Included with reference provenance.
 
 True for a terminal-specific candidate. Not included when false.
 
-### `data.directives_possibly_incomplete`
-
-**Source:** Shell startup candidate, static reference, or collection result
-
-True when the directive scan is capped. Not included when false.
-
 ### `data.content_binary`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 True for non-UTF-8 content, which uses base64. Not included when false.
 
-### `data.content_truncated`
-
-**Source:** Shell startup candidate, static reference, or collection result
-
-True when only a content prefix was captured. The content hash then covers the prefix, not the full file.
-
 ### `data.symlink_target_resolved`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-One-hop lexical target path. Set before queue, depth, existence, and read checks. It does not prove target capture.
+One-hop lexical target path. Set before queue, existence, and read checks. It does not prove target capture.
 
 ### `data.sourced_references`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
 Paths from source directives and environment assignments. A path does not prove target existence or capture. This field is absent when it is empty.
-
-### `data.references_skipped`
-
-**Source:** Kangal derivation — reference collection
-
-Status only. Number of references that Kangal did not follow because of a limit: the reference-depth limit of 8, or the limit of 512 queued targets.
-This count includes source directives, environment references and symbolic-link targets.
-A value above zero sets `partial` to `true`. A file record past the depth limit keeps an `unresolved_references` entry. A reference past the target limit has its own file record with `skip_reason` and a `reference_cap` issue.
 
 ### `data.unresolved_references`
 
@@ -268,19 +245,25 @@ Captured UTF-8 content. Used instead of base64; not included on read failure.
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Captured non-UTF-8 bytes in base64. Used instead of raw text; not included on read failure.
+Captured non-UTF-8 bytes in base64. Used instead of raw text. When the read fails after some bytes, it holds those bytes.
+
+### `data.content_prefix_sha1`, `data.content_original_length`, `data.content_truncated`
+
+**Source:** Shell startup candidate, static reference, or collection result
+
+Included only when the read fails after some bytes. `content_base64` holds the bytes that Kangal read before the error, and `content_prefix_sha1` is their SHA-1. `content_original_length` is the file size from `fstat`. `content_truncated` is `true`. The record also has `evidence_partial: true`.
 
 ### `data.content_sha1`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-SHA-1 of captured bytes. On a capped read, this covers only the prefix. Not included on read failure.
+SHA-1 of the whole file content. Not included on read failure.
 
 ### `data.content_size`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Captured byte count. Included after a successful read; capped files describe only the prefix.
+Byte count of the whole file content. Included after a successful read.
 
 ### `data.integrity_issues`
 
@@ -293,12 +276,6 @@ Detected integrity signals, when applicable. This is not an exhaustive assessmen
 **Source:** Shell startup candidate, static reference, or collection result
 
 Reason content is unavailable. Included on failure. A stat failure, a read failure or a link with an unknown target also sets `evidence_partial: true`. A link or a non-regular file has metadata only by design.
-
-### `data.skip_reason`
-
-**Source:** Collection result
-
-Why Kangal did not collect a path. For a queued reference, the queue reached the limit of 512 targets, and the text names the file that holds the reference. For a directory, the directory is below the depth limit of 16 levels, and Kangal does not read it. The record also has `evidence_partial: true`.
 
 ### `data.unchecked_files`
 
@@ -316,7 +293,7 @@ On the `excluded_entry` record of a path that macOS protects. `read_error` is th
 
 **Source:** Collection result
 
-`true` on a file record whose evidence is incomplete. The cause is a stat or read failure, a link with an unknown target, or content that stops at 640 KiB. A skipped reference or a directory below the depth limit also sets it. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a file record whose evidence is incomplete. The cause is a stat or read failure, or a link with an unknown target. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.reason`
 
@@ -371,12 +348,6 @@ System candidate directories in the status record.
 **Source:** Shell startup candidate, static reference, or collection result
 
 Whether reference following is enabled. Status only.
-
-### `data.ref_cap_reached`
-
-**Source:** Shell startup candidate, static reference, or collection result
-
-Whether the queued-target limit was reached. Status only; queued targets can be uncollected.
 
 ### `data.homes_scanned_count`
 
@@ -462,12 +433,6 @@ Number of candidate directories that do not exist. Status only.
 
 Number of directory links to a file or to no file. Each one has an `excluded_entry` record. A value above 0 does not set `partial`. Status only.
 
-### `data.depth_limit_skipped`
-
-**Source:** Collection result
-
-Number of directories below the depth limit. Kangal does not read them. Each one has a file record with `skip_reason` and `evidence_partial: true`, and a `max_depth` issue. Status only.
-
 ### `data.subdirs_recursed_count`
 
 **Source:** Shell startup candidate, static reference, or collection result
@@ -509,12 +474,6 @@ Number of configured link roots followed after target-directory checks. Status o
 **Source:** Shell startup candidate, static reference, or collection result
 
 Number of non-regular files. Status only.
-
-### `data.truncated_files_skipped`
-
-**Source:** Shell startup candidate, static reference, or collection result
-
-Number of files with capped content. Each one also has a `file_truncated` issue and `evidence_partial: true`. A value above 0 sets `partial`. Status only.
 
 ### `data.error_records_emitted`
 

@@ -4,7 +4,7 @@
 **Evidence type**: Filesystem + `kmutil showloaded` + KextPolicy SQLite + codesign/notarization<br>
 **Default paths**: `/Library/Extensions`, `/Library/StagedExtensions`, `/System/Library/Extensions`<br>
 **Source code**: `internal/modules/system/kernel_extensions.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -106,13 +106,13 @@ An ad hoc signature has no signing identity.[^adhoc] It does not show a machine-
 or malicious intent. Use other evidence to investigate it.
 
 Kangal reads only regular plist files and follows symlinks that point to regular files.
-It keeps at most 8 MiB. Kangal does not parse a larger plist.
+It reads each plist whole, at any size.
 Devices and FIFOs cause a read error without a content read.
 
-Failed reads keep the available prefix. Failed parses keep all bytes read.
-When the decoded plist makes the record too large, Kangal sets `plist` to `null`
-and keeps the file bytes instead. Large records use
-[linked chunk events](../guide/output.md#large-output-records).
+A read that stops after some bytes keeps these bytes as a prefix, with `evidence_partial`.
+A failed parse keeps all bytes of the file. Then no evidence is missing, so the record has no `evidence_partial`.
+In `plist`, values that JSON cannot carry get a text stand-in (see `data.plist_values`).
+The output writer splits a large record into [linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -244,7 +244,13 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Full decoded `Info.plist`
 
-Full decoded `Info.plist`. Known keys include `CFBundleExecutable`, `OSBundleRequired`, and `IOKitPersonalities`. Kangal keeps unknown source keys. `null` on decode failure. Nested bytes use base64 and dates use RFC3339 strings. These values have no type tag to distinguish them from source text.
+Full decoded `Info.plist`. Known keys include `CFBundleExecutable`, `OSBundleRequired`, and `IOKitPersonalities`. Kangal keeps unknown source keys. `null` on decode failure. Bytes become base64 text. A date becomes its RFC 3339 text. A NaN or infinite real becomes its text, for example `NaN` or `+Inf`. So the record always encodes as JSON. `plist_values` has the details of bytes, NaN or infinite reals and dates outside the years 0–9999.
+
+### `data.plist_values`
+
+**Source:** Decoded plist
+
+A map from a JSON Pointer in `plist` (for example `/IOKitPersonalities/<Name>/IOProbeScore`) to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.plist_sha1`
 
@@ -367,7 +373,7 @@ The `spctl` `source=` value, or the code-signing source when Kangal did not run 
 
 **Source:** Bundle kext assessment
 
-The `spctl` output, up to 64 KiB. When the output is longer, the status is `assessment_error` and `error` says so. The key is present only when Kangal ran `spctl` and `spctl` gave output.
+The complete `spctl` output. The key is present only when Kangal ran `spctl` and `spctl` gave output.
 
 ### `data.notarization.error`
 
@@ -547,8 +553,8 @@ Full collected anomaly row, with unknown source columns and any scan or parse di
 
 **Source:** Plist file read
 
-File bytes in base64, present on a failed read, a failed parse or a record above the size limit.
-A partial read keeps at most 8 MiB.
+File bytes in base64, present on a failed read or a failed parse.
+A read that stops after some bytes keeps these bytes. Otherwise the field holds the whole file.
 
 ### `data.plist_raw_sha1`
 
@@ -570,15 +576,15 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 ### `data.plist_raw_truncated`
 
-**Source:** Bounded plist read
+**Source:** Plist read that stops after some bytes
 
-`true` when the bytes are only a prefix of the file.
+`true` when the bytes are only a prefix of the file, because the read failed after these bytes.
 
 ### `data.evidence_partial`
 
 **Source:** Plist read or parse error, or bundle-path `Lstat`
 
-`true` when Kangal cannot read or parse the full plist, and on a stat-failure placeholder.
+`true` when Kangal cannot read the full plist (the read stops after some bytes or keeps no bytes), and on a stat-failure placeholder. A plist that does not decode but whose bytes `plist_raw_base64` keeps whole does not set this field.
 An `Info.plist` that does not exist does not set this field: see `data.bundle_incomplete`.
 Splitting a full record into chunks does not set this field.
 
@@ -587,24 +593,6 @@ Splitting a full record into chunks does not set this field.
 **Source:** Plist file open and bundle `Lstat`
 
 `true` when the bundle has no `Info.plist` on disk. Some built-in kexts, for example `iPodDriver.kext`, have no `Info.plist`. A missing file is an observed fact, not lost evidence, so the record keeps `plist_error` and `load_status: "unknown"` without `evidence_partial`. Absent when the bundle has an `Info.plist`.
-
-### `data.plist_truncated`
-
-**Source:** Encoded record size check
-
-`true` when Kangal omits the decoded plist and keeps its file bytes instead.
-
-### `data.plist_encoded_length`
-
-**Source:** JSON encoding of the decoded plist
-
-Byte count of the decoded plist field that Kangal omitted for size.
-
-### `data.parse_error`
-
-**Source:** JSON encoding of the record
-
-Error text when Kangal cannot encode the record with the decoded plist.
 
 Source: [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 

@@ -7,8 +7,6 @@ package system
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -366,52 +364,21 @@ func TestDocumentPluginLargeDataPreservesSourceAndCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored []byte
-	chunks := 0
 	for _, record := range records {
-		line, err := record.JSONLine()
-		if err != nil || len(line) > pluginRecordLimit {
-			t.Fatalf("record serialization: bytes=%d err=%v", len(line), err)
+		if kind := record.Data["record_kind"]; kind == "evidence_chunk" || kind == "evidence_manifest" {
+			t.Errorf("module wrote a %v record; the output writer splits large records", kind)
 		}
-		if record.Data["record_kind"] != "evidence_chunk" {
-			continue
-		}
-		if record.Data["chunk_index"] != chunks || record.Data["chunk_offset"] != len(restored) {
-			t.Fatal("chunk order or offset changed")
-		}
-		chunk, err := base64.StdEncoding.DecodeString(record.Data["data_base64"].(string))
-		if err != nil {
-			t.Fatal(err)
-		}
-		restored = append(restored, chunk...)
-		chunks++
 	}
-	var data map[string]any
-	if err := json.Unmarshal(restored, &data); err != nil {
-		t.Fatal(err)
-	}
-	if data["info_plist"].(map[string]any)["LargeFutureField"] != payload || data["record_kind"] != "bundle" {
-		t.Fatal("original source or role lost")
-	}
-	if len(documentPluginBundles(records)) != 1 || chunks < 2 {
-		t.Fatalf("bundle/chunk count: bundles=%d chunks=%d", len(documentPluginBundles(records)), chunks)
+	bundles := documentPluginBundles(records)
+	if len(bundles) != 1 || bundles[0].Data["info_plist"].(map[string]any)["LargeFutureField"] != payload {
+		t.Fatalf("bundles = %d, want one bundle record with the whole source value", len(bundles))
 	}
 	status := records[len(records)-1].Data
-	if status["bundles_emitted"] != 1 || status["chunks_emitted"] != chunks {
-		t.Fatalf("status counts=%v, want one bundle and %d chunks", status, chunks)
+	if status["bundles_emitted"] != 1 {
+		t.Errorf("bundles_emitted = %v, want 1", status["bundles_emitted"])
 	}
-	sentinel := errors.New("chunk output failed")
-	calls := 0
-	run := newSystemTestRun(m, newDocumentPluginTestHandles())
-	err = m.Stream(t.Context(), run, func(types.Record) error {
-		calls++
-		if calls == 3 {
-			return sentinel
-		}
-		return nil
-	})
-	if !errors.Is(err, sentinel) || calls != 3 {
-		t.Fatalf("callback stop: calls=%d err=%v", calls, err)
+	if _, ok := status["chunks_emitted"]; ok {
+		t.Errorf("status has chunks_emitted = %v, want no chunk counter", status["chunks_emitted"])
 	}
 }
 
@@ -454,8 +421,8 @@ func TestDocumentPluginDiscoveryIssuesKeepPathsAndRoots(t *testing.T) {
 	if len(documentPluginBundles(records)) != len(roots) || status["home_discovery_errors"] != len(issues) || status["source_issue_count"] != 1 || status["roots_scanned_count"] != len(roots) || status["partial"] != true {
 		t.Fatalf("root or failure counts=%v, issues=%v", status, seen)
 	}
-	sample, _ := status["source_issues"].([]map[string]any)
-	if len(sample) != 1 || sample[0]["kind"] != "home_discovery" || sample[0]["path"] != "/Users/fixture" {
+	statusIssues, _ := status["source_issues"].([]map[string]any)
+	if len(statusIssues) != 1 || statusIssues[0]["kind"] != "home_discovery" || statusIssues[0]["path"] != "/Users/fixture" {
 		t.Fatalf("source_issues=%v, want the per-account issue only", status["source_issues"])
 	}
 	var failureTexts []string
@@ -542,7 +509,7 @@ func emptyDocumentPluginModule(m documentPluginModule) documentPluginModule {
 func TestStatusContractSpotlightImporters(t *testing.T) {
 	m := emptyDocumentPluginModule(newSpotlightImportersModule())
 	status := statustest.Completed(t, "spotlight_importers", m, newSystemTestRun(m, newDocumentPluginTestHandles()))
-	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count"} {
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "event_time_fallback_count"} {
 		if status.Data[key] != 0 {
 			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
 		}
@@ -617,4 +584,30 @@ func TestSpotlightKeepsDirectoryOrderWithWorkers(t *testing.T) {
 		paths = append(paths, rec.SourcePath)
 	}
 	work.assertOrder(t, paths, readDirOrder(t, root))
+}
+
+// A sink that rejects a later record stops the run there: Stream returns the
+// sink error after exactly that call, and no status record follows.
+func TestSpotlightCallbackRejectsLaterRecord(t *testing.T) {
+	root := documentPluginTestRoot(t)
+	for _, name := range []string{"A.mdimporter", "B.mdimporter", "C.mdimporter", "D.mdimporter"} {
+		writeDocumentPluginFixture(t, root, name, plist.XMLFormat, documentPluginFixtureValues())
+	}
+	m := newSpotlightImportersModule()
+	m.fixtureRoots = []documentPluginRoot{{path: root, scope: "local"}}
+	sentinel := errors.New("later record rejected")
+	calls := 0
+	err := m.Stream(t.Context(), newSystemTestRun(m, newDocumentPluginTestHandles()), func(r types.Record) error {
+		calls++
+		if r.Data["record_kind"] == "collection_status" {
+			t.Error("status record emitted after the sink failure")
+		}
+		if calls == 3 {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) || calls != 3 {
+		t.Fatalf("Stream = %v after %d calls, want the sink error after 3 calls", err, calls)
+	}
 }

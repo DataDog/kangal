@@ -81,13 +81,11 @@ var _ registry.Module = module{}
 type streamStats struct {
 	linesRead int
 	entries   int
-	// malformed counts the malformed lines that the raw record keeps in
-	// full. malformedTruncated counts the malformed lines that the raw
-	// record keeps only as a prefix.
-	malformed          int
-	malformedTruncated int
-	timestampUnparsed  int
-	trailers           int
+	// malformed counts the lines that did not decode. The raw record keeps
+	// each one whole.
+	malformed         int
+	timestampUnparsed int
+	trailers          int
 }
 
 func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Record) error) error {
@@ -137,7 +135,7 @@ func (module) Stream(ctx context.Context, run *collection.Run, fn func(types.Rec
 		st.Set("note", "No log entries were collected. The local log store may not be accessible. Run as root or give the binary Full Disk Access.")
 	}
 
-	log.Debug().Int("lines_read", stats.linesRead).Int("entries", stats.entries).Int("malformed", stats.malformed).Int("malformed_truncated", stats.malformedTruncated).Int("timestamp_unparsed", stats.timestampUnparsed).Int("stream_trailers", stats.trailers).Msg("unifiedlogs: finished collection")
+	log.Debug().Int("lines_read", stats.linesRead).Int("entries", stats.entries).Int("malformed", stats.malformed).Int("timestamp_unparsed", stats.timestampUnparsed).Int("stream_trailers", stats.trailers).Msg("unifiedlogs: finished collection")
 
 	var sourceErr *collection.UnifiedLogSourceError
 	var sinkErr *collection.SinkError
@@ -160,7 +158,6 @@ func addStreamStats(st *collection.Status, stats *streamStats) {
 	st.Add("lines_read_count", stats.linesRead)
 	st.Add("entries_emitted", stats.entries)
 	st.Add("malformed_emitted", stats.malformed)
-	st.Add("malformed_truncated_skipped", stats.malformedTruncated)
 	st.Add("timestamp_unparsed_count", stats.timestampUnparsed)
 	st.Add("trailers_emitted", stats.trailers)
 }
@@ -188,7 +185,7 @@ func handleItem(item collection.UnifiedLogItem, collectedAt time.Time, stats *st
 	stats.linesRead++
 	switch item.Kind() {
 	case collection.UnifiedLogItemMalformed:
-		return emitRawLine(item.Raw(), collectedAt, stats, st, item.ParseError(), item.RawEvidence())
+		return emitRawLine(item.Raw(), collectedAt, stats, st, item.ParseError())
 	case collection.UnifiedLogItemTrailer:
 		return handleTrailer(item.Fields(), collectedAt, stats, st)
 	case collection.UnifiedLogItemEntry:
@@ -224,29 +221,18 @@ func handleEntry(entry map[string]any, collectedAt time.Time, stats *streamStats
 	})
 }
 
-// emitRawLine writes one line that did not decode. When the record keeps
-// all the bytes of the line, the line counts in malformed_emitted and no
-// evidence is missing (R4). When the record keeps only a prefix, the line
-// counts in malformed_truncated_skipped, and the record has
-// evidence_partial true.
-func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, st *collection.Status, parseError string, rawInfo collection.UnifiedLogRawEvidence) error {
+// emitRawLine writes one line that did not decode. The record keeps all the
+// bytes of the line, and the line counts in malformed_emitted.
+func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, st *collection.Status, parseError string) error {
 	log.Debug().Int("bytes", len(line)).Msg("unifiedlogs: NDJSON line parse failed; emitting raw record")
 	// raw_line is best-effort printable text; raw_line_b64 is a lossless record
-	// of the retained bytes, since JSON serialization replaces any invalid UTF-8
-	// in raw_line with the replacement character. Truncation metadata below
-	// identifies when those retained bytes are only a prefix of the source line.
+	// of the line, since JSON serialization replaces any invalid UTF-8 in
+	// raw_line with the replacement character.
 	data := map[string]any{
 		"record_kind":  recordKindEntry,
 		"parse_error":  parseError,
 		"raw_line":     string(line),
 		"raw_line_b64": base64.StdEncoding.EncodeToString(line),
-	}
-	if rawInfo.Truncated {
-		data["raw_line_truncated"] = true
-		data["raw_line_cap"] = len(line)
-		data["raw_original_length"] = rawInfo.OriginalLength
-		data["raw_original_sha1"] = rawInfo.OriginalSHA1
-		data["evidence_partial"] = true
 	}
 	err := st.Emit(types.Record{
 		Module:        moduleName,
@@ -263,11 +249,7 @@ func emitRawLine(line []byte, collectedAt time.Time, stats *streamStats, st *col
 	if err != nil {
 		return err
 	}
-	if rawInfo.Truncated {
-		stats.malformedTruncated++
-	} else {
-		stats.malformed++
-	}
+	stats.malformed++
 	return nil
 }
 

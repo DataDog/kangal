@@ -12,7 +12,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -20,8 +19,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -29,7 +28,6 @@ import (
 
 	"github.com/DataDog/kangal/internal/collection"
 	"github.com/DataDog/kangal/internal/registry"
-	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 )
 
@@ -38,12 +36,6 @@ const (
 	hooksCategory   = "system"
 	hooksTool       = "kangal"
 	hooksCmdTimeout = 5 * time.Second
-
-	profilesMaxBytes    = 256 * 1024
-	hookTargetMaxBytes  = 256 * 1024
-	filedataMaxBytes    = 256 * 1024
-	plistRawMaxBytes    = 256 * 1024
-	plistDecodeMaxBytes = 4 * 1024 * 1024
 
 	appleLoginwindowDomain = "com.apple.loginwindow"
 	mcxScriptsDomain       = "com.apple.mcxloginscripts"
@@ -170,14 +162,12 @@ type hooksTargets struct {
 }
 
 type profilesCommandResult struct {
-	Attempted       bool
-	Invocation      string
-	Stdout          string
-	Stderr          string
-	InvokedAt       time.Time
-	StdoutTruncated bool
-	StderrTruncated bool
-	err             error // assigned only within this package
+	Attempted  bool
+	Invocation string
+	Stdout     string
+	Stderr     string
+	InvokedAt  time.Time
+	err        error // assigned only within this package
 }
 
 type hooksStats struct {
@@ -218,16 +208,16 @@ type hooksState struct {
 }
 
 // itemFailure returns the first item failure of a record, in key order: an
-// acquisition error, a value of an unexpected shape, or a capped field (D7).
-// Below the top level it walks only the Kangal-built decoded containers
-// (plist, extracted, payload), including their arrays, for example
-// payload.loginscripts[i].filedata_truncated. A plist_error is not a failure
-// when the record keeps the plist bytes (R4); a cut plist_raw is a failure
-// through plist_raw_truncated.
+// acquisition error or a value of an unexpected shape (D7). Below the top
+// level it walks only the Kangal-built decoded containers (plist, extracted,
+// payload), including their arrays, for example
+// payload.loginscripts.scripts_parse_error. A plist_error and a
+// filedata_type_issue are not failures, because the record keeps the plist
+// bytes and the non-byte filedata (R4).
 func itemFailure(data map[string]any) (key string, value any, ok bool) {
 	for _, k := range slices.Sorted(maps.Keys(data)) {
 		v := data[k]
-		if failureKey(k, v) {
+		if failureKey(k) {
 			return k, v, true
 		}
 		if k == "plist" || k == "extracted" || k == "payload" {
@@ -239,12 +229,12 @@ func itemFailure(data map[string]any) (key string, value any, ok bool) {
 	return "", nil, false
 }
 
-func failureKey(k string, v any) bool {
+func failureKey(k string) bool {
 	switch k {
-	case "read_error", "target_read_error", "stat_error", "scripts_parse_error", "filedata_type_issue":
+	case "read_error", "target_read_error", "stat_error", "scripts_parse_error":
 		return true
 	}
-	return strings.HasSuffix(k, "_truncated") && v == true
+	return false
 }
 
 func containerFailure(v any) (string, any, bool) {
@@ -252,7 +242,7 @@ func containerFailure(v any) (string, any, bool) {
 	case map[string]any:
 		for _, k := range slices.Sorted(maps.Keys(n)) {
 			child := n[k]
-			if failureKey(k, child) {
+			if failureKey(k) {
 				return k, child, true
 			}
 			if ck, cv, ok := containerFailure(child); ok {
@@ -270,12 +260,8 @@ func containerFailure(v any) (string, any, bool) {
 }
 
 // itemIssue returns the status issue for one item failure. The kind is the
-// failure key without its _error or _issue suffix; a capped field has the
-// kind field_truncated.
+// failure key without its _error or _issue suffix.
 func itemIssue(path, key string, value any) collection.Issue {
-	if strings.HasSuffix(key, "_truncated") {
-		return collection.Issue{Kind: "field_truncated", Path: path, Error: key + " is true; the record keeps a prefix of the value"}
-	}
 	kind := strings.TrimSuffix(strings.TrimSuffix(key, "_error"), "_issue")
 	return collection.Issue{Kind: kind, Path: path, Error: fmt.Sprint(value)}
 }
@@ -349,7 +335,7 @@ func (m hooksModule) stream(ctx context.Context, st *collection.Status, state *h
 			state.itemFailures++
 			st.Issue(itemIssue(rec.SourcePath, key, value))
 		}
-		if _, ok := rec.Data["plist_error"]; ok && rec.Data["plist_raw_truncated"] != true {
+		if _, ok := rec.Data["plist_error"]; ok {
 			state.plistUnparsed++
 		}
 		return nil
@@ -378,7 +364,7 @@ func (m hooksModule) stream(ctx context.Context, st *collection.Status, state *h
 		return err
 	}
 
-	state.profilesRes = capProfilesResult(m.runProfilesCommand(ctx, m.profilesDisabled))
+	state.profilesRes = m.runProfilesCommand(ctx, m.profilesDisabled)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -593,7 +579,7 @@ func processPrefTarget(ctx context.Context, target prefTarget, state *hooksState
 // after an EPERM (collection.MacOSProtectionFor).
 var (
 	loginHooksLstat                  = os.Lstat
-	loginHooksReadFile               = readAtJobFileNoFollow
+	loginHooksReadFile               = readFileNoFollow
 	loginHooksEntryFlags             = collection.EntryFlags
 	loginHooksRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 )
@@ -602,7 +588,6 @@ var (
 	errPrefPlistSymlink = errors.New("preference plist is a symbolic link")
 	errPrefNotRegular   = errors.New("preference plist is not a regular file")
 	errPrefPlistRead    = errors.New("preference plist read failed")
-	errHookNotRegular   = errors.New("hook target is not a regular file after open")
 )
 
 func isReadIssue(err error) bool {
@@ -634,25 +619,15 @@ func readPreferencePlist(path string, fi os.FileInfo) plistReadResult {
 			err:             fmt.Errorf("preference plist %s: %w", path, errPrefNotRegular),
 		}
 	}
-	// readAtJobFileNoFollow opens with O_RDONLY|O_NOFOLLOW but without O_NONBLOCK.
-	// That asymmetry vs readTargetCapped (which adds O_NONBLOCK) is intentional: preference
-	// plists live at fixed, root-owned paths where planting a blocking FIFO already requires
-	// root, so the extra guard provides no meaningful defence here.
-	// errFileTooLarge is defined in at_jobs.go and shared across this package.
-	content, openIssues, err := loginHooksReadFile(path, fi, plistDecodeMaxBytes)
+	// readFileNoFollow opens with O_NOFOLLOW and O_NONBLOCK and reads
+	// only a regular file: a per-user preference plist is in a user-writable
+	// home.
+	content, openIssues, err := loginHooksReadFile(path, fi)
 	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			// Drop the at_jobs sentinel and substitute a domain-specific message; callers
-			// route all I/O failures via errPrefPlistRead and never unwrap past it.
-			// readAtJobFileNoFollow returns nil content on errFileTooLarge (no partial read).
-			return plistReadResult{
-				integrityIssues: openIssues,
-				err:             fmt.Errorf("%w: preference plist exceeds %d bytes", errPrefPlistRead, plistDecodeMaxBytes),
-			}
-		}
-		// Chain both sentinels so callers can unwrap either the domain wrapper or the underlying I/O error.
+		// Chain both sentinels so callers can unwrap either the domain wrapper or
+		// the underlying I/O error. A *partialFileReadError keeps the bytes read
+		// before the error.
 		return plistReadResult{
-			raw:             content,
 			integrityIssues: openIssues,
 			err:             fmt.Errorf("%w: %w", errPrefPlistRead, err),
 		}
@@ -726,14 +701,15 @@ func emitFileRecord(rctx hookRecord, fi os.FileInfo, read plistReadResult, failu
 	maps.Copy(data, failureFields)
 	if isReadIssue(read.err) {
 		data["read_error"] = read.err.Error()
+		addReadFailurePrefix(data, "plist_raw", read.err)
 	} else if read.err != nil {
 		data["plist_error"] = read.err.Error()
 		if len(read.raw) > 0 {
-			setCappedField(data, "plist_raw", read.raw, plistRawMaxBytes)
+			setBytesField(data, "plist_raw", read.raw)
 		}
 	}
 	if read.parsed != nil {
-		data["plist"] = sanitizePrefPlist(read.parsed)
+		addPlistValues(data, "plist", sanitizePrefPlist(read.parsed))
 		extractedPrefFields(data, read.parsed)
 	}
 	return fn(baseRecord(rctx, data))
@@ -762,7 +738,7 @@ func extractedPrefFields(data map[string]any, parsed map[string]any) {
 	extracted := make(map[string]any, len(prefExtractKeys))
 	for _, k := range prefExtractKeys {
 		if v, ok := parsed[k]; ok {
-			extracted[k] = sanitizeExtractedValue(k, v)
+			extracted[k] = encodePayloadValue(sanitizeExtractedValue(k, v))
 		}
 	}
 	if len(extracted) > 0 {
@@ -770,8 +746,9 @@ func extractedPrefFields(data map[string]any, parsed map[string]any) {
 	}
 }
 
-// sanitizePrefPlist returns a shallow copy of parsed with loginscripts/logoutscripts
-// sanitized so file records do not emit uncapped raw filedata in data.plist.
+// sanitizePrefPlist returns a shallow copy of parsed with each loginscripts
+// and logoutscripts item through sanitizeScriptItem: every key is kept, and
+// filedata bytes become the filedata_* fields.
 func sanitizePrefPlist(parsed map[string]any) map[string]any {
 	if parsed == nil {
 		return nil
@@ -847,71 +824,22 @@ func enrichTarget(data map[string]any, hookPath string) {
 		data["target_read_error"] = "hook target is not a regular file"
 		return
 	}
-	content, openedSize, truncated, openIssues, readErr := readTargetCapped(hookPath, fi, hookTargetMaxBytes)
+	content, opened, openIssues, readErr := readFileNoFollowInfo(hookPath, fi)
 	appendIntegrity(data, openIssues...)
 	if readErr != nil {
 		data["target_read_error"] = readErr.Error()
+		addReadFailurePrefix(data, "target_content", readErr)
 		return
 	}
-	setCappedField(data, "target_content", content, hookTargetMaxBytes)
-	data["target_content_size"] = openedSize
-	if truncated {
-		data["target_content_truncated"] = true
-	} else if len(openIssues) == 0 {
-		// target_sha1 is the verified whole-file hash; target_content_sha1 covers the captured prefix.
-		// The read was whole and the descriptor matched the lstat, so the hash
-		// also goes in the file object of that lstat.
-		if sha, ok := data["target_content_sha1"].(string); ok {
-			data["target_sha1"] = sha
-			setFileObjectSHA1(data, "target_file", sha)
-		}
+	setBytesField(data, "target_content", content)
+	data["target_content_size"] = opened.Size()
+	if len(openIssues) == 0 {
+		// The descriptor matched the lstat, so target_sha1 is the hash of the
+		// whole file of that lstat and also goes in its file object.
+		sha := data["target_content_sha1"].(string)
+		data["target_sha1"] = sha
+		setFileObjectSHA1(data, "target_file", sha)
 	}
-}
-
-func readTargetCapped(path string, fi os.FileInfo, maxBytes int) (content []byte, openedSize int64, truncated bool, openIssues []string, err error) {
-	// O_NOFOLLOW rejects the open at the kernel level if path is a symlink between lstat and open.
-	// O_NONBLOCK guards against blocking on a FIFO substituted between lstat and open; it has no
-	// effect on regular file reads, so the flag is harmless after fstat confirms a regular file below.
-	fd, err := sysretry.Open(context.Background(), path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, 0, false, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			log.Debug().Err(cerr).Str("path", path).Msg("login_hooks: close of hook target failed")
-		}
-	}()
-
-	fst, err := f.Stat()
-	if err != nil {
-		return nil, 0, false, nil, fmt.Errorf("fstat %s: %w", path, err)
-	}
-	if !fst.Mode().IsRegular() {
-		return nil, 0, false, nil, fmt.Errorf("hook target %s: %w", path, errHookNotRegular)
-	}
-	lstatSnap, ok := atFileStatSnapshotFrom(fi)
-	if !ok {
-		return nil, 0, false, nil, fmt.Errorf("missing lstat metadata for %s", path)
-	}
-	openedSnap, ok := atFileStatSnapshotFrom(fst)
-	if !ok {
-		return nil, 0, false, nil, fmt.Errorf("missing fstat metadata for %s", path)
-	}
-	openIssues = atOpenedFileIntegrityIssues(lstatSnap, openedSnap)
-	openedSize = openedSnap.Size
-	truncated = openedSize > int64(maxBytes)
-	readSize := min(openedSize, int64(maxBytes))
-	content = make([]byte, readSize)
-	n, err := io.ReadFull(f, content)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		content = content[:n] // file shrank after fstat; trim zero padding
-		err = nil
-	}
-	if err != nil {
-		return nil, openedSize, truncated, openIssues, fmt.Errorf("read %s: %w", path, err)
-	}
-	return content, openedSize, truncated, openIssues, nil
 }
 
 func emitManagedScripts(ctx context.Context, rctx hookRecord, parsed map[string]any, state *hooksState, fn func(types.Record) error) (int, error) {
@@ -998,17 +926,21 @@ func malformedScriptRecord(rctx hookRecord, sourceType loginHookSourceType, scri
 	})
 }
 
+// scriptItemRecord promotes the scriptItemKeys and the filedata fields of
+// item to the record, and keeps every other key of item in
+// item_other_keys, so no key of the item is lost.
 func scriptItemRecord(rctx hookRecord, sourceType loginHookSourceType, scriptsKey string, index int, item map[string]any, state *hooksState) types.Record {
-	extra := make(map[string]any, len(scriptItemKeys)+1)
-	for _, k := range scriptItemKeys {
-		if v, ok := item[k]; ok {
-			extra[k] = v
+	extra := make(map[string]any, len(scriptItemKeys)+4)
+	other := map[string]any{}
+	for k, v := range sanitizeScriptItem(item) {
+		if slices.Contains(scriptItemKeys, k) || strings.HasPrefix(k, "filedata_") {
+			extra[k] = encodePayloadValue(v)
+			continue
 		}
+		other[k] = encodePayloadValue(v)
 	}
-	if filedata, ok := item["filedata"].([]byte); ok {
-		setCappedField(extra, "filedata", filedata, filedataMaxBytes)
-	} else if filedata, ok := item["filedata"]; ok {
-		extra["filedata_type_issue"] = fmt.Sprintf("unexpected filedata type %T", filedata)
+	if len(other) > 0 {
+		extra["item_other_keys"] = other
 	}
 	return managedScriptRecord(rctx, sourceType, scriptsKey, index, state, extra)
 }
@@ -1050,35 +982,6 @@ func (m hooksModule) runProfilesCommand(ctx context.Context, disabled bool) prof
 	return defaultProfilesRunner(ctx)
 }
 
-// cappedBuffer is not goroutine-safe; use separate instances for cmd.Stdout and cmd.Stderr.
-type cappedBuffer struct {
-	buf       bytes.Buffer
-	max       int
-	truncated bool
-}
-
-func newCappedBuffer(max int) *cappedBuffer {
-	b := &cappedBuffer{max: max}
-	b.buf.Grow(max)
-	return b
-}
-
-func (b *cappedBuffer) Write(p []byte) (int, error) {
-	remaining := b.max - b.buf.Len()
-	if remaining <= 0 {
-		b.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		b.buf.Write(p[:remaining]) //nolint:errcheck // bytes.Buffer.Write never returns a non-nil error
-		b.truncated = true
-		return len(p), nil
-	}
-	return b.buf.Write(p)
-}
-
-func (b *cappedBuffer) String() string { return b.buf.String() }
-
 func profilesShowArgs(runAsRoot bool) []string {
 	args := []string{"show", "-type", "configuration", "-output", "stdout-xml"}
 	if runAsRoot {
@@ -1103,21 +1006,18 @@ func defaultProfilesRunner(ctx context.Context) profilesCommandResult {
 	defer cancel()
 	cmd := exec.CommandContext(callCtx, profilesBinaryPath, args...)
 	cmd.WaitDelay = hooksCmdTimeout / 5
-	stdoutBuf := newCappedBuffer(profilesMaxBytes)
-	stderrBuf := newCappedBuffer(profilesMaxBytes)
-	cmd.Stdout = stdoutBuf
-	cmd.Stderr = stderrBuf
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
 	log.Debug().Str("invocation", invocation).Msg("login_hooks: running profiles command")
 	invokedAt := time.Now().UTC()
 	err := cmd.Run()
 	res := profilesCommandResult{
-		Attempted:       true,
-		Invocation:      invocation,
-		Stdout:          stdoutBuf.String(),
-		Stderr:          stderrBuf.String(),
-		InvokedAt:       invokedAt,
-		StdoutTruncated: stdoutBuf.truncated,
-		StderrTruncated: stderrBuf.truncated,
+		Attempted:  true,
+		Invocation: invocation,
+		Stdout:     stdoutBuf.String(),
+		Stderr:     stderrBuf.String(),
+		InvokedAt:  invokedAt,
 	}
 	if err != nil {
 		res.err = err
@@ -1125,27 +1025,12 @@ func defaultProfilesRunner(ctx context.Context) profilesCommandResult {
 			Err(err).
 			Str("invocation", invocation).
 			Int("stderr_bytes", len(res.Stderr)).
-			Bool("stderr_truncated", res.StderrTruncated).
 			Msg("login_hooks: profiles command failed")
 	} else {
 		log.Debug().
 			Str("invocation", invocation).
 			Int("stdout_bytes", len(res.Stdout)).
-			Bool("stdout_truncated", res.StdoutTruncated).
-			Bool("stderr_truncated", res.StderrTruncated).
 			Msg("login_hooks: profiles command completed")
-	}
-	return res
-}
-
-func capProfilesResult(res profilesCommandResult) profilesCommandResult {
-	if len(res.Stdout) > profilesMaxBytes {
-		res.Stdout = res.Stdout[:profilesMaxBytes]
-		res.StdoutTruncated = true
-	}
-	if len(res.Stderr) > profilesMaxBytes {
-		res.Stderr = res.Stderr[:profilesMaxBytes]
-		res.StderrTruncated = true
 	}
 	return res
 }
@@ -1160,9 +1045,6 @@ func stdoutLooksPlist(stdout string) bool {
 }
 
 func profilesSkipReason(res profilesCommandResult) string {
-	if res.StdoutTruncated {
-		return "profiles stdout truncated or exceeds parse cap; payload parsing skipped"
-	}
 	stdout := strings.TrimSpace(res.Stdout)
 	if stdout == "" {
 		return ""
@@ -1264,20 +1146,20 @@ func payloadDedupeKey(dict map[string]any, path string) string {
 }
 
 func payloadProfileRecord(payload map[string]any, payloadType, walkPath string, state *hooksState) types.Record {
-	bounded := sanitizeProfilePayload(payload)
+	sanitized := sanitizeProfilePayload(payload)
 	data := map[string]any{
 		"source_type":       string(sourceProfilePayload),
 		"record_kind":       string(kindProfile),
 		"PayloadType":       payloadType,
-		"payload":           bounded,
+		"payload":           encodePayloadValue(sanitized),
 		"payload_walk_path": walkPath,
 	}
 	for _, k := range []string{"PayloadIdentifier", "PayloadUUID", "PayloadDisplayName"} {
-		if v, ok := bounded[k]; ok {
-			data[k] = v
+		if v, ok := sanitized[k]; ok {
+			data[k] = encodePayloadValue(v)
 		}
 	}
-	extractedPrefFields(data, bounded)
+	extractedPrefFields(data, sanitized)
 	if !state.profilesRes.InvokedAt.IsZero() {
 		data["profiles_invoked_at"] = state.profilesRes.InvokedAt.UTC().Format(time.RFC3339Nano)
 	}
@@ -1316,15 +1198,15 @@ func sanitizeScriptArray(raw any) any {
 	return out
 }
 
+// sanitizeScriptItem returns a copy of a login script item with every key.
+// A []byte filedata becomes filedata_size, filedata_sha1 and
+// filedata_base64; a filedata of another type stays and gets
+// filedata_type_issue.
 func sanitizeScriptItem(item map[string]any) map[string]any {
-	out := make(map[string]any, len(scriptItemKeys)+1)
-	for _, k := range scriptItemKeys {
-		if v, ok := item[k]; ok {
-			out[k] = v
-		}
-	}
+	out := maps.Clone(item)
 	if filedata, ok := item["filedata"].([]byte); ok {
-		setCappedField(out, "filedata", filedata, filedataMaxBytes)
+		delete(out, "filedata")
+		setBytesField(out, "filedata", filedata)
 	} else if filedata, ok := item["filedata"]; ok {
 		out["filedata_type_issue"] = fmt.Sprintf("unexpected filedata type %T", filedata)
 	}
@@ -1334,24 +1216,15 @@ func sanitizeScriptItem(item map[string]any) map[string]any {
 // emitProfilesOutput emits the profiles_output evidence record and writes
 // the profiles outcome to the status (U2). A failed command goes to
 // source_errors["profiles"]. When the command printed no usable output, it
-// also gets a collection_error record (R2). A cut output is an issue, and the
-// record gets evidence_partial. An output that does not decode as a plist
+// also gets a collection_error record (R2). An output that does not decode as a plist
 // counts in profiles_output_unparsed_count, because the record keeps the
 // output (R4).
 func emitProfilesOutput(st *collection.Status, state *hooksState, commandDisabled bool) error {
 	res := state.profilesRes
 	if !commandDisabled && res.Attempted {
 		invocation := cmp.Or(res.Invocation, "profiles")
-		if res.StdoutTruncated {
-			st.Issue(collection.Issue{Kind: "output_truncated", Path: invocation,
-				Error: fmt.Sprintf("profiles stdout is larger than %d bytes; the profiles_output record keeps the first %d bytes", profilesMaxBytes, profilesMaxBytes)})
-		}
-		if res.StderrTruncated {
-			st.Issue(collection.Issue{Kind: "output_truncated", Path: invocation,
-				Error: fmt.Sprintf("profiles stderr is larger than %d bytes; the profiles_output record keeps the first %d bytes", profilesMaxBytes, profilesMaxBytes)})
-		}
 		unparsed := 0
-		if state.profilesParseErr != "" && !res.StdoutTruncated {
+		if state.profilesParseErr != "" {
 			unparsed = 1
 		}
 		st.Add("profiles_output_unparsed_count", unparsed)
@@ -1376,9 +1249,6 @@ func emitProfilesOutput(st *collection.Status, state *hooksState, commandDisable
 	if state.profilesParseErr != "" {
 		data["profiles_output_plist_error"] = state.profilesParseErr
 	}
-	if data["profiles_output_truncated"] == true || data["profiles_command_stderr_truncated"] == true {
-		data["evidence_partial"] = true
-	}
 	return st.Emit(systemRecord(state.collectedAt, state.collectedAt, "profiles command collection time", profilesBinaryPath, data))
 }
 
@@ -1394,20 +1264,21 @@ func addProfilesStatus(data map[string]any, commandDisabled bool, res profilesCo
 	if res.err != nil {
 		data["profiles_command_error"] = res.err.Error()
 	}
-	if stderr := strings.TrimSpace(res.Stderr); stderr != "" {
-		capped, truncated := capCommandOutput(stderr, profilesMaxBytes)
-		data["profiles_command_stderr"] = capped
-		if truncated || res.StderrTruncated {
-			data["profiles_command_stderr_truncated"] = true
-		}
+	if strings.TrimSpace(res.Stderr) != "" {
+		setTextField(data, "profiles_command_stderr", trimValidText(res.Stderr))
 	}
-	if stdout := strings.TrimSpace(res.Stdout); stdout != "" {
-		capped, truncated := capCommandOutput(stdout, profilesMaxBytes)
-		data["profiles_output_raw"] = capped
-		if truncated || res.StdoutTruncated {
-			data["profiles_output_truncated"] = true
-		}
+	if strings.TrimSpace(res.Stdout) != "" {
+		setTextField(data, "profiles_output_raw", trimValidText(res.Stdout))
 	}
+}
+
+// trimValidText trims the white space of text that is valid UTF-8. Other
+// text stays exact, so its _base64 keeps every byte.
+func trimValidText(text string) string {
+	if utf8.ValidString(text) {
+		return strings.TrimSpace(text)
+	}
+	return text
 }
 
 func canonicalHookPath(path string, fi os.FileInfo) string {
@@ -1417,21 +1288,12 @@ func canonicalHookPath(path string, fi os.FileInfo) string {
 	return canonicalPath(path)
 }
 
-// setCappedField stores prefix_sha1 on the full raw input for verification and
-// prefix_base64 on at most max bytes. When truncated, _sha1 covers all of raw
-// while _base64 covers only the captured prefix.
-func setCappedField(data map[string]any, prefix string, raw []byte, max int) {
+// setBytesField stores the size, the SHA-1 and the base64 of all of raw as
+// <prefix>_size, <prefix>_sha1 and <prefix>_base64.
+func setBytesField(data map[string]any, prefix string, raw []byte) {
 	data[prefix+"_size"] = len(raw)
 	data[prefix+"_sha1"] = sha1Sum(raw)
-	content := raw
-	truncated := len(raw) > max
-	if truncated {
-		content = raw[:max]
-	}
-	data[prefix+"_base64"] = base64.StdEncoding.EncodeToString(content)
-	if truncated {
-		data[prefix+"_truncated"] = true
-	}
+	data[prefix+"_base64"] = base64.StdEncoding.EncodeToString(raw)
 }
 
 func appendIntegrity(data map[string]any, issues ...string) {

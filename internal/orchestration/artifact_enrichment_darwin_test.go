@@ -293,48 +293,6 @@ func TestNotarizationTimeoutIsNotCached(t *testing.T) {
 	}
 }
 
-func TestTruncatedSecurityToolOutputIsPartialAndNotCached(t *testing.T) {
-	t.Run("codesign", func(t *testing.T) {
-		service := newCodeSignService(2, newSecurityToolLimiter(1))
-		t.Cleanup(func() { _ = service.Close() })
-		reference := enrichmentTestReference(t, []byte("signed"))
-		var calls atomic.Int32
-		service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
-			calls.Add(1)
-			return securityCommandOutput{text: "Authority=Example\nIdentifier=example\n", truncated: true}, nil
-		}
-		for range 2 {
-			result, err := service.Inspect(t.Context(), reference)
-			if !errors.Is(err, errSecurityToolOutputTruncated) || !result.Signed || result.Identifier != "example" || result.Error == "" {
-				t.Fatalf("Inspect() = (%#v, %v), want partial result and truncation error", result, err)
-			}
-		}
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("runner calls = %d, want 2 uncached truncated calls", got)
-		}
-	})
-
-	t.Run("spctl", func(t *testing.T) {
-		service := newNotarizationService(2, newSecurityToolLimiter(1))
-		t.Cleanup(func() { _ = service.Close() })
-		reference := enrichmentTestReference(t, []byte("candidate"))
-		var calls atomic.Int32
-		service.run = func(context.Context, string, ...string) (securityCommandOutput, error) {
-			calls.Add(1)
-			return securityCommandOutput{text: "source=Notarized Developer ID\n", truncated: true}, nil
-		}
-		for range 2 {
-			result, err := service.Assess(t.Context(), reference, collection.NotarizationAssessmentExecute)
-			if !errors.Is(err, errSecurityToolOutputTruncated) || result.Notarized || result.Source != "Notarized Developer ID" || result.Error == "" {
-				t.Fatalf("Assess() = (%#v, %v), want partial result and truncation error", result, err)
-			}
-		}
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("runner calls = %d, want 2 uncached truncated calls", got)
-		}
-	})
-}
-
 func TestOversizedCodeSignResultIsNotCached(t *testing.T) {
 	service := newCodeSignService(2, newSecurityToolLimiter(1))
 	t.Cleanup(func() { _ = service.Close() })
@@ -1424,14 +1382,14 @@ func TestCloseUnblocksActiveCoalescedWaiters(t *testing.T) {
 	})
 }
 
-func TestBoundedCommandBuffer(t *testing.T) {
-	buffer := &boundedCommandBuffer{limit: 4}
-	if n, err := buffer.Write([]byte("abcdefgh")); err != nil || n != 8 {
-		t.Fatalf("Write() = (%d, %v), want (8, nil)", n, err)
+func TestRunSecurityCommandKeepsWholeOutput(t *testing.T) {
+	const size = 1 << 20
+	output, err := runSecurityCommand(t.Context(), "/bin/sh", "-c", "head -c 1048576 /dev/zero | tr '\\0' a; echo diagnostic >&2")
+	if err != nil {
+		t.Fatalf("runSecurityCommand() error = %v", err)
 	}
-	output := buffer.output()
-	if output.text != "abcd" || !output.truncated {
-		t.Fatalf("output = %#v, want bounded truncated text", output)
+	if want := strings.Repeat("a", size) + "diagnostic\n"; output.text != want {
+		t.Fatalf("output length = %d, want %d bytes whole", len(output.text), len(want))
 	}
 }
 

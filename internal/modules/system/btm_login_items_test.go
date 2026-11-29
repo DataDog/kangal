@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -214,6 +216,7 @@ func TestBTMLoginItemsCollectHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
@@ -365,6 +368,7 @@ func TestBTMLoginItemsUserElection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("collect: %v", err)
 			}
+			recs = btmWithoutStoreRecord(t, recs)
 			if len(recs) != 1 {
 				t.Fatalf("expected 1 record, got %d", len(recs))
 			}
@@ -533,6 +537,7 @@ func TestBTMLoginItemsUnreconciledObjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect unreconciled fixture: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 2 {
 		t.Fatalf("expected unreconciled container and item records, got %d", len(recs))
 	}
@@ -765,6 +770,7 @@ func TestBTMSystemStoreCollect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
@@ -837,6 +843,7 @@ func TestBTMSystemStoreDisabledAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collect failed: %v", err)
 	}
+	recs = btmWithoutStoreRecord(t, recs)
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
@@ -1265,30 +1272,18 @@ func TestBTMLoginItemsFIFOStoreNotRead(t *testing.T) {
 	assertBTMUnreadStoreRecord(t, recs, path, "non_regular_file")
 }
 
-// A per-user store above the BOUNDS limit keeps a prefix of the limit size
-// on its file record (never drop data), with evidence_partial (R11).
-func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
+// A large per-user store is read whole: a store that does not decode keeps
+// all of its bytes on its file record, with no prefix and no truncation.
+func TestBTMLoginItemsLargeStoreReadWhole(t *testing.T) {
 	home := t.TempDir()
 	path := btmFixturePath(home)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	head := []byte("bplist00 oversize store prefix")
-	if _, err := f.Write(head); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Truncate(maxPlistFileBytes + 1); err != nil {
-		t.Fatal(err)
-	}
-	// The byte after the limit must not reach the record.
-	if _, err := f.WriteAt([]byte{0xff}, maxPlistFileBytes); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
+	content := bytes.Repeat([]byte{'x'}, 8<<20+1)
+	copy(content, "bplist00 large store")
+	content[len(content)-1] = 0xff
+	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	setBTMLegacyHomeFixture(t, home)
@@ -1297,43 +1292,20 @@ func TestBTMLoginItemsOversizeStoreNotRead(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("records = %#v, want one file record", recs)
 	}
+	if status.Data["partial"] != false || status.Data["stores_unparsed_count"] != 1 {
+		t.Errorf("status partial/stores_unparsed_count = %v/%v, want false/1", status.Data["partial"], status.Data["stores_unparsed_count"])
+	}
 	data := recs[0].Data
 	if data["record_kind"] != btmLoginItemKindFile || data["path"] != path {
 		t.Fatalf("record = %#v, want a file record for %s", data, path)
 	}
-	if data["evidence_partial"] != true {
-		t.Errorf("evidence_partial = %#v, want true", data["evidence_partial"])
+	if data["raw_btm_base64"] != base64.StdEncoding.EncodeToString(content) || data["raw_btm_sha1"] != sha1Sum(content) {
+		t.Fatal("raw_btm_base64 or raw_btm_sha1 is not of the whole store")
 	}
-	if text, _ := data["skip_reason"].(string); text == "" {
-		t.Errorf("skip_reason = %#v, want the reason", data["skip_reason"])
-	}
-	if data["raw_btm_truncated"] != true {
-		t.Errorf("raw_btm_truncated = %#v, want true", data["raw_btm_truncated"])
-	}
-	if data["raw_btm_original_size"] != int64(maxPlistFileBytes+1) {
-		t.Errorf("raw_btm_original_size = %#v, want %d", data["raw_btm_original_size"], maxPlistFileBytes+1)
-	}
-	encoded, _ := data["raw_btm_prefix_base64"].(string)
-	prefix, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		t.Fatalf("decode raw_btm_prefix_base64: %v", err)
-	}
-	if len(prefix) != maxPlistFileBytes {
-		t.Fatalf("prefix length = %d, want %d", len(prefix), maxPlistFileBytes)
-	}
-	if !bytes.HasPrefix(prefix, head) {
-		t.Errorf("prefix does not start with the store bytes")
-	}
-	if data["raw_btm_prefix_sha1"] != sha1Sum(prefix) {
-		t.Errorf("raw_btm_prefix_sha1 = %#v, want the SHA-1 of the prefix", data["raw_btm_prefix_sha1"])
-	}
-	for _, key := range []string{"raw_btm_base64", "raw_btm_sha1", "parse_error", "integrity_issues", "read_error"} {
+	for _, key := range []string{"raw_btm_truncated", "raw_btm_prefix_base64", "raw_btm_original_size", "skip_reason", "evidence_partial"} {
 		if _, ok := data[key]; ok {
 			t.Errorf("%s = present, want absent", key)
 		}
-	}
-	if status.Data["partial"] != true {
-		t.Errorf("status partial = %#v, want true", status.Data["partial"])
 	}
 }
 
@@ -1428,7 +1400,7 @@ func TestBTMLoginItemsStatusCounters(t *testing.T) {
 	}
 	want := map[string]any{
 		"stores_count": 3, "stores_excluded": 1, "stores_unparsed_count": 1,
-		"items_emitted": 1, "files_emitted": 1, "containers_emitted": 0, "unresolved_references_emitted": 0,
+		"items_emitted": 1, "files_emitted": 2, "containers_emitted": 0, "unresolved_references_emitted": 0,
 		"partial": false, "termination": "completed",
 	}
 	for key, value := range want {
@@ -1531,18 +1503,15 @@ func TestReadBTMStoreChangeAfterLstat(t *testing.T) {
 			t.Fatalf("readBTMStore() error = %v, want opened_file_mismatch", err)
 		}
 	})
-	t.Run("growth past the limit", func(t *testing.T) {
+	t.Run("growth after lstat", func(t *testing.T) {
 		path, baseline := writeBTMStoreFixture(t, "BackgroundItems-v4.btm", []byte("bplist00"))
-		if err := os.WriteFile(path, bytes.Repeat([]byte{'a'}, maxPlistFileBytes+1), 0o600); err != nil {
+		grown := bytes.Repeat([]byte{'a'}, 8<<20+1)
+		if err := os.WriteFile(path, grown, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := readBTMStore(path, baseline)
-		var oversize *btmStoreOversizeError
-		if !errors.As(err, &oversize) {
-			t.Fatalf("readBTMStore() error = %v, want *btmStoreOversizeError", err)
-		}
-		if len(oversize.Prefix) != maxPlistFileBytes || oversize.OriginalSize <= maxPlistFileBytes {
-			t.Fatalf("prefix = %d bytes, original size = %d", len(oversize.Prefix), oversize.OriginalSize)
+		raw, err := readBTMStore(path, baseline)
+		if err != nil || !bytes.Equal(raw, grown) {
+			t.Fatalf("readBTMStore() = %d bytes, %v, want all %d bytes", len(raw), err, len(grown))
 		}
 	})
 }
@@ -1625,5 +1594,191 @@ func TestReadBTMStoreWithMetadataSetsFileSHA1(t *testing.T) {
 	}
 	if got, want := meta.toMap()["sha1"], sha1Sum(content); got != want {
 		t.Errorf("file.sha1 = %v, want %s", got, want)
+	}
+}
+
+// The decoded archive view resolves nested references at any depth, ends a
+// cycle at a uid without value, and keeps a NaN leaf as text.
+func TestNormalizeArchiveValueVisitedSet(t *testing.T) {
+	objects := []any{
+		"$null",
+		map[string]any{"child": plist.UID(2)},
+		map[string]any{"child": plist.UID(3)},
+		map[string]any{"child": plist.UID(4), "weight": math.NaN()},
+		map[string]any{"back": plist.UID(1), "leaf": "deep"},
+	}
+	view := normalizeArchiveValue(plist.UID(1), objects, map[int]bool{})
+	level := view.(map[string]any)
+	for depth := 1; depth <= 4; depth++ {
+		value, ok := level["value"].(map[string]any)
+		if !ok {
+			t.Fatalf("depth %d: value = %v, want the resolved object", depth, level["value"])
+		}
+		if depth == 3 && value["weight"] != "NaN" {
+			t.Fatalf("weight = %v, want NaN text", value["weight"])
+		}
+		if depth == 4 {
+			back := value["back"].(map[string]any)
+			if value["leaf"] != "deep" || back["uid"] != 1 || back["value"] != nil {
+				t.Fatalf("depth 4 = %v, want leaf and a uid-only back reference", value)
+			}
+			return
+		}
+		level = value["child"].(map[string]any)
+	}
+}
+
+// A record view shows an object that has its own record as a uid
+// reference only, so a record does not hold the whole archive.
+func TestArchiveObjectFieldsOwnedObjectsAreReferences(t *testing.T) {
+	objects := []any{
+		"$null",
+		map[string]any{"sibling": plist.UID(2), "detail": plist.UID(3)},
+		map[string]any{"name": "other item"},
+		map[string]any{"leaf": "kept"},
+	}
+	view := archiveObjectFields(1, objectMap(objects[1]), objects, map[int]bool{1: true, 2: true})
+	sibling, _ := view["sibling"].(map[string]any)
+	detail, _ := view["detail"].(map[string]any)
+	if sibling["uid"] != 2 || sibling["value"] != nil {
+		t.Errorf("sibling = %v, want a uid reference only", sibling)
+	}
+	if value, _ := detail["value"].(map[string]any); value["leaf"] != "kept" {
+		t.Errorf("detail = %v, want the resolved object", detail)
+	}
+	top := normalizeArchiveMap(map[string]any{"root": plist.UID(1)}, objects, allArchiveObjects(objects))
+	if root, _ := top["root"].(map[string]any); root["uid"] != 1 || root["value"] != nil {
+		t.Errorf("top = %v, want uid references only", top)
+	}
+}
+
+// An empty store does not decode, but the record keeps all of its zero
+// bytes: stores_unparsed_count, not partial (R4).
+func TestBTMLoginItemsEmptyStoreNotPartial(t *testing.T) {
+	home := t.TempDir()
+	path := btmFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 parse-error record, got %d", len(recs))
+	}
+	data := recs[0].Data
+	if data["parse_error"] == nil || data["raw_btm_base64"] != "" || data["raw_btm_sha1"] != sha1Sum(nil) {
+		t.Errorf("record = %v, want parse_error and the empty raw store", data)
+	}
+	if _, ok := data["evidence_partial"]; ok {
+		t.Errorf("evidence_partial = %v, want absent", data["evidence_partial"])
+	}
+}
+
+// btmWithoutStoreRecord checks that recs start with the one store record of a
+// parsed store (record_kind file with the full archive view) and returns the
+// other records.
+func btmWithoutStoreRecord(t *testing.T, recs []types.Record) []types.Record {
+	t.Helper()
+	if len(recs) == 0 || recs[0].Data["record_kind"] != btmLoginItemKindFile || recs[0].Data["archive"] == nil {
+		t.Fatalf("first record is not the store record: %#v", recs)
+	}
+	return recs[1:]
+}
+
+// The store record keeps root values that have no record of their own, such
+// as the legacy root's version value. Item records keep the reference-only
+// view, and a container in the store view is a uid reference.
+func TestBTMLoginItemsStoreRecordKeepsRootValues(t *testing.T) {
+	home := t.TempDir()
+	if err := writeFixtureBTM(home); err != nil {
+		t.Fatalf("writeFixtureBTM failed: %v", err)
+	}
+	setBTMLegacyHomeFixture(t, home)
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	store, err := json.Marshal(recs[0].Data["archive"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`{"uid":2,"value":"version"}`, `{"uid":4,"value":2}`, `{"class_name":"BackgroundItemContainer","uid":7}`} {
+		if !strings.Contains(string(store), want) {
+			t.Errorf("store archive view lacks %s: %s", want, store)
+		}
+	}
+	item, err := json.Marshal(btmWithoutStoreRecord(t, recs)[0].Data["archive"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := recs[0].Data["code_signing"]; ok {
+		t.Errorf("store record has code_signing: %#v", recs[0].Data["code_signing"])
+	}
+	if !strings.Contains(string(item), `"top":{"root":{"uid":1}}`) {
+		t.Errorf("item archive view is not reference-only: %s", item)
+	}
+}
+
+// The modern store record keeps root values, such as $top.version, and shows
+// an owned item record as a uid reference, because the item has its own
+// record.
+func TestBTMModernStoreRecordKeepsRootValues(t *testing.T) {
+	dir := t.TempDir()
+	const userUUID = "00000000-0000-4000-8000-000000000105"
+	if err := writeFixtureModernBTM(dir, userUUID, 3, 2); err != nil {
+		t.Fatalf("writeFixtureModernBTM failed: %v", err)
+	}
+	setBTMSystemStoreFixtures(t, dir)
+	origResolver := btmUserNameResolver
+	btmUserNameResolver = func(context.Context) (map[string]string, error) {
+		return map[string]string{userUUID: "alice"}, nil
+	}
+	t.Cleanup(func() { btmUserNameResolver = origResolver })
+
+	recs, err := collectBTM(t, t.Context())
+	if err != nil {
+		t.Fatalf("collect failed: %v", err)
+	}
+	btmWithoutStoreRecord(t, recs)
+	store, err := json.Marshal(recs[0].Data["archive"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"version":16`, `"NS.objects":[{"class_name":"ItemRecord","uid":5}]`, userUUID} {
+		if !strings.Contains(string(store), want) {
+			t.Errorf("store archive view lacks %s: %s", want, store)
+		}
+	}
+	if strings.Contains(string(store), "TestModernHelper") {
+		t.Errorf("store archive view expands the owned item record: %s", store)
+	}
+}
+
+// The store file record names the .btm plist, not a login item. It has no
+// code-signing target, so Kangal does not hash or inspect it.
+func TestEnrichBTMLoginItemSigningSkipsStoreRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "BackgroundItems-v16.btm")
+	if err := os.WriteFile(path, []byte("store"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handles := newSystemTestEnrichmentHandles()
+	record := types.Record{Data: map[string]any{"record_kind": btmLoginItemKindFile, "path": path}}
+
+	if err := enrichBTMLoginItemSigning(t.Context(), &record, handles.SHA1, handles.CodeSign, handles.Bundle); err != nil {
+		t.Fatalf("enrich signing: %v", err)
+	}
+	sha1Handle := handles.SHA1.(*systemTestSHA1Handle)
+	if len(sha1Handle.ObserveCalls) != 0 || len(handles.CodeSign.FileCalls) != 0 || len(handles.CodeSign.BundleCalls) != 0 || len(handles.Bundle.Calls) != 0 {
+		t.Fatalf("store record calls: sha1=%v codesign=%v/%v bundle=%v, want none", sha1Handle.ObserveCalls, handles.CodeSign.FileCalls, handles.CodeSign.BundleCalls, handles.Bundle.Calls)
+	}
+	if _, ok := record.Data["code_signing"]; ok {
+		t.Fatalf("store record has code_signing: %#v", record.Data["code_signing"])
 	}
 }

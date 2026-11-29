@@ -35,12 +35,7 @@ func (m exampleModule) Stream(
 			data["parse_error"] = pe
 			addExampleRawLine(data, item)
 			eventTimeDesc = "collection_time (malformed log line)"
-			if item.RawEvidence().Truncated {
-				data["evidence_partial"] = true          // the provider line limit kept only a prefix (OUT-5)
-				st.Add("malformed_truncated_skipped", 1) // sets partial
-			} else {
-				st.Add("malformed_emitted", 1) // OUT-7: the raw line is kept in full; not partial
-			}
+			st.Add("malformed_emitted", 1) // OUT-7: the raw line is kept in full; not partial
 		} else {
 			data["entry"] = item.Fields() // caller-owned copy
 		}
@@ -58,21 +53,13 @@ func (m exampleModule) Stream(
 	return st.Finish(ctx, err)
 }
 
-// addExampleRawLine keeps the raw line that the provider gives, per OUT-6.
-// item.Raw() is read-only: the complete line, or its prefix when RawEvidence
-// reports that the provider's line limit cut it, with the complete length and
-// SHA-1.
+// addExampleRawLine keeps the whole raw line that the provider gives, with its
+// length and SHA-1, per OUT-6. item.Raw() is read-only.
 func addExampleRawLine(data map[string]any, item collection.UnifiedLogItem) {
 	raw := item.Raw()
 	data["raw_line_base64"] = base64.StdEncoding.EncodeToString(raw)
 	if utf8.Valid(raw) {
 		data["raw_line"] = string(raw)
-	}
-	if info := item.RawEvidence(); info.Truncated {
-		data["raw_line_truncated"] = true
-		data["raw_line_original_length"] = info.OriginalLength
-		data["raw_line_sha1"] = info.OriginalSHA1
-		return
 	}
 	sum := sha1.Sum(raw)
 	data["raw_line_original_length"] = len(raw)
@@ -81,8 +68,9 @@ func addExampleRawLine(data map[string]any, item collection.UnifiedLogItem) {
 ```
 
 This variant also uses `crypto/sha1`, `encoding/base64`, `encoding/hex`
-and `unicode/utf8`. The provider's line limit is in
-[Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming).
+and `unicode/utf8`. The provider reads each line whole, as
+[Unified Log streaming](../../../references/kangal-collection-orchestration/unified-log.md#unified-log-streaming)
+describes.
 
 When the specification excludes routed items from the module's scope, the module
 must count each filtered item in an `_excluded` status counter. It must never drop

@@ -44,7 +44,7 @@ A log line that the provider could not decode. Emitted when the provider sends a
 
 The module writes one standard status record as its last record. See [Status record](../output/status-record.md) for the standard fields, and [Unified Log status keys](../output/status-record.md#unified-log-status-keys) for the shared Unified Log fields.
 
-This module adds the sudo counts: `sudo_routed_count`, `sudo_commands_emitted`, `sudo_unparsed_count`, `sudo_malformed_emitted`, `sudo_malformed_truncated_skipped`, `sudo_gap_errors`, `sudo_notices_emitted`, `sudo_exits_emitted`, `sudo_attached_count`, `sudo_orphaned_count`, `sudo_reassembled_count` and `sudo_pending_bound_count`.
+This module adds the sudo counts: `sudo_routed_count`, `sudo_commands_emitted`, `sudo_unparsed_count`, `sudo_malformed_emitted`, `sudo_gap_errors`, `sudo_notices_emitted`, `sudo_exits_emitted`, `sudo_attached_count`, `sudo_orphaned_count`, `sudo_reassembled_count` and `sudo_pending_bound_count`.
 
 The Field reference describes each counter.
 
@@ -183,7 +183,7 @@ Kind of a sudo record. See Record kinds.
 
 **Source:** Derived
 
-`true` when the provider cut the raw line. It is also `true` for the last three causes under `data.parse_ambiguous`. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
+`true` for the last three causes under `data.parse_ambiguous` and for an orphaned continuation. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
 
 ### `data.sudo_routed_count`
 
@@ -208,12 +208,6 @@ Status: Executions that did not parse. Each record keeps the raw message, so thi
 **Source:** Derived
 
 Status: `sudo_log_line` records that keep the complete raw line. It does not set `partial`.
-
-### `data.sudo_malformed_truncated_skipped`
-
-**Source:** Derived
-
-Status: `sudo_log_line` records that keep only a prefix of the raw line, because the provider cut the line. A value above 0 sets `partial`.
 
 ### `data.sudo_gap_errors`
 
@@ -351,33 +345,27 @@ Sudo records: Present, and `true`, when `process_image_path` is absent or is not
 
 **Source:** Provider
 
-Sudo records: The retained raw line. Present only when the retained bytes are valid UTF-8.
+Sudo records: The whole raw line. Present only when the line is valid UTF-8.
 
-`sudo_log_line` records keep the raw-line fields, `evidence_kind` and `parse_error`. They have `evidence_partial: true` only when the provider cut the raw line.
+`sudo_log_line` records keep the raw-line fields, `evidence_kind` and `parse_error`. They do not have `evidence_partial`.
 
 ### `data.raw_line_base64`
 
 **Source:** Provider
 
-Base64 of retained raw bytes.
+Base64 of all the raw bytes of the line.
 
 ### `data.raw_line_sha1`
 
 **Source:** Provider
 
-Sudo records: SHA-1 of the complete line.
+Sudo records: SHA-1 of the line.
 
 ### `data.raw_line_original_length`
 
 **Source:** Provider
 
-Sudo records: Length of the complete line in bytes.
-
-### `data.raw_line_truncated`
-
-**Source:** Provider
-
-Sudo records: Present, and `true`, only when the provider cut the line. The retained bytes are then a prefix.
+Sudo records: Length of the line in bytes.
 
 ### `data.parse_error`
 
@@ -604,7 +592,6 @@ The record below is anonymised live output from a root run on macOS 26.6.2. It k
     "sudo_exits_emitted": 0,
     "sudo_gap_errors": 0,
     "sudo_malformed_emitted": 0,
-    "sudo_malformed_truncated_skipped": 0,
     "sudo_notices_emitted": 0,
     "sudo_orphaned_count": 0,
     "sudo_pending_bound_count": 0,

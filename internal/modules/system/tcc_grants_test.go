@@ -378,21 +378,20 @@ func TestTCCSQLiteIdentifiers(t *testing.T) {
 	}
 	// A rejected name is untrusted and unbounded: its error quotes a preview
 	// and the full length.
-	if _, _, err := sqliteDynamicRows(t.Context(), nil, strings.Repeat("t", 1<<20), 1, nil); err == nil ||
+	if _, err := sqliteDynamicRows(t.Context(), nil, strings.Repeat("t", 1<<20), nil); err == nil ||
 		len(err.Error()) > 2*tccPreviewBytes || !strings.Contains(err.Error(), "(1048576 bytes)") {
 		t.Errorf("unsafe table error = %d bytes, want a bounded error with the name's length", len(fmt.Sprint(err)))
 	}
 }
 
-func TestTCCBlobBounds(t *testing.T) {
+// A blob keeps all of its bytes, however large (BOUNDS).
+func TestTCCBlobKeepsAllBytes(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		size          int
-		wantTruncated bool
+		name string
+		size int
 	}{
-		{"small blob", 2, false},
-		{"at the cap", tccGrantsBlobCap, false},
-		{"one over the cap", tccGrantsBlobCap + 1, true},
+		{"small blob", 2},
+		{"large blob", 1 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := make([]byte, tc.size)
@@ -400,15 +399,17 @@ func TestTCCBlobBounds(t *testing.T) {
 				data[i] = byte(i)
 			}
 			meta := tccBlobMeta(data)
-			retained := min(tc.size, tccGrantsBlobCap)
-			if meta["length"] != tc.size || meta["truncated"] != tc.wantTruncated {
-				t.Errorf("tccBlobMeta(%d bytes) length/truncated = %v/%v, want %d/%v", tc.size, meta["length"], meta["truncated"], tc.size, tc.wantTruncated)
+			if _, ok := meta["truncated"]; ok || meta["length"] != tc.size {
+				t.Errorf("tccBlobMeta(%d bytes) length/truncated = %v/%v, want %d and no truncated key", tc.size, meta["length"], meta["truncated"], tc.size)
 			}
-			if value, _ := meta["value"].(string); len(value) != retained {
-				t.Errorf("retained value length = %d, want %d", len(value), retained)
+			if _, ok := meta["value"]; ok {
+				t.Error("value present, want only base64, length and sha256")
 			}
-			if hex, _ := meta["hex"].(string); len(hex) != 2*retained {
-				t.Errorf("retained hex length = %d, want %d", len(hex), 2*retained)
+			if got, _ := meta["base64"].(string); got != base64.StdEncoding.EncodeToString(data) {
+				t.Errorf("base64 length = %d, want the encoding of all %d bytes", len(got), tc.size)
+			}
+			if _, ok := meta["hex"]; ok {
+				t.Error("hex present, want only base64, length and sha256")
 			}
 			sum := sha256.Sum256(data)
 			if got, ok := meta["sha256"].(string); !ok || got != hex.EncodeToString(sum[:]) {
@@ -942,7 +943,7 @@ func TestTCCGeneratedColumns(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = readDB.Close() })
 	var rows []map[string]any
-	_, _, err = sqliteDynamicRows(t.Context(), readDB, "access", tccMaxRowsPerDatabase, func(row, _, _ map[string]any) error {
+	_, err = sqliteDynamicRows(t.Context(), readDB, "access", func(row, _, _ map[string]any) error {
 		rows = append(rows, row)
 		return nil
 	})
@@ -1817,7 +1818,7 @@ func TestTCCStatusListsEveryDiscoveryIssue(t *testing.T) {
 // representation (hex, base64, length, digest) at any length instead of
 // being replaced with U+FFFD at JSON encoding; valid text is unchanged.
 func TestTCCInvalidUTF8TextKeepsBytes(t *testing.T) {
-	long := append([]byte{0xFF}, []byte(strings.Repeat("a", tccGrantsBlobCap+904))...)
+	long := append([]byte{0xFF}, []byte(strings.Repeat("a", 5000))...)
 	grant := tccGrantForInserts(t,
 		`ALTER TABLE access ADD COLUMN bad TEXT`,
 		`ALTER TABLE access ADD COLUMN bad_long TEXT`,
@@ -1841,27 +1842,24 @@ func TestTCCInvalidUTF8TextKeepsBytes(t *testing.T) {
 		t.Errorf("valid text cell = %#v, want it unchanged", columns["good"])
 	}
 	for _, tc := range []struct {
-		column    string
-		source    []byte
-		truncated bool
+		column string
+		source []byte
 	}{
-		{"bad", []byte{0xFF, 0x41, 0xFE}, false},
-		{"bad_long", long, true},
+		{"bad", []byte{0xFF, 0x41, 0xFE}},
+		{"bad_long", long},
 	} {
 		cell, ok := columns[tc.column].(map[string]any)
 		if !ok {
 			t.Errorf("%s cell = %#v, want the byte-preserving representation", tc.column, columns[tc.column])
 			continue
 		}
-		retained := tc.source[:min(len(tc.source), tccGrantsBlobCap)]
-		gotBytes, hexErr := hex.DecodeString(fmt.Sprint(cell["hex"]))
 		b64Bytes, b64Err := base64.StdEncoding.DecodeString(fmt.Sprint(cell["base64"]))
-		if hexErr != nil || b64Err != nil || string(gotBytes) != string(retained) || string(b64Bytes) != string(retained) {
-			t.Errorf("%s retained bytes hex/base64 = %x/%x (errors %v/%v), want %x", tc.column, gotBytes, b64Bytes, hexErr, b64Err, retained)
+		if b64Err != nil || string(b64Bytes) != string(tc.source) {
+			t.Errorf("%s bytes base64 = %x (error %v), want %x", tc.column, b64Bytes, b64Err, tc.source)
 		}
 		sum := sha256.Sum256(tc.source)
-		if cell["length"] != float64(len(tc.source)) || cell["truncated"] != tc.truncated || cell["sha256"] != hex.EncodeToString(sum[:]) {
-			t.Errorf("%s length/truncated/sha256 = %v/%v/%v, want %d/%v/%s", tc.column, cell["length"], cell["truncated"], cell["sha256"], len(tc.source), tc.truncated, hex.EncodeToString(sum[:]))
+		if _, cut := cell["truncated"]; cut || cell["length"] != float64(len(tc.source)) || cell["sha256"] != hex.EncodeToString(sum[:]) {
+			t.Errorf("%s length/truncated/sha256 = %v/%v/%v, want %d/absent/%s", tc.column, cell["length"], cell["truncated"], cell["sha256"], len(tc.source), hex.EncodeToString(sum[:]))
 		}
 	}
 }
@@ -2159,73 +2157,54 @@ func TestTCCStagingFailureClassification(t *testing.T) {
 	})
 }
 
-// Rows retained per database follow the BOUNDS item limit; a database at the
-// limit loses nothing, and past it the omission is counted.
-func TestTCCTableRowsBounded(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		rows        int
-		wantSkipped int
-		wantState   string
-	}{
-		{"at the limit", tccMaxRowsPerDatabase, 0, tccScopeRead},
-		{"one over the limit", tccMaxRowsPerDatabase + 1, 1, tccScopePartial},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			inserts := []string{fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < %d)
-		INSERT INTO access SELECT 'kTCCServiceCamera', 'com.example.app' || i, 0, 2, 0, 1700000000 FROM n`, tc.rows)}
-			records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t), inserts...))
-			if grants := tccRecords(records, "tcc_grant"); len(grants) != tccMaxRowsPerDatabase {
-				t.Errorf("tcc_grant records = %d, want %d", len(grants), tccMaxRowsPerDatabase)
-			}
-			outcomes := tccRecords(records, "tcc_scope_outcome")
-			if len(outcomes) != 1 || outcomes[0].Data["rows_skipped"] != tc.wantSkipped || outcomes[0].Data["scope_state"] != tc.wantState {
-				t.Fatalf("scope outcome rows_skipped/scope_state = %v/%v, want %d/%s", outcomes[0].Data["rows_skipped"], outcomes[0].Data["scope_state"], tc.wantSkipped, tc.wantState)
-			}
-			status := tccRecords(records, "collection_status")
-			if len(status) != 1 || status[0].Data["rows_skipped"] != tc.wantSkipped || status[0].Data["partial"] != (tc.wantSkipped > 0) {
-				t.Errorf("status rows_skipped/partial = %v/%v, want %d/%v", status[0].Data["rows_skipped"], status[0].Data["partial"], tc.wantSkipped, tc.wantSkipped > 0)
-			}
-		})
+// Every row of a database is emitted, however many there are (BOUNDS).
+func TestTCCTableRowsAllEmitted(t *testing.T) {
+	const rows = 5000
+	inserts := []string{fmt.Sprintf(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < %d)
+		INSERT INTO access SELECT 'kTCCServiceCamera', 'com.example.app' || i, 0, 2, 0, 1700000000 FROM n`, rows)}
+	records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t), inserts...))
+	if grants := tccRecords(records, "tcc_grant"); len(grants) != rows {
+		t.Errorf("tcc_grant records = %d, want %d", len(grants), rows)
+	}
+	outcomes := tccRecords(records, "tcc_scope_outcome")
+	if len(outcomes) != 1 || outcomes[0].Data["scope_state"] != tccScopeRead || outcomes[0].Data["errors"] != nil {
+		t.Fatalf("scope outcomes = %v, want one read outcome with no errors", outcomes)
+	}
+	if _, ok := outcomes[0].Data["rows_skipped"]; ok {
+		t.Error("scope outcome has rows_skipped, want no row counter for a limit")
+	}
+	status := tccRecords(records, "collection_status")
+	if len(status) != 1 || status[0].Data["partial"] == true {
+		t.Fatalf("status = %v, want one complete status", status)
+	}
+	if _, ok := status[0].Data["rows_skipped"]; ok {
+		t.Error("status has rows_skipped, want no row counter for a limit")
 	}
 }
 
-// A component above the BOUNDS read limit is not copied; one exactly at it is.
-func TestTCCStagingSizeBounded(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		size     int64
-		wantFail bool
-	}{
-		{"at the limit", tccMaxComponentBytes, false},
-		{"one over the limit", tccMaxComponentBytes + 1, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dbPath := createTCCFixture(t, tccTempDir(t))
-			if err := os.Truncate(dbPath+"-wal", 0); err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			f, err := os.Create(dbPath + "-wal")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := f.Truncate(tc.size); err != nil {
-				t.Fatal(err)
-			}
-			if err := f.Close(); err != nil {
-				t.Fatal(err)
-			}
-			_, acq, readErr := tccGrantsModule{}.queryTCCScope(t.Context(), tccGrantsScope{kind: "system", path: dbPath}, func(*tccGrantsAcquisition, string, map[string]any, map[string]any, map[string]any) error { return nil })
-			if tc.wantFail {
-				if readErr == nil || acq.StagedCopy || acq.FailurePhase != "stage" {
-					t.Errorf("queryTCCScope staged an oversized component (err=%v staged=%v phase=%q), want a size-limit failure in the stage phase", readErr, acq.StagedCopy, acq.FailurePhase)
-				}
-				return
-			}
-			if readErr != nil || !acq.StagedCopy || acq.CopyError != "" {
-				t.Errorf("queryTCCScope err=%v staged=%v copy error=%q for a component at the limit, want a staged read", readErr, acq.StagedCopy, acq.CopyError)
-			}
-		})
+// A component larger than 8 MiB is staged whole (BOUNDS).
+func TestTCCStagingLargeComponent(t *testing.T) {
+	const size = 8<<20 + 1
+	dbPath := createTCCFixture(t, tccTempDir(t))
+	f, err := os.Create(dbPath + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, acq, readErr := tccGrantsModule{}.queryTCCScope(t.Context(), tccGrantsScope{kind: "system", path: dbPath}, func(*tccGrantsAcquisition, string, map[string]any, map[string]any, map[string]any) error { return nil })
+	if readErr != nil || !acq.StagedCopy || acq.CopyError != "" {
+		t.Fatalf("queryTCCScope err=%v staged=%v copy error=%q, want a staged read", readErr, acq.StagedCopy, acq.CopyError)
+	}
+	if got := acq.StagedFiles["wal_original_length"]; got != int64(size) {
+		t.Errorf("staged wal_original_length = %v, want all %d bytes", got, size)
+	}
+	if got, want := acq.StagedFiles["wal_sha1"], sha1Sum(make([]byte, size)); got != want {
+		t.Errorf("staged wal_sha1 = %v, want %s, the SHA-1 of all bytes", got, want)
 	}
 }
 
@@ -2482,28 +2461,31 @@ func tccGrantForInserts(t *testing.T, inserts ...string) types.Record {
 	return grants[0]
 }
 
-// A text cell or column name over the cell cap is bounded when the row is
-// read, with its complete length and digest.
-func TestTCCCellsBoundedAtReader(t *testing.T) {
+// A long text cell and a long column name are kept whole, and the row and
+// the run are not partial (BOUNDS).
+func TestTCCCellsKeptWhole(t *testing.T) {
 	longName := strings.Repeat("k", 950<<10)
-	grant := tccGrantForInserts(t,
+	longClient := strings.Repeat("€", 4<<10)
+	records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t),
 		`ALTER TABLE access ADD COLUMN "`+longName+`" TEXT`,
-		`INSERT INTO access (service, client, client_type, auth_value, flags, last_modified, "`+longName+`") VALUES ('kTCCServiceCamera', '`+strings.Repeat("€", 4<<10)+`', 0, 2, 0, 1700000000, 'v')`,
-	)
-	columns, _ := grant.Data["columns"].(map[string]any)
-	client, _ := columns["client"].(map[string]any)
-	// 3-byte runes: the cap falls inside a rune, so the prefix must stop
-	// at the previous boundary.
-	if value, _ := client["value"].(string); len(value) != tccGrantsBlobCap-1 || !utf8.ValidString(value) || client["length"] != 12<<10 || client["truncated"] != true || client["sha256"] == nil {
-		t.Errorf("client cell = length %v truncated %v sha256 set %v value %d bytes, want a valid-UTF-8 prefix of %d bytes", client["length"], client["truncated"], client["sha256"] != nil, len(client["value"].(string)), tccGrantsBlobCap-1)
+		`INSERT INTO access (service, client, client_type, auth_value, flags, last_modified, "`+longName+`") VALUES ('kTCCServiceCamera', '`+longClient+`', 0, 2, 0, 1700000000, 'v')`,
+	))
+	grants := tccRecords(records, "tcc_grant")
+	if len(grants) != 1 {
+		t.Fatalf("tcc_grant records = %d, want 1", len(grants))
 	}
-	for key := range columns {
-		if len(key) > tccGrantsBlobCap+128 {
-			t.Errorf("column key of %d bytes kept, want it shortened", len(key))
-		}
-		if strings.HasPrefix(key, "kkkk") && !strings.Contains(key, "sha256:") {
-			t.Errorf("shortened key %q... carries no digest", key[:40])
-		}
+	columns, _ := grants[0].Data["columns"].(map[string]any)
+	if columns["client"] != longClient {
+		t.Errorf("client cell = %T of %d bytes, want the whole %d-byte string", columns["client"], len(fmt.Sprint(columns["client"])), len(longClient))
+	}
+	if columns[longName] != "v" {
+		t.Errorf("column %d-byte name = %v, want the whole name as the key with value v", len(longName), columns[longName])
+	}
+	if _, ok := grants[0].Data["column_names_base64"]; ok || grants[0].Data["evidence_partial"] == true {
+		t.Errorf("column_names_base64/evidence_partial = %v/%v, want both absent", grants[0].Data["column_names_base64"], grants[0].Data["evidence_partial"])
+	}
+	if status := records[len(records)-1].Data; status["partial"] != false || status["termination"] != "completed" {
+		t.Errorf("status partial/termination = %v/%v, want false/completed", status["partial"], status["termination"])
 	}
 }
 
@@ -2593,37 +2575,6 @@ func TestTCCInventoryOnOutcomeOnly(t *testing.T) {
 	}
 }
 
-// A cell cut to its bounded form marks its row and the run partial; a cell
-// exactly at the cap is kept whole and marks nothing.
-func TestTCCTruncatedCellMarksRow(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		size        int
-		wantPartial bool
-	}{
-		{"at the cap", tccGrantsBlobCap, false},
-		{"one over the cap", tccGrantsBlobCap + 1, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t),
-				`INSERT INTO access VALUES ('kTCCServiceCamera', '`+strings.Repeat("a", tc.size)+`', 0, 2, 0, 1700000000)`,
-			))
-			grants := tccRecords(records, "tcc_grant")
-			if len(grants) != 1 {
-				t.Fatalf("tcc_grant records = %d, want 1", len(grants))
-			}
-			// A cut cell takes the bounded map form; a whole one stays a string.
-			_, cut := grants[0].Data["columns"].(map[string]any)["client"].(map[string]any)
-			if marked := grants[0].Data["evidence_partial"] == true; cut != tc.wantPartial || marked != tc.wantPartial {
-				t.Errorf("client cut/evidence_partial = %v/%v, want %v/%v", cut, marked, tc.wantPartial, tc.wantPartial)
-			}
-			if status := records[len(records)-1].Data; status["partial"] != tc.wantPartial || status["termination"] != "completed" {
-				t.Errorf("status partial/termination = %v/%v, want %v/completed", status["partial"], status["termination"], tc.wantPartial)
-			}
-		})
-	}
-}
-
 // Column names that are not valid UTF-8 keep distinct keys and their
 // original bytes.
 func TestTCCInvalidUTF8ColumnNames(t *testing.T) {
@@ -2706,113 +2657,70 @@ func TestTCCInterruptedScopeKeepsAccounting(t *testing.T) {
 	}
 }
 
-// The per-table tally keeps skipped rows, the limit and torn-copy notes, and
-// leaves an interrupted table neither read nor failed.
+// The per-table tally keeps the torn-copy note and leaves an interrupted
+// table neither read nor failed.
 func TestTallyTCCTables(t *testing.T) {
 	var outcome tccScopeOutcome
 	failed, recovered := tallyTCCTables(&outcome, []tccTableResult{
-		{table: "access", emitted: 4096, skipped: 904},
-		{table: "admin", emitted: 0, skipped: 2, err: errTCCRowsInterrupted},
+		{table: "access", emitted: 5000},
+		{table: "admin", emitted: 0, err: errTCCRowsInterrupted},
 		{table: "policies", emitted: 1, err: errors.New("disk I/O error")},
 	}, tccGrantsAcquisition{ChangedDuringStaging: true}, tccGrantsScope{kind: "system"})
-	if failed != 1 || recovered != 4097 || outcome.tablesRead != 1 || outcome.rowsSkipped != 906 {
-		t.Errorf("failed/recovered/tablesRead/rowsSkipped = %d/%d/%d/%d, want 1/4097/1/906", failed, recovered, outcome.tablesRead, outcome.rowsSkipped)
+	if failed != 1 || recovered != 5001 || outcome.tablesRead != 1 {
+		t.Errorf("failed/recovered/tablesRead = %d/%d/%d, want 1/5001/1", failed, recovered, outcome.tablesRead)
 	}
-	want := []string{"table policies: disk I/O error", "a component changed during staging, so the staged copy may be torn", "906 rows past the 4096-row limit were not emitted"}
+	want := []string{"table policies: disk I/O error", "a component changed during staging, so the staged copy may be torn"}
 	if !slices.Equal(outcome.errors, want) {
 		t.Errorf("errors = %q, want %q", outcome.errors, want)
 	}
 }
 
-// A component that grows past the staging limit after its pre-open size
-// check is not copied past the limit; one that grows to exactly the limit is
-// copied whole, as a size change rather than a limit failure.
-func TestTCCStagingCopyBounded(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		size      int64
-		wantLimit bool
-	}{
-		{"grows to the limit", tccMaxComponentBytes, false},
-		{"grows one past the limit", tccMaxComponentBytes + 1, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			component := filepath.Join(tccTempDir(t), "TCC.db-wal")
-			if err := os.WriteFile(component, []byte("small"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			pre := tccMustLstat(t, component)
-			// Same inode, now at or past the limit (sparse).
-			if err := os.Truncate(component, tc.size); err != nil {
-				t.Fatal(err)
-			}
-			stagingDir := tccTempDir(t)
-			_, copied, err := stageOneComponent(t.Context(), component, pre, stagingDir)
-			if limitFailure := err != nil && !errors.Is(err, errTCCChangedDuringStaging); limitFailure != tc.wantLimit {
-				t.Errorf("stageOneComponent error = %v, want a staging-limit failure = %v", err, tc.wantLimit)
-			}
-			fi, statErr := os.Stat(filepath.Join(stagingDir, "TCC.db-wal"))
-			if tc.wantLimit {
-				if statErr == nil && fi.Size() > tccMaxComponentBytes+1 {
-					t.Errorf("staged copy is %d bytes, want at most %d", fi.Size(), tccMaxComponentBytes+1)
-				}
-				return
-			}
-			if statErr != nil || fi.Size() != tc.size || copied != tc.size {
-				t.Errorf("staged copy = %v (stat error %v), copied %d, want all %d bytes", fi, statErr, copied, tc.size)
-			}
-		})
+// A component that grows after its pre-open size check is copied whole, as
+// a size change.
+func TestTCCStagingCopyKeepsGrowth(t *testing.T) {
+	const size = 8<<20 + 1
+	component := filepath.Join(tccTempDir(t), "TCC.db-wal")
+	if err := os.WriteFile(component, []byte("small"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pre := tccMustLstat(t, component)
+	// Same inode, now larger (sparse).
+	if err := os.Truncate(component, size); err != nil {
+		t.Fatal(err)
+	}
+	stagingDir := tccTempDir(t)
+	_, copied, err := stageOneComponent(t.Context(), component, pre, stagingDir)
+	if !errors.Is(err, errTCCChangedDuringStaging) {
+		t.Errorf("stageOneComponent error = %v, want a size change", err)
+	}
+	fi, statErr := os.Stat(filepath.Join(stagingDir, "TCC.db-wal"))
+	if statErr != nil || fi.Size() != size || copied != size {
+		t.Errorf("staged copy = %v (stat error %v), copied %d, want all %d bytes", fi, statErr, copied, size)
 	}
 }
 
-// A computed value larger than any stored cell can be (a forged generated
-// column past the staging bound) fails its table read as surfaced evidence
-// instead of being built in memory; a value exactly at the bound reads.
-func TestTCCOversizedCellIsTableError(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		size      int
-		wantState string
-	}{
-		{"at the bound", tccMaxComponentBytes, tccScopeRead},
-		{"one over the bound", tccMaxComponentBytes + 1, tccScopePartial},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t),
-				`INSERT INTO access VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000)`,
-				fmt.Sprintf(`CREATE TABLE forged (k TEXT, big BLOB AS (zeroblob(%d)) VIRTUAL)`, tc.size),
-				`INSERT INTO forged (k) VALUES ('x')`,
-			))
-			outcomes := tccRecords(records, "tcc_scope_outcome")
-			if len(outcomes) != 1 {
-				t.Fatalf("tcc_scope_outcome records = %d, want 1", len(outcomes))
-			}
-			outcome := outcomes[0].Data
-			errs, _ := outcome["errors"].([]string)
-			forgedErr := slices.ContainsFunc(errs, func(e string) bool { return strings.HasPrefix(e, "table forged:") })
-			if outcome["scope_state"] != tc.wantState || outcome["grants_emitted"] != 1 || forgedErr != (tc.wantState == tccScopePartial) {
-				t.Errorf("outcome state/grants/errors = %v/%v/%q, want %s/1 and a table forged error only past the bound", outcome["scope_state"], outcome["grants_emitted"], errs, tc.wantState)
-			}
-		})
-	}
-}
-
-// Rows past the row budget are counted, never decoded: a skipped row whose
-// generated value would fail the read leaves the table intact.
-func TestTCCSkippedRowsNotDecoded(t *testing.T) {
+// A computed value larger than 8 MiB (a generated column) reads whole.
+func TestTCCLargeComputedCellReads(t *testing.T) {
+	const size = 8<<20 + 1
 	records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t),
-		fmt.Sprintf(`ALTER TABLE access ADD COLUMN big BLOB AS (CASE WHEN flags > 4096 THEN zeroblob(%d) END) VIRTUAL`, tccMaxComponentBytes+1),
-		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 4097)
-			INSERT INTO access (service, client, client_type, auth_value, flags, last_modified) SELECT 'kTCCServiceCamera', 'com.example.app' || i, 0, 2, i, 1700000000 FROM n`,
+		`INSERT INTO access VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000)`,
+		fmt.Sprintf(`CREATE TABLE forged (k TEXT, big BLOB AS (zeroblob(%d)) VIRTUAL)`, size),
+		`INSERT INTO forged (k) VALUES ('x')`,
 	))
 	outcomes := tccRecords(records, "tcc_scope_outcome")
-	if len(outcomes) != 1 {
-		t.Fatalf("tcc_scope_outcome records = %d, want 1", len(outcomes))
+	if len(outcomes) != 1 || outcomes[0].Data["scope_state"] != tccScopeRead || outcomes[0].Data["errors"] != nil {
+		t.Fatalf("scope outcomes = %v, want one read outcome with no errors", outcomes)
 	}
-	outcome := outcomes[0].Data
-	errs, _ := outcome["errors"].([]string)
-	if outcome["grants_emitted"] != tccMaxRowsPerDatabase || outcome["rows_skipped"] != 1 || slices.ContainsFunc(errs, func(e string) bool { return strings.HasPrefix(e, "table access:") }) {
-		t.Errorf("outcome grants/skipped/errors = %v/%v/%q, want %d/1 and no access table error", outcome["grants_emitted"], outcome["rows_skipped"], errs, tccMaxRowsPerDatabase)
+	rows := tccRecords(records, "tcc_table_row")
+	if len(rows) != 1 {
+		t.Fatalf("tcc_table_row records = %d, want 1", len(rows))
+	}
+	big, _ := rows[0].Data["columns"].(map[string]any)["big"].(map[string]any)
+	if big["length"] != size {
+		t.Errorf("big length = %v, want %d", big["length"], size)
+	}
+	if sum := sha256.Sum256(make([]byte, size)); big["sha256"] != hex.EncodeToString(sum[:]) {
+		t.Errorf("big sha256 = %v, want %x, the SHA-256 of all bytes", big["sha256"], sum)
 	}
 }
 
@@ -3070,8 +2978,9 @@ func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 			name: "every table fails, one under a long name",
 			setup: func(t *testing.T) {
 				withTCCSeams(t, createTCCRowsFixture(t, tccTempDir(t),
-					fmt.Sprintf(`ALTER TABLE access ADD COLUMN big BLOB AS (zeroblob(%d)) VIRTUAL`, tccMaxComponentBytes+1),
 					`INSERT INTO access (service, client, client_type, auth_value, flags, last_modified) VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000)`,
+					// Above SQLite's own length limit, so the access read fails.
+					`ALTER TABLE access ADD COLUMN big BLOB AS (zeroblob(2000000000)) VIRTUAL`,
 					`CREATE TABLE "`+strings.Repeat("t", 1<<20)+`" (k TEXT)`,
 				), nil)
 			},
@@ -3234,53 +3143,13 @@ func TestTCCStagedFileDigests(t *testing.T) {
 	}
 }
 
-// A column name the record key shortens keeps its original bytes, and the
-// row and the run are partial (OUT-5); a name exactly at the cap is its own key.
-func TestTCCLongColumnNameKept(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		size        int
-		wantPartial bool
-	}{
-		{"at the cap", tccGrantsBlobCap, false},
-		{"one over the cap", tccGrantsBlobCap + 1, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			name := strings.Repeat("c", tc.size)
-			records := tccStreamSystemScope(t, createTCCRowsFixture(t, tccTempDir(t),
-				`ALTER TABLE access ADD COLUMN "`+name+`" TEXT`,
-				`INSERT INTO access (service, client, client_type, auth_value, flags, last_modified, "`+name+`") VALUES ('kTCCServiceCamera', 'com.example.app', 0, 2, 0, 1700000000, 'v')`,
-			))
-			grants := tccRecords(records, "tcc_grant")
-			if len(grants) != 1 {
-				t.Fatalf("tcc_grant records = %d, want 1", len(grants))
-			}
-			columns, _ := grants[0].Data["columns"].(map[string]any)
-			names, _ := grants[0].Data["column_names_base64"].(map[string]any)
-			if tc.wantPartial {
-				if names[tccColumnKey(name)] != base64.StdEncoding.EncodeToString([]byte(name)) {
-					t.Errorf("column_names_base64 lacks the original name, want it under the shortened key")
-				}
-			} else if columns[name] != "v" || len(names) != 0 {
-				t.Errorf("column %d bytes long = %v, column_names_base64 = %v, want the name kept as its own key", tc.size, columns[name], names)
-			}
-			if marked := grants[0].Data["evidence_partial"] == true; marked != tc.wantPartial {
-				t.Errorf("evidence_partial = %v, want %v", marked, tc.wantPartial)
-			}
-			if status := records[len(records)-1].Data; status["partial"] != tc.wantPartial {
-				t.Errorf("status partial = %v, want %v", status["partial"], tc.wantPartial)
-			}
-		})
-	}
-}
-
 // tccGrantsKeyLabel identifies a column key in a failure message by its length
 // and its last bytes, so a key of about 4 KB does not flood the output.
 func tccGrantsKeyLabel(key string) string {
 	return fmt.Sprintf("%d-byte key ending %q", len(key), key[max(len(key)-16, 0):])
 }
 
-// A column name whose key form is shortened or digested, beside valid
+// A column name whose key form is digested, beside valid
 // columns named exactly that generated key and its numbered forms, must keep
 // every cell: each real column keeps its exact name and the unusual one gets
 // the lowest free numbered key, in either column order.
@@ -3292,8 +3161,6 @@ func TestTCCGrantsDistinctColumnKeys(t *testing.T) {
 		// and so on; the unusual column's key must be crafted [taken].
 		taken int
 	}{
-		{name: "long name", unusual: strings.Repeat("l", tccGrantsBlobCap+17), taken: 1},
-		{name: "long name beside [1]", unusual: strings.Repeat("l", tccGrantsBlobCap+17), taken: 2},
 		{name: "invalid utf-8 name", unusual: "i\xff\xfe", taken: 1},
 		{name: "invalid utf-8 name beside [1]", unusual: "i\xff\xfe", taken: 2},
 	} {
@@ -3358,8 +3225,8 @@ func TestTCCGrantsDistinctColumnKeys(t *testing.T) {
 					if len(columnNames) != 1 {
 						t.Errorf("len(column_names_base64) = %d, want 1 (only the unusual column's key)", len(columnNames))
 					}
-					if partial := grants[0].Data["evidence_partial"]; partial != true {
-						t.Errorf("evidence_partial = %v, want true while a column name is replaced", partial)
+					if partial, ok := grants[0].Data["evidence_partial"]; ok {
+						t.Errorf("evidence_partial = %v, want absent: column_names_base64 keeps the name whole", partial)
 					}
 				})
 			}
@@ -4086,8 +3953,8 @@ func TestTCCInterruptedQuery(t *testing.T) {
 const tccTestMaxRecordBytes = 920 << 10
 
 // tccWideCellStatements returns the statements for a grant row with 300
-// text cells of 4000 bytes each: every cell is under the cell cap, so the
-// row keeps them all, and the encoded record is over 920 KiB.
+// text cells of 4000 bytes each: the row keeps them all, and the encoded
+// record is over 920 KiB.
 func tccWideCellStatements() (stmts []string) {
 	var names, values []string
 	for i := range 300 {

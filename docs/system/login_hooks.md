@@ -4,7 +4,7 @@
 **Evidence type**: plist + filesystem + `profiles` command output<br>
 **Default paths**: `/private/var/root/Library/Preferences/com.apple.loginwindow.plist`, `/var/root/Library/Preferences/com.apple.loginwindow.plist`, `/Library/Preferences/com.apple.loginwindow.plist`, per-user `~/Library/Preferences/com.apple.loginwindow.plist`, `/Library/Managed Preferences/...`, `/usr/bin/profiles`<br>
 **Source code**: `internal/modules/system/login_hooks.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -42,7 +42,7 @@ One selected `com.apple.loginwindow` or `com.apple.mcxloginscripts` payload from
 
 ### `profiles_output`
 
-One record per run with the `profiles` command result: `profiles_command_attempted`, `profiles_command_invocation`, `profiles_command_error`, `profiles_command_stderr`, `profiles_command_stderr_truncated`, `profiles_output_raw`, `profiles_output_truncated` and `profiles_output_plist_error`. Kangal writes it after the preference and payload records. An error or a cancellation before that point stops the record.
+One record per run with the `profiles` command result: `profiles_command_attempted`, `profiles_command_invocation`, `profiles_command_error`, `profiles_command_stderr`, `profiles_output_raw` and `profiles_output_plist_error`. Kangal writes it after the preference and payload records. An error or a cancellation before that point stops the record.
 
 ### `collection_error`
 
@@ -76,28 +76,26 @@ This module adds:
 - `hooks_emitted`: classic `LoginHook` and `LogoutHook` records.
 - `managed_scripts_emitted`: `loginscripts` and `logoutscripts` entry records, malformed entries included.
 - `profile_payloads_emitted`: `com.apple.loginwindow` and `com.apple.mcxloginscripts` payloads from `profiles` stdout.
-- `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `target_read_error`, `stat_error`, `scripts_parse_error` or `filedata_type_issue`, or a field that ends in `_truncated` with the value `true`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts. Each of these records has `evidence_partial: true` and one issue in `source_issues`.
-- `plist_unparsed_count`: `file` records with `plist_error` whose `plist_raw` is not cut. The record keeps the plist bytes, so this count does not set `partial`.
-- `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`. A cut stdout is an `output_truncated` issue.
+- `item_errors`: emitted records that carry an item failure. An item failure is `read_error`, `target_read_error`, `stat_error` or `scripts_parse_error`. A `filedata_type_issue` is not an item failure, because the record keeps the non-byte `filedata`. Kangal looks at the top level and in the decoded script arrays of `data.plist`, `data.extracted` and `data.payload`. A source key inside `data.plist` with the same name as one of these fields also counts. Each of these records has `evidence_partial: true` and one issue in `source_issues`.
+- `plist_unparsed_count`: `file` records with `plist_error`. The record keeps all of the plist bytes, so this count does not set `partial`.
+- `profiles_output_unparsed_count`: 1 when the `profiles` stdout is not plist XML or does not decode, and the `profiles_output` record keeps all of it. This count does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: from [home discovery](../output/coverage.md#home-discovery).
 - `data_vaults_excluded` and `protected_by_macos_excluded`: homes and per-user preference plists that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
 
 `source_errors` has one entry for each failed source: `dscl`, `/Users` or `profiles`. `source_issues` can have the home-discovery issue kinds and these kinds:
 
-- `output_truncated`: the `profiles` stdout or stderr is larger than 256 KiB. The `profiles_output` record keeps the first 256 KiB and has `evidence_partial: true`.
 - `stderr`: the `profiles` command succeeded and wrote to stderr. This kind does not set `partial`.
-- One kind for each item failure: `read`, `target_read`, `stat`, `scripts_parse` or `filedata_type`. The kind is the failure field without `_error` or `_issue`. A field that ends in `_truncated` gives `field_truncated`. `path` is the record `source_path`.
+- One kind for each item failure: `read`, `target_read`, `stat` or `scripts_parse`. The kind is the failure field without `_error`. `path` is the record `source_path`.
 
 ## Data formatting
 
 - **File metadata** (`data.file`, `data.target_file`): each is a [file metadata object](../output/record-schema.md#file-metadata-object).
-- **Binary blobs:** `plist_raw` and `filedata` use full-input sizes and SHA-1 hashes, but their base64 can contain only the first 256 KiB.
-  You cannot check those hashes from truncated base64 alone. `target_content_sha1` instead covers the captured target prefix.
-  `profiles` stdout/stderr on the `profiles_output` record also have a 256 KiB cap.
-- **Managed / profile script `filedata`**: in `extracted` or `payload`, embedded as `{ "filedata_base64", "filedata_size", "filedata_sha1", "filedata_truncated?" }` rather than raw bytes on the record.
-- **Plist decode:** Kangal reads preference plists up to **4 MiB** for parsing. Decode-failure `plist_raw_base64` contains at most **256 KiB**.
+- **Binary blobs:** `plist_raw`, `filedata` and `target_content` keep all bytes as base64, with the size and the SHA-1 of all bytes.
+  The `profiles` stdout and stderr on the `profiles_output` record are complete.
+- **Managed / profile script `filedata`**: in `extracted` or `payload`, embedded as `{ "filedata_base64", "filedata_size", "filedata_sha1" }` rather than raw bytes on the record.
+- **Plist decode:** Kangal reads the whole preference plist. A decode failure keeps all of the bytes in `plist_raw_base64`.
   Successful reads include `data.plist`, with other top-level source keys unchanged. Dictionary entries in `loginscripts` and `logoutscripts` keep selected keys only.
-  See the source-container rules below. Plists above the decode cap produce `read_error` and no hook extraction.
+  See the source-container rules below.
 
 Apple’s archived documentation and [LoginWindowScripts](https://developer.apple.com/documentation/devicemanagement/loginwindowscripts) place **effective** classic hooks in the **root** preference domain (`/var/root/Library/Preferences/com.apple.loginwindow.plist`, often reached via `/private/var/root/...`). `sudo defaults write com.apple.loginwindow LoginHook …` updates that domain. MITRE T1037.002[^4][^5][^6] also cites **`/Library/Preferences/com.apple.loginwindow.plist`**. The collector reads root, system-global, per-user and managed paths. Per-user `~/Library/Preferences/...` plists do **not** control hook execution. They can keep old values that are useful for a timeline.
 
@@ -175,9 +173,9 @@ The failed source: `dscl` (the directory service), `/Users` (the listing of `/Us
 
 **Source:** Derived
 
-The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users`, the stage is `list`. For `profiles`, the stage is `run`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users`, the stage is `list`. For `profiles`, the stage is `run`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
 
-The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
 ### `data.path`
 
@@ -217,35 +215,23 @@ Command line, e.g. `/usr/bin/profiles show -type configuration -output stdout-xm
 
 Error string when `profiles` exits non-zero (stdout may still be present). The status `source_errors["profiles"]` has the same text after `run: `.
 
-### `data.profiles_command_stderr`
-
-**Source:** Derived — capped stderr
-
-Capped at 256 KiB; see `profiles_command_stderr_truncated`.
-
-### `data.profiles_command_stderr_truncated`
+### `data.profiles_command_stderr`, `data.profiles_command_stderr_base64`
 
 **Source:** Derived
 
-`true` when stderr was truncated at collection time.
+All of the `profiles` stderr. `profiles_command_stderr` holds valid UTF-8 text, with leading and trailing white space removed. `profiles_command_stderr_base64` holds the exact bytes in base64 when they are not valid UTF-8.
 
-### `data.profiles_output_raw`
-
-**Source:** Derived — capped stdout
-
-Full XML/text stdout on the **`profiles_output` record only** (not duplicated on payload records). Capped at 256 KiB.
-
-### `data.profiles_output_truncated`
+### `data.profiles_output_raw`, `data.profiles_output_raw_base64`
 
 **Source:** Derived
 
-`true` when stdout was truncated; payload parsing is skipped when truncated.
+All of the XML or text stdout, on the **`profiles_output` record only** (not duplicated on payload records). `profiles_output_raw` holds valid UTF-8 text, with leading and trailing white space removed. `profiles_output_raw_base64` holds the exact bytes in base64 when they are not valid UTF-8.
 
 ### `data.profiles_output_plist_error`
 
 **Source:** Derived
 
-Why Kangal has no payloads from the `profiles` stdout. The stdout does not decode, is cut, or is not plist XML. For example, `profiles` can print a plain-text error message.
+Why Kangal has no payloads from the `profiles` stdout. The stdout does not decode or is not plist XML. For example, `profiles` can print a plain-text error message.
 
 ### `data.scope`
 
@@ -281,17 +267,23 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** `com.apple.loginwindow.plist` or managed plist — selected script-entry conversion
 
-Decoded plist when parsing succeeds, with other top-level keys unchanged.
-Dictionary entries inside `loginscripts` and `logoutscripts` keep only the script keys listed below, plus converted `filedata`.
-Kangal does not include other script-entry keys. Non-dictionary members are unchanged.
+Decoded plist when parsing succeeds, with every key.
+Dictionary entries inside `loginscripts` and `logoutscripts` keep every key, with converted `filedata`. Non-dictionary members are unchanged.
+Bytes become base64 text. A date becomes its RFC 3339 text. A NaN or infinite real becomes its text. So the record always encodes as JSON. `plist_values` has the details of bytes, NaN or infinite reals and dates outside the years 0–9999.
+
+### `data.plist_values`
+
+**Source:** Decoded plist
+
+A map from a JSON Pointer in `plist` (for example `/loginscripts/0/Weight`) to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.extracted`
 
 **Source:** Plist — selected keys
 
-Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and capped base64, not raw bytes. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
+Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and base64, not raw bytes. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
 
-Populated from the bounded payload when relevant keys exist.
+Populated from the selected payload keys when they exist.
 
 ### `data.plist_error`
 
@@ -301,10 +293,15 @@ Decode error message when `plist` is absent. Mutually exclusive with `read_error
 
 ### `data.plist_raw_base64`
 
-**Source:** Plist file bytes — capped emission (256 KiB)
+**Source:** Plist file bytes
 
-Decode-failure evidence for non-empty input bytes. Kangal includes this field on parse failure with a non-empty read. Kangal can read up to 4 MiB for decode. It emits only the first 256 KiB here. `plist_raw_size` and `plist_raw_sha1` describe all input bytes returned for parsing, not only the emitted prefix.
-You cannot check that hash from truncated base64 alone. `plist_raw_truncated` occurs only when the input is more than the emission cap.
+Decode-failure evidence for non-empty input bytes. Kangal includes this field on parse failure with a non-empty read. It holds all of the bytes. `plist_raw_size` and `plist_raw_sha1` describe the same bytes. When the read fails after some bytes, it holds those bytes, with `read_error`.
+
+### `data.plist_raw_prefix_sha1`, `data.plist_raw_original_length`, `data.plist_raw_truncated`
+
+**Source:** Plist file bytes and collection result
+
+Included only when the read fails after some bytes. `plist_raw_base64` holds the bytes that Kangal read before the error, and `plist_raw_prefix_sha1` is their SHA-1. `plist_raw_original_length` is the file size from `fstat`. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`.
 
 ### `data.integrity_issues`
 
@@ -320,7 +317,7 @@ Includes `symbolic_link` when the hook target is a symlink, and Kangal does not 
 
 **Source:** Derived
 
-Non-fatal read failure before decode (symlink, non-regular file, size cap, or open/read error). Mutually exclusive with `plist_error`.
+Non-fatal read failure before decode (symlink, non-regular file, or open/read error). Mutually exclusive with `plist_error`.
 
 ### `data.stat_error`
 
@@ -332,7 +329,7 @@ The `lstat` failure text of a preference or managed plist path. Included only on
 
 **Source:** Derived
 
-`true` when the record has an item failure (see `item_errors` in the status). Examples are a placeholder `file` record, a `read_error`, a `target_read_error` or a cut field. It is also `true` on a `profiles_output` record whose stdout or stderr is cut. Not included otherwise. The status counts these records in `evidence_partial_emitted`.
+`true` when the record has an item failure (see `item_errors` in the status). Examples are a placeholder `file` record, a `read_error` or a `target_read_error`. Not included otherwise. The status counts these records in `evidence_partial_emitted`.
 
 ---
 
@@ -370,13 +367,19 @@ Preference plist scope on every `hook` and `managed_script` record, such as `sys
 
 **Source:** Derived — hook target `lstat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook script, from its `lstat`. Only when `hook_path` is absolute and the path exists. `sha1` in the object is the same value as `data.target_sha1`: it is present only when Kangal read the whole file and the opened descriptor matched the `lstat`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook script, from its `lstat`. Only when `hook_path` is absolute and the path exists. `sha1` in the object is the same value as `data.target_sha1`: it is present only when the opened descriptor matched the `lstat`.
 
 ### `data.target_content_base64`
 
-**Source:** Hook target file — capped content
+**Source:** Hook target file
 
-Readable regular file only; uses `O_NOFOLLOW`. Up to 256 KiB.
+All bytes of a readable regular file; uses `O_NOFOLLOW`. When the read fails after some bytes, it holds those bytes, with `target_read_error`.
+
+### `data.target_content_prefix_sha1`, `data.target_content_original_length`, `data.target_content_truncated`
+
+**Source:** Hook target file and collection result
+
+Included only when the read fails after some bytes. `target_content_base64` holds the bytes that Kangal read before the error, and `target_content_prefix_sha1` is their SHA-1. `target_content_original_length` is the file size from `fstat`. `target_content_truncated` is `true`. The record also has `evidence_partial: true`.
 
 ### `data.target_content_size`
 
@@ -388,19 +391,13 @@ Size of the target file as observed when opened (`st_size` after `open`), not th
 
 **Source:** Derived
 
-SHA1 of the emitted `target_content` prefix (up to 256 KiB).
+SHA-1 of all bytes in `target_content_base64`.
 
 ### `data.target_sha1`
 
 **Source:** Derived
 
-SHA1 of the full target file. Kangal includes it only when it read all of the opened file and found no `opened_file_*` integrity issues between `lstat` and `open`. Then `target_content_sha1` covers the full file. Omitted when truncated or when `integrity_issues` includes open/stat mismatches.
-
-### `data.target_content_truncated`
-
-**Source:** Derived
-
-`true` when the opened file size exceeds the 256 KiB read cap.
+SHA-1 of the full target file: the same value as `target_content_sha1`. Kangal includes it only when it found no `opened_file_*` integrity issues between `lstat` and `open`. Omitted when `integrity_issues` includes open/stat mismatches.
 
 ### `data.target_read_error`
 
@@ -468,31 +465,31 @@ Kangal copies these source values when their keys exist. Their execution meaning
 
 **Source:** Plist — `filedata`
 
-Base64 script content, with at most 256 KiB of source bytes. Included when the source `filedata` is bytes, including empty bytes.
+Base64 of all script content bytes. Included when the source `filedata` is bytes, including empty bytes.
 
 ### `data.filedata_size`
 
 **Source:** Plist — `filedata`
 
-Full source `filedata` length in bytes, before the base64 limit. Included with `data.filedata_base64`.
+Source `filedata` length in bytes. Included with `data.filedata_base64`.
 
 ### `data.filedata_sha1`
 
 **Source:** Plist — `filedata`
 
-SHA-1 of the full source `filedata` bytes. Included with `data.filedata_base64`. You cannot calculate this hash from truncated base64 alone.
-
-### `data.filedata_truncated`
-
-**Source:** Plist — `filedata`
-
-True when source `filedata` is more than 256 KiB. Otherwise, Kangal does not include this field.
+SHA-1 of the source `filedata` bytes. Included with `data.filedata_base64`.
 
 ### `data.filedata_type_issue`
 
 **Source:** Derived
 
 Unexpected type for `filedata` in the plist.
+
+### `data.item_other_keys`
+
+**Source:** Plist — script item
+
+Every key of the script item that the record does not promote, with its value. The promoted keys are `filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, `PayloadType` and the `filedata_*` fields. A non-byte `filedata` value is here too. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text. Absent when the item has no other key.
 
 ### `data.malformed`
 
@@ -522,9 +519,9 @@ Which loginwindow plist supplied the observed value.
 
 ### `data.payload`
 
-**Source:** Profile payload — bounded copy
+**Source:** Profile payload — copy of selected keys
 
-Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only.
+Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
 
 `data.extracted` copies only `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, and `logoutscripts`.
 Values can be string, number, boolean, null, array, or object. Kangal includes these keys only when they exist in the source.
@@ -534,13 +531,11 @@ Kangal does not include `data.extracted` itself when none of these keys occur.
 Kangal does not include other payload keys. Invalid profile script-array shapes become an object with string `scripts_parse_error`.
 Invalid preference script-array shapes are unchanged. Non-dictionary array members are unchanged in either path.
 
-Dictionary script entries in `data.plist`, `data.extracted`, and `data.payload` keep only these source keys:
-`filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, and `PayloadType`.
-The values can be string, number, boolean, null, array, or object. They occur only when their source key exists.
-Kangal does not include unknown script-entry keys. Kangal replaces byte `filedata` with these fields in that same script object:
+Dictionary script entries in `data.plist`, `data.extracted`, and `data.payload` keep every source key.
+The values can be string, number, boolean, null, array, or object. Kangal replaces byte `filedata` with these fields in that same script object:
 
 `filedata_size`, `filedata_sha1`, and `filedata_base64` occur together, including for an empty byte value.
-For a non-byte `filedata`, only `filedata_type_issue` occurs. Other source values keep their source types.
+A non-byte `filedata` stays, and `filedata_type_issue` is added. Other values that JSON can carry keep their source types. Values that JSON cannot carry become text stand-ins (see `data.plist_values`).
 
 ### `data.payload_walk_path`
 
@@ -564,7 +559,7 @@ Collection host name
 
 **Source:** Preference plist, profile payload or Kangal derivation
 
-Decode-failure evidence for non-empty input bytes. Full input byte count returned for parsing, up to the decode cap
+Decode-failure evidence for non-empty input bytes. Full input byte count
 
 ### `data.plist_raw_sha1`
 
@@ -572,29 +567,23 @@ Decode-failure evidence for non-empty input bytes. Full input byte count returne
 
 Decode-failure evidence for non-empty input bytes. SHA-1 of that full input
 
-### `data.plist_raw_truncated`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-Decode-failure evidence for non-empty input bytes. True when input is more than 256 KiB, otherwise Kangal does not include this field
-
 ### `data.plist.<script>.filedata_base64`
 
 **Source:** Preference plist, profile payload or Kangal derivation
 
-First 256 KiB of source bytes, or all bytes when smaller
+All source bytes
 
 ### `data.extracted.<script>.filedata_base64`
 
 **Source:** Preference plist, profile payload or Kangal derivation
 
-First 256 KiB of source bytes, or all bytes when smaller
+All source bytes
 
 ### `data.payload.<script>.filedata_base64`
 
 **Source:** Preference plist, profile payload or Kangal derivation
 
-First 256 KiB of source bytes, or all bytes when smaller
+All source bytes
 
 ### `data.plist.<script>.filedata_size`
 
@@ -632,24 +621,6 @@ SHA-1 of full input bytes
 
 SHA-1 of full input bytes
 
-### `data.plist.<script>.filedata_truncated`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-True only when input is more than 256 KiB, otherwise Kangal does not include this field
-
-### `data.extracted.<script>.filedata_truncated`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-True only when input is more than 256 KiB, otherwise Kangal does not include this field
-
-### `data.payload.<script>.filedata_truncated`
-
-**Source:** Preference plist, profile payload or Kangal derivation
-
-True only when input is more than 256 KiB, otherwise Kangal does not include this field
-
 ### `data.plist.<script>.filedata_type_issue`
 
 **Source:** Preference plist, profile payload or Kangal derivation
@@ -674,7 +645,7 @@ Source type diagnostic when `filedata` exists but is not bytes
 
 The [module source](https://github.com/DataDog/kangal/blob/main/internal/modules/system/login_hooks.go) defines these fields.
 No current live-test inventory is available. This reference uses source and static tests.
-Optional error, truncation and source-value fields occur only under their stated conditions.
+Optional error and source-value fields occur only under their stated conditions.
 
 ## Retention period
 

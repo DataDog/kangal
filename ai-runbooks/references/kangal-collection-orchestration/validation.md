@@ -32,7 +32,7 @@ When changing this contract, test at least:
 - bounded-channel back-pressure and simultaneous completion pass race tests;
 - a combined Unified Log source with no `all` consumer delivers each malformed
   line, unchanged, to every consumer that is reading. Each consumer receives the
-  raw bytes and parse error (and an oversized line's original length and SHA-1)
+  raw bytes and parse error
   ([Unified Log streaming](unified-log.md));
 - a combined source skips a consumer that stopped reading, and the other
   consumers still receive the line;

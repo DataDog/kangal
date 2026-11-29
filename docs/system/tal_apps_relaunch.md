@@ -4,7 +4,7 @@
 **Evidence type**: plist<br>
 **Default paths**: `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist` (per user)<br>
 **Source code**: `internal/modules/system/tal_apps_relaunch.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -24,7 +24,7 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One source plist, including a failed read or malformed relaunch array. A plist that does not decode keeps all of its bytes in `data.plist_raw_base64`. A plist larger than 4 MiB keeps its first 4 MiB there. A record that lost evidence has `data.evidence_partial`.
+One source plist, including a failed read or malformed relaunch array. Kangal reads each plist whole, at any size. A plist that does not decode keeps all of its bytes in `data.plist_raw_base64`. A record that lost evidence has `data.evidence_partial`.
 
 ### `entry`
 
@@ -56,7 +56,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `entries_emitted`: `entry` records, malformed members included.
 - `malformed_entries_emitted`: `entry` records for a member that is not a dictionary. The record keeps the source value, so this counter does not set `partial`.
 - `plist_errors`: `file` records with `plist_error` and `evidence_partial`. Each one is also a `plist` issue in `source_issues`.
-- `plist_unparsed_count`: `file` records for a plist that does not decode. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
+- `plist_unparsed_count`: `file` records for a plist that does not decode, or whose `TALAppsToRelaunchAtLogin` value is not an array. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
 - `symlinks_excluded`: `file` records for a symbolic link. Kangal does not follow a symbolic link, by design. The `file` record has `plist_error`. This counter does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
 - `data_vaults_excluded` and `protected_by_macos_excluded`: homes and ByHost directories that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
@@ -66,10 +66,13 @@ In the field reference, "Always" means on every `file` and `entry` record.
 ## Data formatting
 
 `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object).
-`data.entry` and `data.other_top_level` keep unknown source keys. Nested plist
-bytes become bare base64 strings. Dates become bare RFC3339 strings. The output
-has no source-type tag for these values. Ordinary text can look like base64 or
-a date. Do not identify bytes or dates from their appearance alone.[^source]
+`data.entry` and `data.other_top_level` keep unknown source keys. So does
+`data.entries_value` when the value is a dictionary.
+In `entry`, `entry_raw`, `other_top_level` and `entries_value`, bytes become
+base64 text. A date becomes its RFC 3339 text. A NaN or infinite real becomes
+its text. So the record always encodes as JSON. The `<field>_values` map has
+the details of bytes, NaN or infinite reals and dates outside the years
+0–9999.[^source]
 
 ## Field reference
 
@@ -119,9 +122,9 @@ The failed source: `dscl` (the directory service), `/Users` (the listing of `/Us
 
 **Source:** Kangal derivation
 
-The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a ByHost directory, the stage is `list`. For a `dscl` failure, the text can include a preview of the `dscl` standard error. Included only on `collection_error` records.
+The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the stage is `exec` (the command failed), `deadline` (the command did not finish in time) or `decode` (Kangal cannot decode the output). For `/Users` and a ByHost directory, the stage is `list`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
 
-The preview keeps at most 512 bytes. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64. A cut preview ends with `[truncated after 512 bytes]`.
+The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
 ### `data.source_type`
 
@@ -157,31 +160,25 @@ Array member count. Always on file records. Zero also covers a missing key or a 
 
 **Source:** ByHost login-window plist or its collection result
 
-Stat, integrity, size, read, decode, or array-type diagnostic. Only on failure.
+Stat, integrity, read, decode, or array-type diagnostic. Only on failure.
 
 ### `data.plist_raw_base64`
 
 **Source:** ByHost login-window plist bytes
 
-All bytes of a plist that does not decode, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A plist larger than the read limit of 4 MiB also has this field: it then holds the first 4 MiB of the plist, which Kangal does not decode. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
+All bytes of a plist that does not decode, or whose relaunch value is not an array, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
 
-### `data.plist_raw_sha1`, `data.plist_raw_original_length`, `data.plist_raw_file_size` and `data.plist_raw_truncated`
-
-**Source:** Kangal derivation
-
-Only on a `file` record of a plist larger than the read limit of 4 MiB, or of a read that stops after some bytes. `plist_raw_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the number of these bytes. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`. Only a plist above the read limit has `plist_raw_file_size`, which is the file size, and `skip_reason`. It is a read-limit diagnostic beside the [file metadata object](../output/record-schema.md#file-metadata-object), not a key of it, and can differ from the `logical_size` of that object.
-
-### `data.skip_reason`
+### `data.plist_raw_prefix_sha1`, `data.plist_raw_original_length` and `data.plist_raw_truncated`
 
 **Source:** Kangal derivation
 
-Why Kangal kept only a prefix of the plist. It gives the read limit of 4 MiB. Only on a `file` record of a plist larger than the read limit. A read that stops after some bytes also sets `plist_raw_truncated`, but it does not set `skip_reason`: `plist_error` then gives the read error.
+Only on a `file` record of a read that stops after some bytes. `plist_raw_prefix_sha1` is the SHA-1 of the bytes in `plist_raw_base64`, not of the full file. `plist_raw_original_length` is the file size from `fstat`. `plist_raw_truncated` is `true`. The record also has `evidence_partial: true`, and `plist_error` gives the read error.
 
 ### `data.evidence_partial`
 
 **Source:** Kangal derivation
 
-`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, a plist above the size limit, or a failed read. A relaunch value that is not an array also sets it. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
+`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, or a failed read. A relaunch value that is not an array does not set it: the record keeps the value in `entries_value` and all bytes in `plist_raw_base64`. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
 
 ### `data.integrity_issues`
 
@@ -194,6 +191,24 @@ Why Kangal kept only a prefix of the plist. It gives the read limit of 4 MiB. On
 **Source:** Source plist outside `TALAppsToRelaunchAtLogin`
 
 Decoded top-level dictionary without the TAL array. Only when other keys exist. Kangal keeps unknown keys.
+
+### `data.other_top_level_values`
+
+**Source:** Kangal derivation from `other_top_level`
+
+A map from a JSON Pointer in `other_top_level` to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
+
+### `data.entries_value`
+
+**Source:** Source plist `TALAppsToRelaunchAtLogin`
+
+The relaunch value as found, when it is not an array. Only on `file` records. The record also has `plist_error`, and `entry_count` is 0.
+
+### `data.entries_value_values`
+
+**Source:** Kangal derivation from `entries_value`
+
+A map from a JSON Pointer in `entries_value` to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.bundle_identifier`
 
@@ -286,6 +301,12 @@ Source plist path. Always on entries.
 
 Full decoded member dictionary, with unknown keys. Only dictionary members.
 
+### `data.entry_values`
+
+**Source:** Kangal derivation from `entry`
+
+A map from a JSON Pointer in `entry` to the details of a value that JSON cannot carry as is. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
+
 ### `data.entry_parse_error`
 
 **Source:** ByHost login-window plist or its collection result
@@ -296,7 +317,13 @@ Non-dictionary member diagnostic. Only malformed members.
 
 **Source:** ByHost login-window plist or its collection result
 
-Decoded non-dictionary member, with bytes/dates encoded as above. Only malformed members.
+Decoded non-dictionary member, with the stand-ins above. Only malformed members.
+
+### `data.entry_raw_values`
+
+**Source:** Kangal derivation from `entry_raw`
+
+A map from a JSON Pointer in `entry_raw` to the details of a value that JSON cannot carry as is. The pointer of a scalar member is the empty string. Bytes have `value_type: "bytes"`, `sha1` and `original_length`. A NaN or infinite real has `value_type: "float"` and `error: "out of range"`. A date outside the years 0–9999 has `value_type: "date"` and `error: "out of range"`. Absent when there is no such value.
 
 ### `data.file.symlink_target` and `data.file.symlink_target_error`
 
