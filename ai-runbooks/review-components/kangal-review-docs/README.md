@@ -300,7 +300,7 @@ points:
   boundaries with `scope_containers_emitted` and
   `unexpanded_package_links_emitted`;
 - the Unified Log view matches the concrete planned handle and shows one command
-  with a fixed whole-second boundary derived from the snapshot, one bounded line
+  with a fixed whole-second boundary derived from the snapshot, one whole-line
   read and decode, interest routing,
   fixed-capacity queues, scoped trailer/counter semantics, terminal summaries,
   detachment, and last-consumer process cleanup; and

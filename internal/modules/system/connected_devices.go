@@ -281,7 +281,6 @@ type connectedDevicesStats struct {
 	deviceLogSummary           collection.UnifiedLogSummary
 	deviceLogSummarySet        bool                 // the provider delivered its terminal summary
 	malformedEmitted           int                  // malformed entries with the complete raw value
-	malformedTruncated         int                  // malformed log lines that the Unified Log provider cut
 	homeIssues                 []dsclDiscoveryIssue // display-history home discovery issues (ACQ-6)
 	homeDiscoveryRan           bool                 // home discovery ran, so its counters are written
 	displayHistoryHomesSkipped int                  // homes not plausibly local, not read (OUT-4 scope exclusion)
@@ -349,7 +348,7 @@ func (m connectedDevicesModule) Stream(ctx context.Context, run *collection.Run,
 		Int("device_log_events", stats.deviceLogEvents).
 		Int("device_log_excluded", stats.deviceLogEventsFiltered).
 		Int("malformed_emitted", stats.malformedEmitted).
-		Int("malformed_truncated_skipped", stats.malformedTruncated).Msg("connected_devices: finished collection")
+		Msg("connected_devices: finished collection")
 
 	addConnectedDevicesStatus(st, stats)
 	return st.Finish(ctx, stepErr)
@@ -1484,26 +1483,14 @@ func (m connectedDevicesModule) malformedDeviceLogItem(source string, item colle
 	log.Debug().Str("source", source).Str("context", "device_log.line").Str("got_type", "invalid_ndjson").Msg("connected_devices: malformed entry emitted")
 	raw := item.Raw()
 	data := map[string]any{
-		"record_kind": "malformed_entry",
-		"context":     "device_log.line",
-		"got_type":    "invalid_ndjson",
-		"parse_error": item.ParseError(),
+		"record_kind":         "malformed_entry",
+		"context":             "device_log.line",
+		"got_type":            "invalid_ndjson",
+		"parse_error":         item.ParseError(),
+		"raw_original_length": len(raw),
+		"raw_sha1":            sha1Hex(raw),
 	}
-	if rawInfo := item.RawEvidence(); rawInfo.Truncated {
-		// The provider kept a prefix. The complete line's length and SHA-1
-		// come from the provider; the retained prefix has its own hash.
-		// Only a cut line is partial evidence (R4).
-		stats.malformedTruncated++
-		data["evidence_partial"] = true
-		data["raw_truncated"] = true
-		data["raw_original_length"] = rawInfo.OriginalLength
-		data["raw_sha1"] = rawInfo.OriginalSHA1
-		data["raw_prefix_sha1"] = sha1Hex(raw)
-	} else {
-		stats.malformedEmitted++
-		data["raw_original_length"] = len(raw)
-		data["raw_sha1"] = sha1Hex(raw)
-	}
+	stats.malformedEmitted++
 	if len(stats.deviceLogQuery.Scopes) > 1 {
 		// A combined focused source cannot classify a malformed line, so it
 		// delivers the line to every focused consumer that is reading. The
@@ -1874,20 +1861,19 @@ func (connectedDevicesModule) sourceFailure(source, path, stage string, cause er
 func addConnectedDevicesStatus(st *collection.Status, stats *connectedDevicesStats) {
 	addCommandStderr(st, stats)
 	for counter, n := range map[string]int{
-		"displays_emitted":            stats.displays,
-		"display_adapters_emitted":    stats.adapters,
-		"display_history_emitted":     stats.displayHistory,
-		"audio_emitted":               stats.audioDevices,
-		"audio_excluded":              stats.audioFiltered,
-		"thunderbolt_emitted":         stats.thunderboltBus,
-		"usb_emitted":                 stats.usbDevices,
-		"device_log_events_emitted":   stats.deviceLogEvents,
-		"lines_read_count":            stats.deviceLogLines,
-		"events_returned_count":       stats.deviceLogEventsReturned,
-		"events_excluded":             stats.deviceLogEventsFiltered,
-		"trailers_emitted":            stats.deviceLogTrailers,
-		"malformed_emitted":           stats.malformedEmitted,
-		"malformed_truncated_skipped": stats.malformedTruncated,
+		"displays_emitted":          stats.displays,
+		"display_adapters_emitted":  stats.adapters,
+		"display_history_emitted":   stats.displayHistory,
+		"audio_emitted":             stats.audioDevices,
+		"audio_excluded":            stats.audioFiltered,
+		"thunderbolt_emitted":       stats.thunderboltBus,
+		"usb_emitted":               stats.usbDevices,
+		"device_log_events_emitted": stats.deviceLogEvents,
+		"lines_read_count":          stats.deviceLogLines,
+		"events_returned_count":     stats.deviceLogEventsReturned,
+		"events_excluded":           stats.deviceLogEventsFiltered,
+		"trailers_emitted":          stats.deviceLogTrailers,
+		"malformed_emitted":         stats.malformedEmitted,
 	} {
 		st.Add(counter, n)
 	}

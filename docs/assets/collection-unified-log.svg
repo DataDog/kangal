@@ -1,6 +1,6 @@
 <svg width="900" height="1210" viewBox="0 0 900 1210" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title description" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
   <title id="title">Shared macOS Unified Log data flow</title>
-  <desc id="description">A top-down flow shows how one Unified Log query serves the selected modules. The planner picks a broad, focused, or OR-combined query. One log show process feeds one bounded line reader and JSON decoder. The decoder routes each item by declared interest. An OR-combined query gives each malformed line to every focused consumer that is reading. On a broad query, a sudo_commands consumer that misses a malformed line gets a payload-free gap control. Each module has a bound handle and queue. Each module builds its own records, receives a terminal summary, and releases its queue. A full queue applies back-pressure.</desc>
+  <desc id="description">A top-down flow shows how one Unified Log query serves the selected modules. The planner picks a broad, focused, or OR-combined query. One log show process feeds one whole-line reader and JSON decoder. The decoder routes each item by declared interest. An OR-combined query gives each malformed line to every focused consumer that is reading. On a broad query, a sudo_commands consumer that misses a malformed line gets a payload-free gap control. Each module has a bound handle and queue. Each module builds its own records, receives a terminal summary, and releases its queue. A full queue applies back-pressure.</desc>
   <defs>
     <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
       <polygon points="0 0, 8 3, 0 6" fill="#64748b"/>
@@ -31,9 +31,9 @@
 
   <line x1="450" y1="298" x2="450" y2="318" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
   <rect x="180" y="320" width="540" height="88" rx="9" fill="#ffffff" stroke="#60a5fa" stroke-width="1.7"/>
-  <text x="450" y="348" text-anchor="middle" font-size="15" font-weight="700" fill="#1e3a8a">Read one bounded line and decode JSON once</text>
+  <text x="450" y="348" text-anchor="middle" font-size="15" font-weight="700" fill="#1e3a8a">Read each line whole and decode JSON once</text>
   <text x="450" y="373" text-anchor="middle" font-size="13" fill="#334155">Preserve json.Number, raw bytes, malformed input, and trailer metadata.</text>
-  <text x="450" y="395" text-anchor="middle" font-size="12" fill="#475569">An over-limit line keeps a prefix plus original length and SHA-1.</text>
+  <text x="450" y="395" text-anchor="middle" font-size="12" fill="#475569">A malformed line keeps all its raw bytes and the parse error.</text>
 
   <line x1="450" y1="408" x2="450" y2="438" stroke="#2563eb" stroke-width="1.7" marker-end="url(#blueArrow)"/>
   <rect x="90" y="440" width="720" height="192" rx="9" fill="#ecfeff" stroke="#0891b2" stroke-width="1.7"/>

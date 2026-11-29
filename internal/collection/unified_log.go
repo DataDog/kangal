@@ -32,9 +32,8 @@ const (
 	// broad source, the provider sends one to a sudo-interest consumer for each
 	// malformed line that its routing does not deliver. The control is at the
 	// position of that line. The consumer treats state held across that
-	// position as possibly incomplete. It carries no decoded fields, raw bytes,
-	// parse error or truncation metadata, and no source or routed counter
-	// includes it.
+	// position as possibly incomplete. It carries no decoded fields, raw bytes
+	// or parse error, and no source or routed counter includes it.
 	UnifiedLogItemGap
 )
 
@@ -54,37 +53,27 @@ func (k UnifiedLogItemKind) String() string {
 	}
 }
 
-// UnifiedLogRawEvidence describes a bounded raw line. Raw contains the retained
-// prefix. OriginalLength and OriginalSHA1 describe the complete source line
-// when Truncated is true.
-type UnifiedLogRawEvidence struct {
-	Truncated      bool
-	OriginalLength int
-	OriginalSHA1   string
-}
-
 // UnifiedLogItem is one immutable shared-parser result. Fields returns a new
 // top-level map for each call. Raw returns a read-only view of the provider's
-// bounded line bytes so fan-out does not copy large evidence for each module.
+// line bytes so fan-out does not copy large evidence for each module.
 // Consumers must not change the returned byte slice or nested JSON values.
 type UnifiedLogItem struct {
 	kind       UnifiedLogItemKind
 	fields     map[string]any
 	raw        []byte
 	parseError string
-	rawInfo    UnifiedLogRawEvidence
 }
 
 // NewUnifiedLogItem creates one provider-owned immutable item. The provider
 // must not change fields or raw after this call.
-func NewUnifiedLogItem(kind UnifiedLogItemKind, fields map[string]any, raw []byte, parseError string, rawInfo UnifiedLogRawEvidence) (UnifiedLogItem, error) {
+func NewUnifiedLogItem(kind UnifiedLogItemKind, fields map[string]any, raw []byte, parseError string) (UnifiedLogItem, error) {
 	if kind < UnifiedLogItemEntry || kind > UnifiedLogItemGap {
 		return UnifiedLogItem{}, fmt.Errorf("invalid Unified Log item kind %s", kind)
 	}
 	if kind == UnifiedLogItemGap {
 		// A control must not carry anything a consumer could attribute as
 		// evidence; an empty object or empty slice is still a payload.
-		if fields != nil || raw != nil || parseError != "" || rawInfo != (UnifiedLogRawEvidence{}) {
+		if fields != nil || raw != nil || parseError != "" {
 			return UnifiedLogItem{}, fmt.Errorf("gap Unified Log item must not carry a payload")
 		}
 		return UnifiedLogItem{kind: kind}, nil
@@ -104,22 +93,11 @@ func NewUnifiedLogItem(kind UnifiedLogItemKind, fields map[string]any, raw []byt
 			return UnifiedLogItem{}, fmt.Errorf("%s Unified Log item must not contain a parse error", kind)
 		}
 	}
-	if rawInfo.Truncated {
-		if rawInfo.OriginalLength <= len(raw) {
-			return UnifiedLogItem{}, fmt.Errorf("truncated Unified Log item original length %d must exceed retained length %d", rawInfo.OriginalLength, len(raw))
-		}
-		if rawInfo.OriginalSHA1 == "" {
-			return UnifiedLogItem{}, fmt.Errorf("truncated Unified Log item requires original SHA-1")
-		}
-	} else if rawInfo.OriginalLength != 0 || rawInfo.OriginalSHA1 != "" {
-		return UnifiedLogItem{}, fmt.Errorf("complete Unified Log item must not contain truncation metadata")
-	}
 	return UnifiedLogItem{
 		kind:       kind,
 		fields:     fields,
 		raw:        raw,
 		parseError: parseError,
-		rawInfo:    rawInfo,
 	}, nil
 }
 
@@ -130,15 +108,12 @@ func (i UnifiedLogItem) Kind() UnifiedLogItemKind { return i.kind }
 // Nested JSON values remain read-only shared values.
 func (i UnifiedLogItem) Fields() map[string]any { return maps.Clone(i.fields) }
 
-// Raw returns a read-only view of the bounded source line without its line
+// Raw returns a read-only view of the whole source line without its line
 // terminator. The view remains valid until Consume returns.
 func (i UnifiedLogItem) Raw() []byte { return i.raw }
 
 // ParseError returns the decoder error for a malformed item.
 func (i UnifiedLogItem) ParseError() string { return i.parseError }
-
-// RawEvidence returns bounded-line metadata.
-func (i UnifiedLogItem) RawEvidence() UnifiedLogRawEvidence { return i.rawInfo }
 
 // UnifiedLogQuery describes the one log show invocation selected for this
 // collection. Scope is All when any selected module requests all retained log

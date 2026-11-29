@@ -7,8 +7,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha1" // #nosec G505 -- SHA-1 is the required forensic evidence contract.
-	"encoding/hex"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -20,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -30,7 +29,6 @@ type unifiedLogTestCapture struct {
 	fields     map[string]any
 	raw        []byte
 	parseError string
-	rawInfo    collection.UnifiedLogRawEvidence
 }
 
 type unifiedLogConsumeResult struct {
@@ -89,7 +87,7 @@ func TestUnifiedLogSourceRunsOneFullQueryAndRoutesConsumers(t *testing.T) {
 			{moduleName: "connected_devices", unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestConnectedDevices}},
 		},
 	}
-	source, handles, err := newUnifiedLogSource(t.Context(), request, runner.run, 4, unifiedLogMaxLineBytes)
+	source, handles, err := newUnifiedLogSource(t.Context(), request, runner.run, 4)
 	if err != nil {
 		t.Fatalf("newUnifiedLogSource() error = %v", err)
 	}
@@ -200,7 +198,7 @@ func TestUnifiedLogSourceFocusedQueryRoutesCommandResults(t *testing.T) {
 				interests: tc.consumer.unifiedLogInterests,
 				end:       end,
 				consumers: []sourceConsumer{tc.consumer},
-			}, runner.run, 4, unifiedLogMaxLineBytes)
+			}, runner.run, 4)
 			if err != nil {
 				t.Fatalf("newUnifiedLogSource() error = %v", err)
 			}
@@ -321,14 +319,12 @@ func TestCaptureUnifiedLogTrailerRequiresFinishedOne(t *testing.T) {
 }
 
 // Every malformed line keeps its evidence, with or without an all consumer:
-// an invalid line keeps its raw bytes and parse error, and an oversized line
-// keeps its exact prefix, original length and SHA-1. A combined focused source
+// an invalid line keeps its raw bytes and parse error, and a 9 MiB line, larger
+// than the former 8 MiB limit, keeps all its bytes. A combined focused source
 // has no consumer that can classify the line, so every consumer retains it.
 func TestUnifiedLogSourceRetainsMalformedLineEvidence(t *testing.T) {
-	const lineCap = 32
 	invalid := "not-json"
-	oversized := strings.Repeat("x", lineCap+17)
-	sum := sha1.Sum([]byte(oversized)) // #nosec G401 -- SHA-1 is the required forensic evidence contract.
+	large := strings.Repeat("x", 9<<20)
 	all := sourceConsumer{moduleName: "unifiedlogs", unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestAll}}
 	for _, tc := range []struct {
 		name      string
@@ -350,7 +346,7 @@ func TestUnifiedLogSourceRetainsMalformedLineEvidence(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			results := runUnifiedLogSource(t, invalid+"\n"+oversized+"\n", lineCap, tc.interests, tc.consumers)
+			results := runUnifiedLogSource(t, invalid+"\n"+large+"\n", tc.interests, tc.consumers)
 			for _, consumer := range tc.consumers {
 				name := consumer.moduleName
 				got := results[name]
@@ -365,39 +361,95 @@ func TestUnifiedLogSourceRetainsMalformedLineEvidence(t *testing.T) {
 					continue
 				}
 				bad, big := retained[0], retained[1]
-				if string(bad.raw) != invalid || bad.parseError == "" || bad.rawInfo != (collection.UnifiedLogRawEvidence{}) {
+				if string(bad.raw) != invalid || bad.parseError == "" {
 					t.Errorf("%s invalid line = %+v, want raw %q with a parse error", name, bad, invalid)
 				}
-				if string(big.raw) != oversized[:lineCap] || big.parseError == "" {
-					t.Errorf("%s oversized line = %d raw bytes, parse error %q, want exact %d-byte prefix", name, len(big.raw), big.parseError, lineCap)
-				}
-				wantInfo := collection.UnifiedLogRawEvidence{Truncated: true, OriginalLength: len(oversized), OriginalSHA1: hex.EncodeToString(sum[:])}
-				if big.rawInfo != wantInfo {
-					t.Errorf("%s oversized raw evidence = %+v, want %+v", name, big.rawInfo, wantInfo)
+				if string(big.raw) != large || big.parseError == "" {
+					t.Errorf("%s large line = %d raw bytes, parse error %q, want all %d bytes", name, len(big.raw), big.parseError, len(large))
 				}
 			}
 		})
-	}
-	if unifiedLogMaxLineBytes != 8<<20 {
-		t.Errorf("production line cap = %d, want 8 MiB", unifiedLogMaxLineBytes)
 	}
 }
 
 func TestReadUnifiedLogLineDoesNotReserveReaderBufferForNormalLine(t *testing.T) {
 	raw := strings.Repeat("x", 96)
 	reader := bufio.NewReaderSize(strings.NewReader(raw+"\n"), 64<<10)
-	line, err := readUnifiedLogLine(reader, unifiedLogMaxLineBytes)
-	if err != nil {
-		t.Fatalf("readUnifiedLogLine() error = %v", err)
+	line, present, err := readUnifiedLogLine(reader)
+	if err != nil || !present {
+		t.Fatalf("readUnifiedLogLine() present, error = %v, %v, want true, nil", present, err)
 	}
-	if got := string(line.raw); got != raw {
+	if got := string(line); got != raw {
 		t.Fatalf("raw line = %q, want %q", got, raw)
 	}
-	if cap(line.raw) > 2*len(raw) {
-		t.Fatalf("normal line capacity = %d, want a small allocation near %d bytes", cap(line.raw), len(raw))
+	if cap(line) > 2*len(raw) {
+		t.Fatalf("normal line capacity = %d, want a small allocation near %d bytes", cap(line), len(raw))
 	}
-	if line.rawInfo.Truncated {
-		t.Fatalf("normal line raw evidence = %+v", line.rawInfo)
+}
+
+// readUnifiedLogLine keeps every byte of a line that is longer than the reader
+// buffer, and drops only the line terminator.
+func TestReadUnifiedLogLineKeepsWholeLines(t *testing.T) {
+	long := strings.Repeat("x", 100)
+	errRead := errors.New("read failed")
+	for _, tc := range []struct {
+		name    string
+		input   string
+		readErr error // returned after input; nil means EOF
+		want    []string
+		err     error // the error that comes with the last line
+	}{
+		{name: "line across fragments", input: long + "\nnext\n", want: []string{long, "next"}},
+		{name: "CRLF across fragments", input: strings.Repeat("x", 15) + "\r\n", want: []string{strings.Repeat("x", 15)}},
+		{name: "empty line", input: "\n", want: []string{""}},
+		{name: "empty CRLF line", input: "\r\n", want: []string{""}},
+		{name: "last line without terminator", input: long, want: []string{long}, err: io.EOF},
+		{name: "CR kept without line feed", input: "abc\r", want: []string{"abc\r"}, err: io.EOF},
+		{name: "read error after fragments", input: long, readErr: errRead, want: []string{long}, err: errRead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var source io.Reader = strings.NewReader(tc.input)
+			if tc.readErr != nil {
+				source = io.MultiReader(source, iotest.ErrReader(tc.readErr))
+			}
+			reader := bufio.NewReaderSize(source, 16)
+			var got []string
+			for {
+				line, present, err := readUnifiedLogLine(reader)
+				if present {
+					got = append(got, string(line))
+				}
+				if err != nil {
+					if !present && err == io.EOF {
+						err = nil
+					}
+					if !errors.Is(err, tc.err) {
+						t.Fatalf("readUnifiedLogLine() error = %v, want %v", err, tc.err)
+					}
+					break
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("lines = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A valid entry larger than the former 8 MiB limit decodes as an entry and
+// keeps its whole message.
+func TestUnifiedLogSourceDecodesLargeEntryWhole(t *testing.T) {
+	message := strings.Repeat("m", 9<<20)
+	line := `{"timestamp":"2026-08-27 10:00:00+0000","eventType":"logEvent","eventMessage":"` + message + `"}`
+	all := sourceConsumer{moduleName: "unifiedlogs", unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestAll}}
+	results := runUnifiedLogSource(t, line+"\n", []collection.UnifiedLogInterest{collection.UnifiedLogInterestAll}, []sourceConsumer{all})
+	items := results["unifiedlogs"].items
+	if len(items) != 1 || items[0].kind != collection.UnifiedLogItemEntry {
+		t.Fatalf("items = %d, want one entry", len(items))
+	}
+	got, _ := items[0].fields["eventMessage"].(string)
+	if got != message || string(items[0].raw) != line {
+		t.Errorf("entry eventMessage/raw = %d/%d bytes, want %d/%d", len(got), len(items[0].raw), len(message), len(line))
 	}
 }
 
@@ -416,7 +468,7 @@ func TestUnifiedLogSourceBackpressureAndLastRelease(t *testing.T) {
 			unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestAll},
 		}},
 	}
-	source, handles, err := newUnifiedLogSource(t.Context(), request, runner.run, 1, unifiedLogMaxLineBytes)
+	source, handles, err := newUnifiedLogSource(t.Context(), request, runner.run, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +574,7 @@ func TestUnifiedLogSourceEarlyReleaseDoesNotStopRemainingConsumer(t *testing.T) 
 			{moduleName: "connected_devices", unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestConnectedDevices}},
 		},
 	}
-	source, handles, err := newUnifiedLogSource(t.Context(), request, runner.run, 1, unifiedLogMaxLineBytes)
+	source, handles, err := newUnifiedLogSource(t.Context(), request, runner.run, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +621,7 @@ func TestUnifiedLogSourceReportsStartReadAndWaitPhases(t *testing.T) {
 		// was released before Prepare. A cancelled Prepare is covered by
 		// TestUnifiedLogPrepareCancellationIsNotSourceFailure.
 		runner := &unifiedLogRunnerCapture{}
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -650,7 +702,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 			<-ctx.Done()
 			return nil, context.Cause(ctx)
 		}
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -675,7 +727,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 			<-ctx.Done()
 			return nil, errStart
 		}
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -709,7 +761,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 				stderr: func() (string, bool) { return "", false },
 			}, nil
 		}
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -749,7 +801,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 				stderr: func() (string, bool) { return "", false },
 			}, nil
 		}
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -775,7 +827,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 	t.Run("last release is a successful stop", func(t *testing.T) {
 		started := make(chan struct{})
 		runner := blockingUnifiedLogRunner(started)
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -795,7 +847,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 	t.Run("collection cancellation remains contextual", func(t *testing.T) {
 		started := make(chan struct{})
 		runner := blockingUnifiedLogRunner(started)
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -823,7 +875,7 @@ func TestUnifiedLogPrepareCancellationIsNotSourceFailure(t *testing.T) {
 
 	t.Run("caller context cancelled", func(t *testing.T) {
 		runner := &unifiedLogRunnerCapture{}
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -840,7 +892,7 @@ func TestUnifiedLogPrepareCancellationIsNotSourceFailure(t *testing.T) {
 	t.Run("collection context cancelled", func(t *testing.T) {
 		runner := &unifiedLogRunnerCapture{}
 		collectionCtx, cancel := context.WithCancelCause(t.Context())
-		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner.run, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner.run, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -904,7 +956,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 	t.Run("collection cancel while the process runs", func(t *testing.T) {
 		started := make(chan struct{})
 		collectionCtx, cancelCollection := context.WithCancel(t.Context())
-		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), killedOnCancelRunner(started), 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), killedOnCancelRunner(started), 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -935,7 +987,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 			return nil, context.Cause(ctx)
 		}
 		collectionCtx, cancelCollection := context.WithCancel(t.Context())
-		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -967,7 +1019,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 				stderr: func() (string, bool) { return "", false },
 			}, nil
 		}
-		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -998,7 +1050,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 			}, nil
 		}
 		collectionCtx, cancelCollection := context.WithCancel(t.Context())
-		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner, 4, unifiedLogMaxLineBytes)
+		source, _, err := newUnifiedLogSource(collectionCtx, singleAllUnifiedLogRequest(), runner, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1101,7 +1153,7 @@ func TestFocusedLogLifetime(t *testing.T) {
 			unifiedLogInterests: []collection.UnifiedLogInterest{collection.UnifiedLogInterestConnectedDevices},
 		}},
 	}
-	source, handles, err := newUnifiedLogSource(t.Context(), request, runner, 4, unifiedLogMaxLineBytes)
+	source, handles, err := newUnifiedLogSource(t.Context(), request, runner, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1168,7 +1220,7 @@ func (*unifiedLogErrorReadCloser) Close() error { return nil }
 
 func newSingleAllUnifiedLogSource(t *testing.T, runner *unifiedLogRunnerCapture) (*unifiedLogSource, map[string]collection.UnifiedLogHandle) {
 	t.Helper()
-	source, handles, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4, unifiedLogMaxLineBytes)
+	source, handles, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner.run, 4)
 	if err != nil {
 		t.Fatalf("newUnifiedLogSource() error = %v", err)
 	}
@@ -1229,7 +1281,6 @@ func captureUnifiedLogItem(item collection.UnifiedLogItem) unifiedLogTestCapture
 		fields:     item.Fields(),
 		raw:        slices.Clone(item.Raw()),
 		parseError: item.ParseError(),
-		rawInfo:    item.RawEvidence(),
 	}
 }
 
@@ -1529,7 +1580,7 @@ func TestUnifiedLogQueryReturnsIndependentScopes(t *testing.T) {
 	}
 	source, handles, err := newUnifiedLogSource(t.Context(), request, func(context.Context, []string, []string) (*unifiedLogProcess, error) {
 		return nil, nil
-	}, 4, unifiedLogMaxLineBytes)
+	}, 4)
 	if err != nil {
 		t.Fatalf("newUnifiedLogSource() error = %v", err)
 	}
@@ -1562,14 +1613,14 @@ func gapSourceLines() []string {
 
 // runUnifiedLogSource runs one source over stdout and returns each consumer's
 // delivered items and terminal summary.
-func runUnifiedLogSource(t *testing.T, stdout string, lineCap int, interests []collection.UnifiedLogInterest, consumers []sourceConsumer) map[string]unifiedLogConsumeResult {
+func runUnifiedLogSource(t *testing.T, stdout string, interests []collection.UnifiedLogInterest, consumers []sourceConsumer) map[string]unifiedLogConsumeResult {
 	t.Helper()
 	runner := &unifiedLogRunnerCapture{stdout: io.NopCloser(strings.NewReader(stdout))}
 	source, handles, err := newUnifiedLogSource(t.Context(), unifiedLogRequest{
 		interests: interests,
 		end:       time.Date(2026, 8, 27, 17, 0, 0, 0, time.UTC),
 		consumers: consumers,
-	}, runner.run, 4, lineCap)
+	}, runner.run, 4)
 	if err != nil {
 		t.Fatalf("newUnifiedLogSource() error = %v", err)
 	}
@@ -1662,7 +1713,7 @@ func TestUnifiedLogSourceGapControlRecipients(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lines := gapSourceLines()
-			results := runUnifiedLogSource(t, strings.Join(lines, "\n"), unifiedLogMaxLineBytes, tc.interests, tc.consumers)
+			results := runUnifiedLogSource(t, strings.Join(lines, "\n"), tc.interests, tc.consumers)
 			for _, consumer := range tc.consumers {
 				name := consumer.moduleName
 				want := tc.want[name]
@@ -1692,32 +1743,23 @@ func TestUnifiedLogSourceGapControlRecipients(t *testing.T) {
 
 // A combined focused source delivers each malformed line, unchanged, to every
 // consumer that is reading, as the provider reads it: an undecodable line
-// keeps its raw bytes and parse error, and an oversized line keeps its exact
-// prefix, original length and SHA-1. Each reader counts the line as routed
+// keeps its raw bytes and parse error, and a line longer than the reader
+// buffer keeps all its bytes. Each reader counts the line as routed
 // malformed and gets no gap control or unroutable count. A consumer whose
 // callback failed is skipped. A cancellation while the provider waits on a
 // full queue fails the route. The consumer that owns that queue does not count
 // the line, and a later consumer does not receive it.
 func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
-	const lineCap = 32
-	oversized := strings.Repeat("x", lineCap+17)
-	sum := sha1.Sum([]byte(oversized)) // #nosec G401 -- SHA-1 is the required forensic evidence contract.
+	long := strings.Repeat("x", 128<<10)
 	for _, tc := range []struct {
-		name     string
-		line     string
-		wantRaw  string
-		wantInfo collection.UnifiedLogRawEvidence
+		name string
+		line string
 	}{
-		{name: "undecodable line", line: "not-json", wantRaw: "not-json"},
-		{
-			name:     "oversized line",
-			line:     oversized,
-			wantRaw:  oversized[:lineCap],
-			wantInfo: collection.UnifiedLogRawEvidence{Truncated: true, OriginalLength: len(oversized), OriginalSHA1: hex.EncodeToString(sum[:])},
-		},
+		{name: "undecodable line", line: "not-json"},
+		{name: "long line", line: long},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			item, _ := combinedTestItem(t, tc.line, lineCap)
+			item, _ := combinedTestItem(t, tc.line)
 			if item.Kind() != collection.UnifiedLogItemMalformed {
 				t.Fatalf("newUnifiedLogItem() kind = %v, want malformed", item.Kind())
 			}
@@ -1729,7 +1771,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 				t.Fatalf("routeItem() error = %v", err)
 			}
 			for _, consumer := range source.consumers {
-				assertCombinedMalformed(t, consumer, item, tc.wantRaw, tc.wantInfo)
+				assertCombinedMalformed(t, consumer, item, tc.line)
 			}
 		})
 	}
@@ -1741,7 +1783,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 			},
 			end:       time.Unix(1, 0),
 			consumers: []sourceConsumer{devicesConsumerForTest(), sudoConsumerForTest()},
-		}, (&unifiedLogRunnerCapture{}).run, 2, lineCap)
+		}, (&unifiedLogRunnerCapture{}).run, 2)
 		if err != nil {
 			t.Fatalf("newUnifiedLogSource() error = %v", err)
 		}
@@ -1754,7 +1796,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 			})
 			stopped <- consumeErr
 		}()
-		entry, fields := combinedTestItem(t, `{"timestamp":"2026-08-27 10:00:00+0000","eventType":"logEvent","process":"kernel","eventMessage":"USB device attached"}`, 1024)
+		entry, fields := combinedTestItem(t, `{"timestamp":"2026-08-27 10:00:00+0000","eventType":"logEvent","process":"kernel","eventMessage":"USB device attached"}`)
 		if entry.Kind() != collection.UnifiedLogItemEntry {
 			t.Fatalf("device line kind = %v, want entry", entry.Kind())
 		}
@@ -1768,7 +1810,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 		if devices.reading() {
 			t.Error("stopped consumer reading() = true, want false")
 		}
-		malformed, _ := combinedTestItem(t, "not-json", lineCap)
+		malformed, _ := combinedTestItem(t, "not-json")
 		if err := source.routeItem(t.Context(), malformed, nil); err != nil {
 			t.Fatalf("routeItem(malformed) error = %v", err)
 		}
@@ -1778,7 +1820,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 		if s := devices.stats; s.routedLines != 1 || s.routedMalformed != 0 || s.unroutableMalformed != 0 {
 			t.Errorf("stopped consumer stats = %+v, want only the entry before its stop", s)
 		}
-		assertCombinedMalformed(t, source.byModule["sudo_history"], malformed, "not-json", collection.UnifiedLogRawEvidence{})
+		assertCombinedMalformed(t, source.byModule["sudo_history"], malformed, "not-json")
 	})
 	t.Run("canceled while first queue full", func(t *testing.T) {
 		source := combinedTestSource()
@@ -1790,7 +1832,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 		source.onBackpressure = func(string) { close(backpressureStarted) }
 		errStop := errors.New("collection stopped")
 		ctx, cancel := context.WithCancelCause(t.Context())
-		malformed, _ := combinedTestItem(t, "not-json", lineCap)
+		malformed, _ := combinedTestItem(t, "not-json")
 		result := make(chan error, 1)
 		go func() { result <- source.routeItem(ctx, malformed, nil) }()
 		waitUnifiedLogSignal(t, backpressureStarted, "first consumer backpressure")
@@ -1815,7 +1857,7 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 		source.onBackpressure = func(string) { close(backpressureStarted) }
 		errStop := errors.New("collection stopped")
 		ctx, cancel := context.WithCancelCause(t.Context())
-		malformed, _ := combinedTestItem(t, "not-json", lineCap)
+		malformed, _ := combinedTestItem(t, "not-json")
 		result := make(chan error, 1)
 		go func() { result <- source.routeItem(ctx, malformed, nil) }()
 		waitUnifiedLogSignal(t, backpressureStarted, "target consumer backpressure")
@@ -1830,9 +1872,9 @@ func TestUnifiedLogSourceCombinedMalformedReachesEveryReader(t *testing.T) {
 }
 
 // combinedTestItem reads one source line into its item and decoded fields.
-func combinedTestItem(t *testing.T, raw string, lineCap int) (collection.UnifiedLogItem, map[string]any) {
+func combinedTestItem(t *testing.T, raw string) (collection.UnifiedLogItem, map[string]any) {
 	t.Helper()
-	line, err := readUnifiedLogLine(bufio.NewReader(strings.NewReader(raw+"\n")), lineCap)
+	line, _, err := readUnifiedLogLine(bufio.NewReader(strings.NewReader(raw + "\n")))
 	if err != nil {
 		t.Fatalf("readUnifiedLogLine() error = %v", err)
 	}
@@ -1859,7 +1901,7 @@ func combinedTestSource() *unifiedLogSource {
 
 // assertCombinedMalformed checks that the consumer queued only the malformed
 // line, unchanged, and counted it as one routed malformed line.
-func assertCombinedMalformed(t *testing.T, consumer *unifiedLogConsumer, want collection.UnifiedLogItem, wantRaw string, wantInfo collection.UnifiedLogRawEvidence) {
+func assertCombinedMalformed(t *testing.T, consumer *unifiedLogConsumer, want collection.UnifiedLogItem, wantRaw string) {
 	t.Helper()
 	if got := len(consumer.queue); got != 1 {
 		t.Errorf("%s queued %d items, want only the malformed line", consumer.moduleName, got)
@@ -1870,13 +1912,10 @@ func assertCombinedMalformed(t *testing.T, consumer *unifiedLogConsumer, want co
 		t.Errorf("%s item kind = %v, want malformed", consumer.moduleName, got.Kind())
 	}
 	if string(got.Raw()) != wantRaw {
-		t.Errorf("%s raw = %q, want %q", consumer.moduleName, got.Raw(), wantRaw)
+		t.Errorf("%s raw = %d bytes, want the %d-byte line", consumer.moduleName, len(got.Raw()), len(wantRaw))
 	}
 	if got.ParseError() != want.ParseError() {
 		t.Errorf("%s parse error = %q, want %q", consumer.moduleName, got.ParseError(), want.ParseError())
-	}
-	if got.RawEvidence() != wantInfo {
-		t.Errorf("%s raw evidence = %+v, want %+v", consumer.moduleName, got.RawEvidence(), wantInfo)
 	}
 	if s := consumer.stats; s.routedLines != 1 || s.routedMalformed != 1 || s.unroutableMalformed != 0 {
 		t.Errorf("%s stats = %+v, want 1 routed malformed line and 0 unroutable", consumer.moduleName, s)
@@ -1885,7 +1924,7 @@ func assertCombinedMalformed(t *testing.T, consumer *unifiedLogConsumer, want co
 
 func gapTestMalformedItem(t *testing.T) collection.UnifiedLogItem {
 	t.Helper()
-	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, []byte("bad"), "unexpected token", collection.UnifiedLogRawEvidence{})
+	item, err := collection.NewUnifiedLogItem(collection.UnifiedLogItemMalformed, nil, []byte("bad"), "unexpected token")
 	if err != nil {
 		t.Fatalf("NewUnifiedLogItem(malformed) error = %v", err)
 	}
@@ -2080,7 +2119,7 @@ func FuzzUnifiedLogDecodeMatchesV1(f *testing.F) {
 // fast path, gives the same item and fields as the v1 decoder.
 func assertUnifiedLogDecodeMatchesV1(t *testing.T, raw []byte) {
 	t.Helper()
-	item, fields, err := newUnifiedLogItem(unifiedLogLine{raw: raw, present: true})
+	item, fields, err := newUnifiedLogItem(raw)
 	wantItem, wantFields, wantErr := decodeUnifiedLogItemV1(raw)
 	if (err == nil) != (wantErr == nil) {
 		t.Fatalf("%q: error = %v, want %v", raw, err, wantErr)
@@ -2110,10 +2149,9 @@ func TestUnifiedLogDecodeFastPath(t *testing.T) {
 var unifiedLogBenchLine = []byte(`{"traceID":1234567890123,"eventMessage":"USB device attached: vendor 0x05ac product 0x12a8 location 0x01100000","eventType":"logEvent","source":null,"formatString":"%{public}s","activityIdentifier":0,"subsystem":"com.apple.iokit","category":"usb","threadID":987654,"senderImageUUID":"4C4C4416-5555-3144-A1A1-0123456789AB","backtrace":{"frames":[{"imageOffset":12345,"imageUUID":"4C4C4416-5555-3144-A1A1-0123456789AB"}]},"bootUUID":"","processImagePath":"/usr/libexec/usbd","timestamp":"2026-11-26 05:00:00.123456+0100","senderImagePath":"/usr/libexec/usbd","machTimestamp":123456789012345,"messageType":"Default","processImageUUID":"4C4C4416-5555-3144-A1A1-0123456789AB","processID":321,"senderProgramCounter":4567,"parentActivityIdentifier":0,"timezoneName":""}`)
 
 func BenchmarkUnifiedLogDecodeFast(b *testing.B) {
-	line := unifiedLogLine{raw: unifiedLogBenchLine, present: true}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, _, err := newUnifiedLogItem(line); err != nil {
+		if _, _, err := newUnifiedLogItem(unifiedLogBenchLine); err != nil {
 			b.Fatal(err)
 		}
 	}
