@@ -4,7 +4,7 @@
 **Evidence type**: SQLite<br>
 **Default paths**: `/Library/Application Support/com.apple.TCC/TCC.db`, `<user home>/Library/Application Support/com.apple.TCC/TCC.db`<br>
 **Source code**: `internal/modules/system/tcc_grants.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -26,13 +26,13 @@ Kangal reads each accessible TCC database and keeps every column returned by its
 | `mdm_overrides` | system and user, when present | `tcc_grant` records. |
 | Every other table with a simple name | system and user | `tcc_table_row` records, one per row. |
 
-The module reads `access` and `mdm_overrides` first in every database that has them. It then reads the other tables in name order. It emits at most 4096 rows from one database, across all tables. It counts the rows after that limit in `rows_skipped`, does not read them, and marks the scope `partial`. On the tested host (macOS 26.6.2), the other tables were `access_overrides`, `active_policy`, `admin`, `expired`, `integrity_flag` and `policies`. Apple does not document them, so their rows carry no labels.
+The module reads `access` and `mdm_overrides` first in every database that has them. It then reads the other tables in name order. It emits every row of every table. On the tested host (macOS 26.6.2), the other tables were `access_overrides`, `active_policy`, `admin`, `expired`, `integrity_flag` and `policies`. Apple does not document them, so their rows carry no labels.
 
 The module builds the SQL for a table only when the name is a safe SQLite identifier. A safe identifier has only ASCII letters, digits and underscores. It has at most 128 bytes and no leading digit. The module does not read a table with any other legal SQLite name. Column names have no such restriction.
 
 The scope outcome records an unsafe name in `errors` as `table <name>: the table name "<preview>" (<n> bytes) is not a simple SQLite identifier`. A table name over 4096 bytes appears in each table error as a quoted 4 KiB preview with its length. The scope is then `partial`.
 
-The module does not copy a component file larger than 8 MiB, and the scope is `malformed`. A stored value cannot exceed that bound. A computed value past it fails its table read, and the scope outcome records the error.
+The module copies each component file whole, at any size.
 
 ## Record kinds
 
@@ -77,7 +77,7 @@ The module writes one standard status record as its last record. See [Status rec
 This module adds:
 
 - the scope counts: `scope_count`, `scopes_read_count`, `scopes_partial_errors`, `scopes_blocked_errors`, `scopes_malformed_errors`, `scopes_symlink_refused_skipped`, `scopes_non_regular_refused_skipped`, `scopes_integrity_refused_skipped`, `scopes_interrupted_skipped` and `artifacts_excluded`
-- the row counts: `grants_emitted`, `table_rows_emitted` and `rows_skipped`
+- the row counts: `grants_emitted` and `table_rows_emitted`
 - the home discovery counts: `accounts_excluded` and `homes_excluded`
 - the counts of paths that macOS protects: `data_vaults_excluded` and `protected_by_macos_excluded`
 
@@ -94,7 +94,7 @@ The keys of `source_errors` are:
 
 Named sources come before database paths. Each entry keeps its full text.
 
-Each `source_issues` entry is one home discovery issue. A record with `evidence_partial: true` sets `partial` through the standard `evidence_partial_emitted` counter. The kinds are:
+Each `source_issues` entry is one home discovery issue. No `tcc_grants` record sets `evidence_partial`. The kinds are:
 
 | `kind` | Meaning | Sets `partial` |
 |---|---|---|
@@ -109,9 +109,9 @@ The module counts `/Users/Shared` and entries that are neither a directory nor a
 
 ## Data formatting
 
-- **Blobs and invalid UTF-8 text**: a cell becomes `{value, hex, base64, length, truncated, sha256}`. The retained forms stop at 4096 bytes. `length` and `sha256` cover the complete bytes. Example: the `csreq` column.[^4]
-- **Long text**: a text cell over 4096 bytes becomes `{value, length, truncated, sha256}`.
-- **Column names**: the module replaces some column names with the key `<prefix>…[<n> bytes, sha256:<hex>]`. This applies to a name that has more than 4096 bytes or that is not valid UTF-8. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` gives the base64 of the column name in the database for each changed key. Each column keeps its value, and the module sets `evidence_partial: true` on the row.
+- **Blobs and invalid UTF-8 text**: a cell becomes `{base64, length, sha256}`. `base64` keeps all the bytes. Example: the `csreq` column.[^4]
+- **Text**: a valid UTF-8 text cell stays a string, at any length.
+- **Column names**: the module replaces a column name that is not valid UTF-8 with the key `<name>…[<n> bytes, sha256:<hex>]`. In `<name>`, U+FFFD replaces each invalid byte sequence. If a different column name is the same as this key, the module adds ` [<k>]` to the key. `<k>` is the lowest number from 1 that no other column key uses. `column_names_base64` keeps the whole column name from the database, in base64, for each changed key. Each column keeps its value. The row keeps the whole name, so it is not partial.
 - **Column names with ` [<k>]`**: the key shows a column name in the database that is the same as a key from the module. Examine the schema. This key is not sufficient to show that a person changed the database.
 - **Non-finite numbers and out-of-range dates**: a `REAL` that is NaN or infinite becomes the string `"NaN"`, `"+Inf"` or `"-Inf"`. A date outside years 0 to 9999 becomes an RFC 3339 string. `columns_values` describes each such cell with an RFC 6901 pointer into `columns`.
 - **Timestamps**: `last_modified` is Unix seconds. `event_time` is its UTC conversion, and `last_modified_raw` keeps the original value. `last_modified_time` repeats the conversion as a string when the value is an integer. The integer must fall between the first second of year 0 and the last second of year 9999.
@@ -125,10 +125,8 @@ The module has the limits below. Each limit shows in the output when it acts.
 
 | Limit | Value | Effect when reached |
 |---|---|---|
-| Rows from one database | 4096, across all tables | The module counts later rows in `rows_skipped` and does not read them. The scope is `partial`. |
-| Staged component size | 8 MiB for the database and for each sidecar | The module stops staging, and the scope is `malformed`. A computed value past 8 MiB fails its table read. |
 | Simple SQLite table name | 128 bytes | The module does not read the table. The scope outcome records that the table name is not a simple SQLite identifier, and the scope is `partial`. |
-| Retained cell, column name, table name in an error and envelope source path | 4096 bytes | The module keeps a preview with the length and a digest. A cut cell or column name sets `evidence_partial: true`. The full database path stays in `data`. |
+| Table name in an error and envelope source path | 4096 bytes | The module keeps a preview with the length. The full database path stays in `data`. |
 | Encoded record size | 920 KiB | The module does not cut the record. The output writer splits it into chunks. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
 | Listed source issues | 1,024 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
 | `dscl` run time | 5 seconds | `dscl` is a failed source, and the filesystem fallback runs. |
@@ -181,7 +179,7 @@ Host name that Kangal recorded for the run. It is the same on every record.
 
 **Source:** Directory services
 
-Scope account name for grant, row and outcome records. Empty for the system scope, an unresolved account and an unlisted home. The scope account name on the `collection_error` record of a user database. Empty for the status record and for the other `collection_error` records. Cut to 4096 bytes.
+Scope account name for grant, row and outcome records. Empty for the system scope, an unresolved account and an unlisted home. The scope account name on the `collection_error` record of a user database. Empty for the status record and for the other `collection_error` records.
 
 ### `source_path`
 
@@ -246,7 +244,7 @@ TCC rows: Every column of the row. A key is the column name. Values keep their S
 
 Meaning of the other columns: <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
 
-The module reads each cell in full before it bounds the value. A forged database can therefore use about 8 MiB per column of one row.
+The module keeps each cell whole. Kangal keeps each cell in memory while it writes the record.
 
 ### `data.columns_values`
 
@@ -290,7 +288,7 @@ TCC rows: `out of range`. Present only when the value is not null and not usable
 
 **Source:** Derived
 
-TCC rows: Column key to base64 of the column name in the database. Present only for names over 4096 bytes or not valid UTF-8. A key can have ` [<k>]` as its last part. See Data formatting.
+TCC rows: Column key to base64 of the column name in the database. Present only for names that are not valid UTF-8. A key can have ` [<k>]` as its last part. See Data formatting.
 
 ### `data.database_sha1`
 
@@ -339,12 +337,6 @@ Number of copied `shm` bytes. Included on TCC rows and scope outcomes for each s
 **Source:** Length of the staged copy
 
 Number of copied `journal` bytes. Included on TCC rows and scope outcomes for each staged file.
-
-### `data.evidence_partial`
-
-**Source:** Derived
-
-TCC rows: `true` when a cell was truncated or a column name was replaced.
 
 ### `data.file`
 
@@ -536,7 +528,7 @@ Scope outcome: The result of the scope. See the list below.
 The `scope_state` values are:
 
 - `read`: the module read every table and emitted every row.
-- `partial`: a table failed, a component changed during staging, or rows were skipped.
+- `partial`: a table failed, or a component changed during staging.
 - `absent`: no database exists.
 - `blocked`: the first `lstat` failed, or the module was denied access. This is typically a lack of Full Disk Access.
 - `malformed`: the file is present but unreadable, or every table failed. A failure to check the staging parent, or to make or check the staging directory, also gives this state. A permission error in these steps gives `blocked`. Such a failure does not show damage to the database.
@@ -560,17 +552,11 @@ Number of `tcc_grant` rows emitted. A scope outcome gives its scope count. Statu
 
 Number of `tcc_table_row` rows emitted. A scope outcome gives its scope count. Status gives the total. A failed scope gives a lower bound.
 
-### `data.rows_skipped`
-
-**Source:** Derived
-
-Rows past the 4096-row limit for one database. A scope outcome gives its scope count. Status gives the total. The module does not read these rows, and the scope is `partial`. On the status record, a value above 0 sets `partial`.
-
 ### `data.tables_read_count`
 
 **Source:** Derived
 
-Scope outcome: Tables read with no error. It includes a table with rows past the 4096-row limit.
+Scope outcome: Tables read with no error.
 
 ### `data.scope_origin`
 
@@ -624,7 +610,7 @@ Scope outcome: Present for `unlisted_home` and `unusable_uid` homes when the fol
 
 **Source:** Derived
 
-Scope outcome: Every error for the scope. Present when there is one. Examples are `table <name>: <error>` and `<n> rows past the 4096-row limit were not emitted`. Another example is `a component changed during staging, so the staged copy may be torn`.
+Scope outcome: Every error for the scope. Present when there is one. Examples are `table <name>: <error>` and `a component changed during staging, so the staged copy may be torn`.
 
 ### `data.record_kind`
 
@@ -1014,7 +1000,6 @@ The records below are anonymised live output. They come from a root run with Ful
     "evidence_kind": "tcc_scope_outcome",
     "grants_emitted": 123,
     "path": "/Users/john.doe/Library/Application Support/com.apple.TCC/TCC.db",
-    "rows_skipped": 0,
     "scope": "user",
     "scope_origin": "directory_services",
     "scope_state": "read",
@@ -1053,7 +1038,6 @@ The records below are anonymised live output. They come from a root run with Ful
     "protected_by_macos_excluded": 0,
     "record_kind": "collection_status",
     "records_emitted": 226,
-    "rows_skipped": 0,
     "scope_count": 52,
     "scopes_blocked_errors": 0,
     "scopes_integrity_refused_skipped": 0,

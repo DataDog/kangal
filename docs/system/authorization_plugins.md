@@ -4,7 +4,7 @@
 **Evidence type**: Directory enumeration + codesign + SQLite (authorization database)<br>
 **Default paths**: `/Library/Security/SecurityAgentPlugins/`, `/System/Library/CoreServices/SecurityAgentPlugins/`, `/var/db/auth.db`, `/System/Library/Security/authorization.plist`<br>
 **Source code**: `internal/modules/system/authorization_plugins.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -272,9 +272,9 @@ signature was changed after signing, or that a sealed resource is missing or
 not valid, the status is `signed-invalid`. This is a result of the check, not
 a failed check, so `signing_failed_count` does not count it. When
 `codesign` says that the bundle has no signature, the status is
-`unsigned`. Only when the Apple anchor check failed, for example on a timeout,
-on `codesign` output that was too long or on a bundle that changed during the
-check, is the status `signing-check-failed`. Then `signing_detail` has the
+`unsigned`. Only when the Apple anchor check failed, for example on a timeout
+or on a bundle that changed during the check, is the status
+`signing-check-failed`. Then `signing_detail` has the
 error and the `codesign` output that Kangal read. This failure does not set
 `evidence_partial`. See [`data.apple_signature_status`](#dataapple_signature_status-dataapple_signature_diagnostic).
 The other statuses are **embedded signature metadata, not integrity
@@ -784,25 +784,13 @@ The provider label of a failed bundle lookup.
 
 **Source:** CLI bytes
 
-Base64 prefix, up to 64 KiB.
+All the command output (stdout and stderr), base64-encoded.
 
 ### `data.raw_output.length`
 
 **Source:** CLI bytes
 
-Total observed byte count.
-
-### `data.raw_output.captured_length`
-
-**Source:** CLI bytes
-
-Stored prefix byte count.
-
-### `data.raw_output.truncated`
-
-**Source:** Collector
-
-Stored prefix is shorter than observed output.
+Byte count of the command output.
 
 ### `data.mapping_r_id`
 
@@ -881,15 +869,10 @@ increment `entries_emitted` and `entry_read_errors`; they never inflate the prov
 count or turn unknown presence into a false absence claim.
 
 Each failed CLI read (right or rule) gives one `unreadable_right` record with `right` (the label), `read_error`, and a `raw_output` map.
-The map stores a lossless base64 prefix of up to 64 KiB,
-original byte `length`, `captured_length`, and an explicit `truncated` flag.
-Empty, non-UTF-8, NUL-containing, and malformed plist output remain durable
-evidence. Command buffering is independently capped at 1 MiB while stdout
-and stderr continue to drain and their observed byte count is retained.
-Exceeding that capture bound is a read failure even when the command exits
-successfully; incomplete output is not parsed as a complete right. The
-64 KiB limit bounds the prefix stored in failure evidence. `plugin_lookup`
-records retain the original `plugin`, lookup `path`, and `lookup_error`.
+The map keeps all the command output as `base64` and its byte count as
+`length`. Kangal does not limit the output size. Empty, non-UTF-8,
+NUL-containing and malformed plist output stay in the record. `plugin_lookup`
+records keep the original `plugin`, lookup `path`, and `lookup_error`.
 
 `unreadable_mapping_row` records retain the source path
 and the underlying scan error. Both auth.db counters and these records

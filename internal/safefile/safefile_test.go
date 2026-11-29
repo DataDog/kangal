@@ -6,6 +6,7 @@
 package safefile
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"math"
@@ -76,15 +77,25 @@ func TestReadRegularSameKeepsPrefixOfLargeFile(t *testing.T) {
 	if !errors.As(err, &truncated) || string(raw) != "0123" || string(truncated.Raw) != "0123" || truncated.Size != 10 || truncated.Limit != 4 {
 		t.Fatalf("ReadRegularSame = %q, %#v, want the first 4 bytes and a TruncatedError", raw, err)
 	}
-	data := map[string]any{}
-	AddTruncatedBytes(data, "plist", truncated)
-	if data["plist_base64"] != "MDEyMw==" || data["plist_original_length"] != 4 || data["plist_file_size"] != int64(10) ||
-		data["plist_truncated"] != true || data["evidence_partial"] != true || data["skip_reason"] == nil {
-		t.Errorf("AddTruncatedBytes data = %v", data)
-	}
 	raw, _, err = ReadRegularSame(path, baseline, 10)
 	if err != nil || string(raw) != "0123456789" {
 		t.Errorf("ReadRegularSame at the limit = %q, %v, want all bytes", raw, err)
+	}
+}
+
+// ReadAllSame reads the whole file of the baseline.
+func TestReadAllSameReadsWholeFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	content := bytes.Repeat([]byte("x"), 1<<20+1)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, _, err := ReadAllSame(path, baseline); err != nil || !bytes.Equal(raw, content) {
+		t.Fatalf("ReadAllSame = %d bytes, %v, want all %d bytes", len(raw), err, len(content))
 	}
 }
 

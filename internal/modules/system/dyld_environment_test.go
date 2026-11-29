@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -569,74 +570,43 @@ func TestDyldEnvironmentAppLSEnvironmentVariable(t *testing.T) {
 	}
 }
 
-func TestDyldEnvironmentDeepAppEntrySurfaced(t *testing.T) {
+// An app bundle deeper than the old 12-level limit is checked: the app walk
+// does not follow symbolic links, so it needs no depth limit.
+func TestDyldEnvironmentDeepAppBundleChecked(t *testing.T) {
 	root, overrides := prepareDyldEnvironmentTest(t)
 	appRoot := filepath.Join(root, "apps")
 	deepDir := appRoot
-	for i := 0; i < maxDyldAppWalkDepth; i++ {
+	for range 13 {
 		deepDir = filepath.Join(deepDir, "nested")
 	}
-	if err := os.MkdirAll(deepDir, 0o755); err != nil {
-		t.Fatalf("mkdir deep app root: %v", err)
-	}
-	appEntry := filepath.Join(deepDir, "TooDeep.app")
-	if err := os.WriteFile(appEntry, []byte("not a directory"), 0o644); err != nil {
-		t.Fatalf("write deep app entry: %v", err)
-	}
+	writeDyldPlist(t, filepath.Join(deepDir, "Deep.app", "Contents", "Info.plist"), map[string]any{
+		"CFBundleIdentifier": "com.example.deep",
+		"LSEnvironment":      map[string]any{"DYLD_LIBRARY_PATH": "/tmp/lib"},
+	})
 	overrides.appRoots = []string{appRoot}
 
 	recs := collectDyldEnvironment(t, overrides)
+	if variables := dyldVariableRecords(recs); len(variables) != 1 {
+		t.Fatalf("variables = %d, want 1: %#v", len(variables), variables)
+	}
 	status := dyldStatusRecord(t, recs)
-	issues := dyldIssues(status)
-	found := false
-	for _, entry := range issues {
-		if entry["path"] == appEntry && entry["kind"] == "max_depth" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("source_issues = %#v, want a max_depth entry for %s", issues, appEntry)
-	}
-	// A limit leaves the entry out: no collection_error (U5).
-	if errs := dyldErrorRecords(recs); len(errs) != 0 {
-		t.Fatalf("collection_error records = %#v, want none", errs)
-	}
-	if status.Data["app_depth_limit_skipped"] != 1 || status.Data["partial"] != true {
-		t.Fatalf("app_depth_limit_skipped/partial = %v/%v, want 1 and true", status.Data["app_depth_limit_skipped"], status.Data["partial"])
-	}
-	// The skipped entry has its own item record (R11).
-	skipped := dyldRecordData(recs, dyldRecordKindSkipped)
-	if len(skipped) != 1 || skipped[0]["path"] != appEntry || skipped[0]["evidence_partial"] != true || skipped[0]["source_type"] != dyldSourceAppLSEnvironment ||
-		!strings.Contains(fmt.Sprint(skipped[0]["skip_reason"]), "max app walk depth") {
-		t.Fatalf("skipped_path records = %#v, want one for %s with skip_reason and evidence_partial", skipped, appEntry)
+	if _, ok := status.Data["app_depth_limit_skipped"]; ok || status.Data["partial"] != false {
+		t.Fatalf("status = %#v, want no depth counter and partial false", status.Data)
 	}
 }
 
-// findDyldSkipped returns the skipped_path record for path.
-func findDyldSkipped(t *testing.T, recs []types.Record, path string) types.Record {
-	t.Helper()
-	for _, rec := range recs {
-		if rec.Data["record_kind"] == dyldRecordKindSkipped && rec.Data["path"] == path {
-			return rec
-		}
-	}
-	t.Fatalf("no skipped_path record for %s in %#v", path, recs)
-	return types.Record{}
-}
-
-// A truncated shell startup file and a shell directory below the nested
-// depth limit each have a skipped_path item record that keeps the shell
-// labels and the account (R11).
-func TestDyldEnvironmentShellSkippedPathsHaveRecords(t *testing.T) {
+// A large shell startup file and a deep shell directory are read whole: a
+// DYLD assignment at their end is found, and the run is not partial.
+func TestDyldEnvironmentShellLargeAndDeepFilesChecked(t *testing.T) {
 	_, overrides := prepareDyldEnvironmentTest(t)
 	home := t.TempDir()
 	zshrc := filepath.Join(home, ".zshrc")
-	writeShellFile(t, zshrc, bytes.Repeat([]byte("A"), maxShellStartupFileBytes+1))
+	writeShellFile(t, zshrc, append(bytes.Repeat([]byte("# pad\n"), (640<<10)/6+1), "export DYLD_INSERT_LIBRARIES=/large\n"...))
 	deep := filepath.Join(home, userFishConfDir)
-	for range maxShellStartupWalkDepth + 1 {
+	for range 17 {
 		deep = filepath.Join(deep, "d")
 	}
-	writeShellFile(t, filepath.Join(deep, "deep.fish"), []byte("set -x DYLD_INSERT_LIBRARIES /x\n"))
+	writeShellFile(t, filepath.Join(deep, "deep.fish"), []byte("export DYLD_INSERT_LIBRARIES=/deep\n"))
 	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
 		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
 	}
@@ -644,22 +614,21 @@ func TestDyldEnvironmentShellSkippedPathsHaveRecords(t *testing.T) {
 	if err := statustest.Validate(recs); err != nil {
 		t.Fatalf("status record: %v", err)
 	}
-	truncated := findDyldSkipped(t, recs, zshrc)
-	if truncated.Username != "alice" || truncated.Data["evidence_partial"] != true || truncated.Data["content_truncated"] != true ||
-		truncated.Data["shell_scope"] != "user" || truncated.Data["shell_family"] != "zsh" || truncated.Data["home_user"] != "alice" ||
-		!strings.Contains(fmt.Sprint(truncated.Data["skip_reason"]), "truncated") {
-		t.Errorf("truncated file record = %s %#v, want the shell labels, skip_reason and evidence_partial", truncated.Username, truncated.Data)
+	values := map[string]bool{}
+	for _, rec := range dyldVariableRecords(recs) {
+		values[fmt.Sprint(rec.Data["value"])] = true
 	}
-	dir := findDyldSkipped(t, recs, deep)
-	if dir.Data["evidence_partial"] != true || !strings.Contains(fmt.Sprint(dir.Data["skip_reason"]), "max recursion depth") {
-		t.Errorf("depth-limited dir record = %#v, want skip_reason and evidence_partial", dir.Data)
+	if !values["/large"] || !values["/deep"] {
+		t.Errorf("DYLD values = %v, want /large and /deep", values)
 	}
 	status := dyldStatusRecord(t, recs)
-	if status.Data["shell_truncated_files_skipped"] != 1 || status.Data["shell_limit_skipped"] != 1 || status.Data["partial"] != true {
-		t.Errorf("status = %#v, want shell_truncated_files_skipped 1, shell_limit_skipped 1 and partial", status.Data)
+	for _, key := range []string{"shell_truncated_files_skipped", "shell_limit_skipped"} {
+		if _, ok := status.Data[key]; ok {
+			t.Errorf("status has %s", key)
+		}
 	}
-	if errs := dyldErrorRecords(recs); len(errs) != 0 {
-		t.Errorf("collection_error records = %#v, want none", errs)
+	if status.Data["partial"] != false {
+		t.Errorf("partial = %v, want false", status.Data["partial"])
 	}
 }
 
@@ -1306,7 +1275,7 @@ func dyldLossyIssues(status types.Record) []map[string]any {
 	return out
 }
 
-// dyldIssues returns the source_issues sample of a status record.
+// dyldIssues returns the source_issues of a status record.
 func dyldIssues(status types.Record) []map[string]any {
 	issues, _ := status.Data["source_issues"].([]map[string]any)
 	return issues
@@ -1521,12 +1490,11 @@ func TestDyldEnvironmentSurfacesHomeDiscovery(t *testing.T) {
 	})
 }
 
-// A capped dylib enrichment is not partial (R20): it is a neutral count. A
-// nested shell scan that truncated a file sets partial (OUT-4, D4).
-func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
-	t.Run("dylib enrichment cap", func(t *testing.T) {
+// Every inserted dylib is enriched, also more than the old limit of 32.
+func TestDyldEnvironmentPartialFromNestedShellScan(t *testing.T) {
+	t.Run("every inserted dylib enriched", func(t *testing.T) {
 		root, overrides := prepareDyldEnvironmentTest(t)
-		paths := make([]string, maxDyldDylibEnrichments+1)
+		paths := make([]string, 33)
 		for i := range paths {
 			paths[i] = filepath.Join(root, fmt.Sprintf("missing%d.dylib", i))
 		}
@@ -1539,38 +1507,18 @@ func TestDyldEnvironmentPartialFromCapsAndNestedShellScan(t *testing.T) {
 		overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "current_bootstrap"}}
 		recs := collectDyldEnvironment(t, overrides)
 		status := dyldStatusRecord(t, recs)
-		if status.Data["dylib_enrichments_capped_count"] != 1 || len(dyldLossyIssues(status)) != 0 || status.Data["partial"] != false {
-			t.Errorf("dylib_enrichments_capped_count/source_issues/partial = %v/%v/%v, want 1, none and partial false",
-				status.Data["dylib_enrichments_capped_count"], status.Data["source_issues"], status.Data["partial"])
-		}
-		if _, ok := status.Data["dylib_enrichments_skipped"]; ok {
-			t.Errorf("status has dylib_enrichments_skipped: %#v", status.Data)
+		if _, ok := status.Data["dylib_enrichments_capped_count"]; ok || status.Data["dylibs_enriched_count"] != len(paths) {
+			t.Errorf("status = %#v, want dylibs_enriched_count %d and no capped count", status.Data, len(paths))
 		}
 		variables := dyldVariableRecords(recs)
 		if len(variables) != 1 {
 			t.Fatalf("variables = %d, want 1", len(variables))
 		}
-		if _, ok := variables[0].Data["evidence_partial"]; ok || variables[0].Data["dylib_enrichment_truncated"] != true {
-			t.Errorf("variable record = %#v, want dylib_enrichment_truncated and no evidence_partial", variables[0].Data)
+		if _, ok := variables[0].Data["dylib_enrichment_truncated"]; ok {
+			t.Errorf("variable record = %#v, want no dylib_enrichment_truncated", variables[0].Data)
 		}
-		if got := len(mapSliceData(t, variables[0], "dylibs")); got != maxDyldDylibEnrichments {
-			t.Errorf("dylibs = %d, want the cap %d", got, maxDyldDylibEnrichments)
-		}
-	})
-	t.Run("nested shell scan truncates a file", func(t *testing.T) {
-		_, overrides := prepareDyldEnvironmentTest(t)
-		overrides.shellStartupTargets = nil
-		overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "current_bootstrap"}}
-		home := t.TempDir()
-		writeShellFile(t, filepath.Join(home, ".zshenv"), bytes.Repeat([]byte("A"), maxShellStartupFileBytes+1))
-		setHomeDiscoveryFixture(t, []userHome{{Home: home, UID: 501, Username: "alice"}}, nil, nil)
-		status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
-		shell, ok := status.Data["shell_startup_status"].(map[string]any)
-		if !ok || shell["truncated_files_skipped"] != 1 || shell["partial"] != true {
-			t.Fatalf("shell_startup_status = %v, want one truncated file and partial true", status.Data["shell_startup_status"])
-		}
-		if status.Data["partial"] != true {
-			t.Errorf("partial = %v, want true", status.Data["partial"])
+		if got := len(mapSliceData(t, variables[0], "dylibs")); got != len(paths) {
+			t.Errorf("dylibs = %d, want %d", got, len(paths))
 		}
 	})
 	// dyld records the shell failures it sees as its own issues; the nested
@@ -1668,8 +1616,10 @@ func TestDyldEnvironmentForwardsShellStartupErrors(t *testing.T) {
 	_, overrides := prepareDyldEnvironmentTest(t)
 	home := t.TempDir()
 	zshenv := filepath.Join(home, ".zshenv")
-	// An oversized .zshenv fails the ZDOTDIR lookup and is truncated.
-	writeShellFile(t, zshenv, bytes.Repeat([]byte("A"), maxZDotDirResolveBytes+maxShellStartupFileBytes+1))
+	// A .zshenv that links to a device fails the ZDOTDIR lookup.
+	if err := os.Symlink("/dev/null", zshenv); err != nil {
+		t.Fatal(err)
+	}
 	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
 		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "alice"}}}
 	}
@@ -1699,7 +1649,7 @@ func TestDyldEnvironmentForwardsShellStartupErrors(t *testing.T) {
 	for _, issue := range dyldIssues(status) {
 		kinds[issue["kind"].(string)] = true
 	}
-	for _, kind := range []string{"file_truncated", "shell_startup_partial"} {
+	for _, kind := range []string{"shell_startup_partial"} {
 		if !kinds[kind] {
 			t.Errorf("source_issues = %v, want a %s entry", status.Data["source_issues"], kind)
 		}
@@ -1709,14 +1659,15 @@ func TestDyldEnvironmentForwardsShellStartupErrors(t *testing.T) {
 	}
 }
 
-func TestDyldEnvironmentShellReferenceDepthStatus(t *testing.T) {
+// A source chain longer than the old 8-level limit is followed to its end.
+func TestDyldEnvironmentShellReferenceChainFollowed(t *testing.T) {
 	root, overrides := prepareDyldEnvironmentTest(t)
 	home, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, ".bashrc")
-	for i := 0; i <= maxShellStartupRefDepth; i++ {
+	for i := range 9 {
 		next := filepath.Join(home, fmt.Sprintf("depth%d", i+1))
 		writeShellFile(t, path, []byte("source "+next+"\n"))
 		path = next
@@ -1725,12 +1676,16 @@ func TestDyldEnvironmentShellReferenceDepthStatus(t *testing.T) {
 	overrides.shellStartupTargets = func(context.Context) shellStartupTargets {
 		return shellStartupTargets{Homes: []shellHome{{Home: home, Username: "fixture"}}}
 	}
-	status := dyldStatusRecord(t, collectDyldEnvironment(t, overrides))
-	shell, ok := status.Data["shell_startup_status"].(map[string]any)
-	if !ok || shell["references_skipped"] != 1 || shell["partial"] != true || status.Data["partial"] != true {
-		t.Errorf("status = %#v, want one skipped reference and both partial flags true", status.Data)
+	recs := collectDyldEnvironment(t, overrides)
+	if variables := dyldVariableRecords(recs); len(variables) != 1 || variables[0].SourcePath != path {
+		t.Fatalf("variables = %#v, want one from %s", variables, path)
 	}
-	if errs := dyldErrorRecords(collectDyldEnvironment(t, overrides)); len(errs) != 0 {
+	status := dyldStatusRecord(t, recs)
+	shell, ok := status.Data["shell_startup_status"].(map[string]any)
+	if !ok || shell["partial"] != false || status.Data["partial"] != false {
+		t.Errorf("status = %#v, want both partial flags false", status.Data)
+	}
+	if errs := dyldErrorRecords(recs); len(errs) != 0 {
 		t.Errorf("collection_error records = %#v, want none", errs)
 	}
 }
@@ -1848,5 +1803,102 @@ func TestDyldEnvironmentLaunchctlKeepsScopeOrderWithWorkers(t *testing.T) {
 	work.assertOrder(t, users, want)
 	if got := intData(t, dyldStatusRecord(t, recs), "launchctl_scopes_checked_count"); got != 8 {
 		t.Errorf("launchctl_scopes_checked = %d, want 8", got)
+	}
+}
+
+// A nested shell startup record whose read failed after some bytes is a
+// failed source: one collection_error, and the file is not counted as
+// checked, although the record keeps the prefix in content_base64.
+func TestDyldEnvironmentPartialShellReadIsFailure(t *testing.T) {
+	var recs []types.Record
+	w := &dyldEnvironmentWalk{
+		stats: &dyldEnvironmentStats{},
+		st: collection.NewStatus(collection.StatusEnvelope{Module: dyldEnvironmentModuleName}, func(r types.Record) error {
+			recs = append(recs, r)
+			return nil
+		}),
+	}
+	r := types.Record{SourcePath: "/Users/alice/.zshrc", Username: "alice", Data: map[string]any{
+		"record_kind": shellStartupKindFile, "source_type": "user_startup_file", "scope": "user",
+		"read_error": "read /Users/alice/.zshrc: input/output error", "evidence_partial": true,
+		"content_base64": base64.StdEncoding.EncodeToString([]byte("export DYLD_INSERT_LIBRARIES=/x\n")), "content_truncated": true,
+	}}
+	if err := w.inspectShellRecord(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	if errs := dyldErrorRecords(recs); len(errs) != 1 || errs[0].Data["source"] != r.SourcePath {
+		t.Fatalf("records = %#v, want one collection_error for %s", recs, r.SourcePath)
+	}
+	if w.stats.shellFilesChecked != 0 || len(dyldVariableRecords(recs)) != 0 {
+		t.Errorf("shell files checked = %d, variables = %d, want 0 and 0", w.stats.shellFilesChecked, len(dyldVariableRecords(recs)))
+	}
+}
+
+// A launchd EnvironmentVariables block with NaN and infinite reals still
+// encodes: the reals become their text in environment_variables.
+func TestDyldEnvironmentNaNEnvironmentEncodes(t *testing.T) {
+	root, overrides := prepareDyldEnvironmentTest(t)
+	plistPath := filepath.Join(root, "com.example.nan.plist")
+	content := `<?xml version="1.0"?><plist version="1.0"><dict><key>Label</key><string>com.example.nan</string>` +
+		`<key>EnvironmentVariables</key><dict><key>DYLD_INSERT_LIBRARIES</key><string>/tmp/x.dylib</string>` +
+		`<key>WEIGHT</key><real>nan</real><key>DYLD_PRINT_LIBRARIES</key><real>inf</real></dict></dict></plist>`
+	if err := os.WriteFile(plistPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overrides.launchdPlists = []string{plistPath}
+	overrides.launchctlScopes = []dyldLaunchctlScope{{Name: "current_bootstrap"}}
+	recs := collectDyldEnvironment(t, overrides)
+	variables := dyldVariableRecords(recs)
+	if len(variables) != 2 {
+		t.Fatalf("variables = %d, want 2", len(variables))
+	}
+	for _, rec := range recs {
+		if _, err := rec.JSONLine(); err != nil {
+			t.Fatalf("record %v does not encode: %v", rec.Data["record_kind"], err)
+		}
+	}
+	env, _ := variables[0].Data["environment_variables"].(map[string]any)
+	if env["WEIGHT"] != "NaN" {
+		t.Errorf("environment_variables = %v, want WEIGHT as NaN text", env)
+	}
+}
+
+// An empty plist decodes as an empty dictionary: no plist_error record, and
+// the status is not partial. No evidence is lost.
+func TestDyldEnvironmentEmptyPlistNotPartial(t *testing.T) {
+	root, overrides := prepareDyldEnvironmentTest(t)
+	plistPath := filepath.Join(root, "empty.plist")
+	if err := os.WriteFile(plistPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	overrides.launchdPlists = []string{plistPath}
+
+	recs := collectDyldEnvironment(t, overrides)
+	status := dyldStatusRecord(t, recs)
+	if status.Data["plist_unparsed_count"] != 0 || status.Data["plist_read_errors"] != 0 || status.Data["partial"] != false {
+		t.Fatalf("status = %v, want no unparsed or failed plist and partial false", status.Data)
+	}
+	if fileErrors := dyldRecordData(recs, "plist_error"); len(fileErrors) != 0 {
+		t.Fatalf("plist_error records = %v, want none", fileErrors)
+	}
+}
+
+// A GUI scope runs launchctl asuser with the absolute launchctl path, so PATH
+// does not choose the inner tool.
+func TestResolveLaunchctlEnvironmentVariableAsUserUsesAbsolutePath(t *testing.T) {
+	oldCommand := launchctlCommand
+	t.Cleanup(func() { launchctlCommand = oldCommand })
+	var got []string
+	launchctlCommand = func(ctx context.Context, args ...string) *exec.Cmd {
+		got = args
+		return exec.CommandContext(ctx, "/usr/bin/true")
+	}
+
+	if _, err := resolveLaunchctlEnvironmentVariable(t.Context(), dyldLaunchctlScope{Name: "gui/501", UID: 501}, "DYLD_INSERT_LIBRARIES"); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	want := []string{"asuser", "501", "/bin/launchctl", "getenv", "DYLD_INSERT_LIBRARIES"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("launchctl args = %q, want %q", got, want)
 	}
 }

@@ -4,7 +4,7 @@
 **Evidence type**: System extensions database (`db.plist`) + staged bundles + codesign/notarization<br>
 **Default paths**: `/Library/SystemExtensions/db.plist` and staged bundles under `/Library/SystemExtensions/<uniqueID>/<identifier>.systemextension`<br>
 **Source code**: `internal/modules/system/system_extensions.go`<br>
-**Last updated**: 2026-11-24
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -55,7 +55,7 @@ This module adds:
 
 ## Data formatting
 
-- **Plist:** decoded with `howett.net/plist` into maps and arrays, then normalized to a JSON-safe form. `[]byte` blobs (e.g. `additionalLaunchdPlistEntries`) become a `{sha1, hex, base64, length}` map; `time.Time` values become RFC3339Nano UTC strings. Maps and slices are walked in full.
+- **Plist:** decoded with `howett.net/plist` into maps and arrays, then normalized to a JSON-safe form. `[]byte` blobs (e.g. `additionalLaunchdPlistEntries`) become a `{sha1, hex, base64, length}` map; `time.Time` values become RFC3339Nano UTC strings. A NaN or infinite real becomes its text, for example `NaN` or `+Inf`. Maps and slices are walked in full.
 - **Signing:** `binary.signing` exposes `signed`, `authorities`, `identifier`, `team_id`, and `source`. `binary.notarization` exposes `assessment_status`, `assessment_target`, `source`, `error`, and `notarized` only for a determinate assessment.
 - **Categories:** the raw Apple category strings are kept in `categories`; `extension_types` holds the friendly suffixes (e.g. `network_extension`) with the `com.apple.system_extension.` prefix stripped.
 - **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Kangal writes a derived field only when the state determines it (the sparse-record convention). For a state with no enabled or disabled disposition, such as a terminated extension, Kangal does not write `enabled`. Kangal writes `pending` only when it is true.

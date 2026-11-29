@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strings"
@@ -47,19 +48,6 @@ func TestPluginAccountHomesMalformedEvidence(t *testing.T) {
 		if len(homes) != 0 || len(issues) != 1 || issues[0].Error == "" {
 			t.Errorf("parseAccountHomes(%q): homes = %d, want 0; issues = %+v, want one non-empty issue", raw, len(homes), issues)
 		}
-	}
-}
-
-func TestPluginHomeDiscoveryOutputBound(t *testing.T) {
-	buffer := &pluginHomeOutput{}
-	if _, err := buffer.Write([]byte(strings.Repeat("x", 8<<20))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := buffer.Write([]byte("extra")); err == nil {
-		t.Error("Write past the 8 MiB cap returned nil, want error")
-	}
-	if buffer.Len() != 8<<20 {
-		t.Errorf("buffer.Len() = %d, want %d", buffer.Len(), 8<<20)
 	}
 }
 
@@ -125,6 +113,39 @@ func TestPluginHomesUsersDescriptorFailuresHaveStage(t *testing.T) {
 			if !found {
 				t.Fatalf("issues = %#v, want a /Users issue with the injected failure", issues)
 			}
+		})
+	}
+}
+
+// A failed dscl keeps all of its stderr in the directory_service issue:
+// quoted text, or base64 when it is not valid UTF-8.
+func TestDiscoverPluginHomesKeepsDsclStderr(t *testing.T) {
+	oldCommand := homeDiscoveryCommand
+	t.Cleanup(func() { homeDiscoveryCommand = oldCommand })
+	for name, tc := range map[string]struct{ stderr, want string }{
+		"text":      {stderr: "DS Error: -14136 (eDSRecordNotFound)\n", want: `discover account homes: exit status 23; stderr: "DS Error: -14136 (eDSRecordNotFound)"`},
+		"long":      {stderr: strings.Repeat("E", 100000), want: `discover account homes: exit status 23; stderr: "` + strings.Repeat("E", 100000) + `"`},
+		"non-UTF-8": {stderr: "DS\xff\xfe", want: "discover account homes: exit status 23; stderr_base64: RFP//g=="},
+		"no stderr": {want: "discover account homes: exit status 23"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			homeDiscoveryCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				if name != "/usr/bin/dscl" || !slices.Equal(args, pluginAccountQuery) {
+					t.Fatalf("unexpected command %q %v", name, args)
+				}
+				// Only fixture bytes go to the shell, as a positional argument.
+				return exec.CommandContext(ctx, "/bin/sh", "-c", `printf '%s' "$1" >&2; exit 23`, "dscl-fixture", tc.stderr)
+			}
+			_, issues := discoverPluginHomes(t.Context())
+			for _, issue := range issues {
+				if issue.Path == "directory_service" {
+					if issue.Error != tc.want || issue.Stage != "run" {
+						t.Fatalf("issue = %q (stage %q), want %q (stage run)", issue.Error, issue.Stage, tc.want)
+					}
+					return
+				}
+			}
+			t.Fatalf("issues = %#v, want a directory_service issue", issues)
 		})
 	}
 }

@@ -129,7 +129,7 @@ func TestAuthPlugins_AbsenceRequiresCompleteEnumeration(t *testing.T) {
 	}
 }
 
-func TestAuthPlugins_CLIFailureRetainsBoundedRawOutput(t *testing.T) {
+func TestAuthPlugins_CLIFailureRetainsWholeRawOutput(t *testing.T) {
 	cases := []struct {
 		name        string
 		out         []byte
@@ -139,8 +139,7 @@ func TestAuthPlugins_CLIFailureRetainsBoundedRawOutput(t *testing.T) {
 		{name: "truncated plist", out: []byte("<plist><dict><key>mechanisms</key><array><string>EvilAuth:login")},
 		{name: "command failed with evidence", out: []byte("recoverable command output"), failCommand: true},
 		{name: "invalid UTF8 and NUL", out: []byte{'x', 0xff, 0, 'y'}},
-		{name: "exact limit", out: bytes.Repeat([]byte("x"), 64*1024)},
-		{name: "over limit", out: bytes.Repeat([]byte("x"), 64*1024+17)},
+		{name: "large", out: bytes.Repeat([]byte("x"), 3*1024*1024+17)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,7 +169,7 @@ func TestAuthPlugins_CLIFailureRetainsBoundedRawOutput(t *testing.T) {
 			}
 			raw, ok := failures[0].Data["raw_output"].(map[string]any)
 			if !ok {
-				t.Fatalf("raw_output = %v, want bounded lossless bytes", failures[0].Data["raw_output"])
+				t.Fatalf("raw_output = %v, want lossless bytes", failures[0].Data["raw_output"])
 			}
 			encoded, ok := raw["base64"].(string)
 			if !ok {
@@ -180,9 +179,8 @@ func TestAuthPlugins_CLIFailureRetainsBoundedRawOutput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantCaptured := min(len(tc.out), 64*1024)
-			if !bytes.Equal(decoded, tc.out[:wantCaptured]) || raw["length"] != len(tc.out) || raw["captured_length"] != wantCaptured || raw["truncated"] != (len(tc.out) > wantCaptured) {
-				t.Errorf("raw output metadata/prefix mismatch: length=%v captured=%v truncated=%v", raw["length"], raw["captured_length"], raw["truncated"])
+			if !bytes.Equal(decoded, tc.out) || raw["length"] != len(tc.out) || len(raw) != 2 {
+				t.Errorf("raw output = %d decoded bytes, length %v, keys %d; want all %d bytes with base64 and length only", len(decoded), raw["length"], len(raw), len(tc.out))
 			}
 			if _, err := json.Marshal(failures[0]); err != nil {
 				t.Errorf("unreadable_right with arbitrary raw bytes must encode as JSON: %v", err)

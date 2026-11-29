@@ -7,8 +7,6 @@ package system
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -27,10 +25,10 @@ import (
 	"howett.net/plist"
 )
 
-func TestPreferencePaneLargeEvidenceUsesBoundedChunks(t *testing.T) {
+func TestPreferencePaneLargeEvidenceEmittedWhole(t *testing.T) {
 	root := prefTestRoot(t)
 	values := prefTestValues()
-	values["large_unknown"] = strings.Repeat("preserved", pluginRecordLimit/4)
+	values["large_unknown"] = strings.Repeat("preserved", 1<<20)
 	prefTestBundle(t, root, "Large.prefPane", values, plist.BinaryFormat)
 	m := preferencePanesModule{roots: func(context.Context) ([]preferencePaneRoot, []pluginDiscoveryIssue) {
 		return []preferencePaneRoot{{Path: root, Scope: "builtin"}}, nil
@@ -39,32 +37,24 @@ func TestPreferencePaneLargeEvidenceUsesBoundedChunks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var raw []byte
-	chunks := 0
+	bundles := 0
 	for _, record := range records {
-		line, err := record.JSONLine()
-		if err != nil || len(line) > pluginRecordLimit {
-			t.Errorf("record %v: encoded = %d bytes, want ≤ %d; encode err = %v", record.Data["record_kind"], len(line), pluginRecordLimit, err)
-		}
-		if record.Data["record_kind"] == "evidence_chunk" {
-			part, err := base64.StdEncoding.DecodeString(record.Data["data_base64"].(string))
-			if err != nil {
-				t.Errorf("evidence chunk %v: decode data_base64: %v", record.Data["chunk_index"], err)
+		switch record.Data["record_kind"] {
+		case "evidence_chunk", "evidence_manifest":
+			t.Errorf("module wrote a %v record; the output writer splits large records", record.Data["record_kind"])
+		case "bundle":
+			bundles++
+			if got, want := record.Data["info_plist"].(map[string]any)["large_unknown"], values["large_unknown"]; got != want {
+				t.Errorf("info_plist.large_unknown = %T, want the whole %d-byte fixture value", got, len(want.(string)))
 			}
-			raw = append(raw, part...)
-			chunks++
 		}
-	}
-	var reconstructed map[string]any
-	if err := json.Unmarshal(raw, &reconstructed); err != nil {
-		t.Fatalf("reconstruct chunked Info.plist data: %v", err)
-	}
-	if got, want := reconstructed["info_plist"].(map[string]any)["large_unknown"], values["large_unknown"]; got != want {
-		t.Fatalf("info_plist.large_unknown = %T, want the %d-byte fixture value", got, len(want.(string)))
 	}
 	status := prefTestStatus(t, records)
-	if chunks < 2 || status["chunks_emitted"] != chunks || status["bundles_emitted"] != 1 {
-		t.Errorf("chunks = %d, want ≥ 2; chunks_emitted = %v, want %d; bundles_emitted = %v, want 1", chunks, status["chunks_emitted"], chunks, status["bundles_emitted"])
+	if bundles != 1 || status["bundles_emitted"] != 1 {
+		t.Errorf("bundle records = %d, bundles_emitted = %v, want 1", bundles, status["bundles_emitted"])
+	}
+	if _, ok := status["chunks_emitted"]; ok {
+		t.Errorf("status has chunks_emitted = %v, want no chunk counter", status["chunks_emitted"])
 	}
 }
 
@@ -418,9 +408,9 @@ func TestPreferencePanesBoundaryAndDiscoveryEvidence(t *testing.T) {
 	if !failures[link] || !failures["directory_service"] || len(failures) != 2 {
 		t.Errorf("collection_error sources = %v, want %q and directory_service", failures, link)
 	}
-	sample, _ := status["source_issues"].([]map[string]any)
+	issues, _ := status["source_issues"].([]map[string]any)
 	perAccount := 0
-	for _, issue := range sample {
+	for _, issue := range issues {
 		if issue["kind"] == "home_discovery" {
 			perAccount++
 			if issue["path"] != "/Users/fixture" {
@@ -787,7 +777,7 @@ func TestPreferencePanesDisappearingRootLinkRetainsEvidence(t *testing.T) {
 func TestStatusContractPreferencePanes(t *testing.T) {
 	m := prefRoots()
 	status := statustest.Completed(t, "preference_panes", m, prefTestRun(t, m, &prefTestSHA{}, &prefTestSign{}))
-	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted"} {
+	for _, key := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "matched_entries_count", "bundles_emitted", "evidence_partial_emitted", "source_read_errors", "home_discovery_errors"} {
 		if status.Data[key] != 0 {
 			t.Errorf("collection_status.%s = %v, want 0", key, status.Data[key])
 		}

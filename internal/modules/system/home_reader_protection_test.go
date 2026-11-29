@@ -154,7 +154,7 @@ func TestLoginHooksExcludesProtectedPreferencePlist(t *testing.T) {
 					}
 				case "read":
 					readError = "read: preference plist read failed: open " + path + " (O_NOFOLLOW): operation not permitted"
-					loginHooksReadFile = func(p string, _ os.FileInfo, _ int) ([]byte, []string, error) {
+					loginHooksReadFile = func(p string, _ os.FileInfo) ([]byte, []string, error) {
 						return nil, nil, fmt.Errorf("open %s (O_NOFOLLOW): %w", p, syscall.EPERM)
 					}
 				}
@@ -324,7 +324,7 @@ func setShellStartupProtection(t *testing.T, tc protectedFixture, home string, h
 		if path == filepath.Join(home, ".zshenv") {
 			return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EPERM}
 		}
-		return readShellFileBestEffort(path)
+		return readRegularFile(path)
 	}
 	shellStartupEntryFlags = flags
 	shellStartupRootWithFullDiskAccess = func() bool { return tc.rootFDA }

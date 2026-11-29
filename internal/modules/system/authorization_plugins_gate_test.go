@@ -6,7 +6,6 @@
 package system
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,9 +27,9 @@ func TestAuthPlugins_OperationalJoinsFailSigning(t *testing.T) {
 	}{
 		{"plain verdict", verdict, true},
 		{"wrapped verdict", fmt.Errorf("assessment: %w", verdict), true},
-		{"output truncated", errors.Join(verdict, errors.New("output truncated")), false},
+		{"verdict with timeout", errors.Join(verdict, errors.New("signal: killed")), false},
 		{"descriptor close", errors.Join(verdict, errors.New("close directory: I/O error")), false},
-		{"wrapped join", fmt.Errorf("assessment: %w", errors.Join(verdict, errors.New("output truncated"))), false},
+		{"wrapped join", fmt.Errorf("assessment: %w", errors.Join(verdict, errors.New("signal: killed"))), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := classifyUnsigned("/fixture/Test.bundle", tc.err); got != tc.want {
@@ -99,10 +98,11 @@ func TestAuthPlugins_CallbackFailureStopsStream(t *testing.T) {
 	}
 }
 
-func TestAuthPlugins_CaptureOverflowIsFailure(t *testing.T) {
+func TestAuthPlugins_LargeCommandOutputParsesWhole(t *testing.T) {
 	useFixtureDirs(t)
 	usePolicyPlist(t, `<plist version="1.0"><dict><key>rights</key><dict><key>fixture.right</key><dict><key>class</key><string>evaluate-mechanisms</string></dict></dict></dict></plist>`)
-	out := bytes.Repeat([]byte("x"), 3*1024*1024)
+	padding := strings.Repeat("x", 3*1024*1024)
+	out := []byte(`<plist version="1.0"><dict><key>comment</key><string>` + padding + `</string><key>mechanisms</key><array><string>EvilAuth:login</string></array></dict></plist>`)
 	path := filepath.Join(t.TempDir(), "output")
 	if err := os.WriteFile(path, out, 0o600); err != nil {
 		t.Fatal(err)
@@ -110,26 +110,11 @@ func TestAuthPlugins_CaptureOverflowIsFailure(t *testing.T) {
 	old := securityCommand
 	securityCommand = func(ctx context.Context, _ ...string) *exec.Cmd { return exec.CommandContext(ctx, "/bin/cat", path) }
 	t.Cleanup(func() { securityCommand = old })
-	_, _, failures, _ := refsFromCLI(t.Context())
-	if len(failures) != 1 || !strings.Contains(failures[0].errMsg, "capture limit") {
-		t.Fatalf("successful oversized command was not rejected by capture bound: %v", failures)
+	refs, checked, failures, err := refsFromCLI(t.Context())
+	if err != nil || len(failures) != 0 || len(checked) != 1 {
+		t.Fatalf("refsFromCLI: err=%v failures=%d checked=%v, want the large output read whole", err, len(failures), checked)
 	}
-	if failures[0].rawOutput["length"] != len(out) || failures[0].rawOutput["captured_length"] != 64*1024 || failures[0].rawOutput["truncated"] != true {
-		t.Errorf("observed output lengths lost: %v", failures[0].rawOutput)
-	}
-}
-
-func TestAuthPlugins_CaptureStorageBound(t *testing.T) {
-	capture := &authCapture{}
-	chunk := bytes.Repeat([]byte("x"), 3*1024*1024)
-	for range 2 {
-		n, err := capture.Write(chunk)
-		if n != len(chunk) || err != nil {
-			t.Fatalf("Write = %d/%v", n, err)
-		}
-	}
-	out, total := capture.snapshot()
-	if len(out) != authCaptureLimit || total != 2*len(chunk) {
-		t.Errorf("prefix=%d total=%d", len(out), total)
+	if len(refs) != 1 || refs[0].plugin != "EvilAuth" {
+		t.Errorf("refs = %+v, want the EvilAuth mechanism after the padding", refs)
 	}
 }

@@ -7,7 +7,6 @@ package system
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,7 +17,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rs/zerolog/log"
 
@@ -30,36 +28,6 @@ import (
 const (
 	shellStartupModuleName = "shell_startup_files"
 	shellStartupCategory   = "system"
-
-	// maxShellStartupFileBytes caps how much of a startup file's content we
-	// capture; larger files are captured up to the cap and flagged
-	// content_truncated so evidence is never silently lost. Sized at 640 KiB so
-	// a record stays under Datadog's ~1 MiB per-log limit even for binary
-	// content, which is emitted as base64 (×4/3 → ~853 KiB) plus the JSON
-	// envelope. Shell startup files are kilobytes in practice; this all but
-	// eliminates truncation while remaining ingest-safe.
-	maxShellStartupFileBytes = 640 * 1024
-
-	// maxShellStartupWalkDepth bounds recursion under the system startup
-	// directories (/etc/profile.d, /etc/paths.d), which are flat in practice;
-	// the bound defends against deep or symlink-looping layouts.
-	maxShellStartupWalkDepth = 16
-
-	// maxShellStartupRefDepth bounds how deep source/. directive following
-	// recurses (file A sources B sources C …). Real startup chains are shallow.
-	maxShellStartupRefDepth = 8
-
-	// maxShellStartupRefFiles caps the number of source-followed targets
-	// *dequeued* per run (the lstat/read work), a backstop against a pathological
-	// web of source directives. Combined with enqueue-time dedup, this hard-bounds
-	// the work the follower performs regardless of how many references exist.
-	maxShellStartupRefFiles = 512
-
-	// maxZDotDirResolveBytes bounds the best-effort read used only to find a
-	// ZDOTDIR= assignment. Larger than the content cap so a payload padded past
-	// 64 KiB cannot hide the assignment (and thus relocate where we look for the
-	// zsh dotfiles); these bytes are never stored in a record.
-	maxZDotDirResolveBytes = 512 * 1024
 )
 
 type shellStartupSourceType string
@@ -264,7 +232,6 @@ type shellStartupStats struct {
 	referencedFiles      int
 	referencedMissing    int
 	unresolvedReferences int
-	referencesSkipped    int
 	dirsScanned          int
 	dirsAbsent           int
 	subdirsRecursed      int
@@ -273,16 +240,11 @@ type shellStartupStats struct {
 	symlinks             int
 	symlinkDirsFollowed  int
 	nonRegularFiles      int
-	truncatedFiles       int
 	readlinkErrors       int
-	depthSkipped         int
 	errorRecords         int
-	refCapReached        bool
 }
 
-// addTo writes the counters to the status. A read error, a truncated file,
-// a skipped reference and a directory below the depth limit set partial
-// (U6). The issues of the run also set partial.
+// addTo writes the counters to the status. A read error sets partial (U6). The issues of the run also set partial.
 func (s *shellStartupStats) addTo(st *collection.Status) {
 	st.Add("homes_scanned_count", s.homesScanned)
 	st.Add("home_read_errors", s.homesUnreadable)
@@ -292,7 +254,6 @@ func (s *shellStartupStats) addTo(st *collection.Status) {
 	st.Add("referenced_files_emitted", s.referencedFiles)
 	st.Add("referenced_files_excluded", s.referencedMissing)
 	st.Add("unresolved_references_count", s.unresolvedReferences)
-	st.Add("references_skipped", s.referencesSkipped)
 	st.Add("dirs_scanned_count", s.dirsScanned)
 	st.Add("dirs_excluded", s.dirsAbsent)
 	st.Add("subdirs_recursed_count", s.subdirsRecursed)
@@ -301,16 +262,13 @@ func (s *shellStartupStats) addTo(st *collection.Status) {
 	st.Add("symlinks_count", s.symlinks)
 	st.Add("symlink_dirs_followed_count", s.symlinkDirsFollowed)
 	st.Add("non_regular_files_count", s.nonRegularFiles)
-	st.Add("truncated_files_skipped", s.truncatedFiles)
 	st.Add("readlink_errors", s.readlinkErrors)
-	st.Add("depth_limit_skipped", s.depthSkipped)
 	st.Add("symlink_dirs_excluded", 0)
 	// The two counters of the macOS protected-path rule are present also
 	// when this run does not report its home discovery (OUT-4).
 	st.Add(collection.DataVaultCounter, 0)
 	st.Add(collection.ProtectedByMacOSCounter, 0)
 	st.Add("error_records_emitted", s.errorRecords)
-	st.Set("ref_cap_reached", s.refCapReached)
 }
 
 // shellStartupWalk carries state invariant across a single collection run so
@@ -348,7 +306,7 @@ func (m shellStartupModule) Stream(ctx context.Context, _ *collection.Run, fn fu
 	w.setTargets(ctx, targets)
 	err := w.collect(ctx, targets)
 	w.stats.addTo(w.st)
-	log.Debug().Int("homes_scanned", w.stats.homesScanned).Int("homes_unreadable", w.stats.homesUnreadable).Int("system_roots_scanned", w.stats.systemRootsScanned).Int("user_files", w.stats.userFiles).Int("system_files", w.stats.systemFiles).Int("referenced_files", w.stats.referencedFiles).Int("referenced_missing", w.stats.referencedMissing).Int("unresolved_references", w.stats.unresolvedReferences).Int("dirs_scanned", w.stats.dirsScanned).Int("dirs_absent", w.stats.dirsAbsent).Int("subdirs_recursed", w.stats.subdirsRecursed).Int("files_absent", w.stats.filesAbsent).Int("unreadable_files", w.stats.unreadableFiles).Int("symlinks", w.stats.symlinks).Int("symlink_dirs_followed", w.stats.symlinkDirsFollowed).Int("non_regular_files", w.stats.nonRegularFiles).Int("truncated_files", w.stats.truncatedFiles).Msg("shell_startup_files: finished collection")
+	log.Debug().Int("homes_scanned", w.stats.homesScanned).Int("homes_unreadable", w.stats.homesUnreadable).Int("system_roots_scanned", w.stats.systemRootsScanned).Int("user_files", w.stats.userFiles).Int("system_files", w.stats.systemFiles).Int("referenced_files", w.stats.referencedFiles).Int("referenced_missing", w.stats.referencedMissing).Int("unresolved_references", w.stats.unresolvedReferences).Int("dirs_scanned", w.stats.dirsScanned).Int("dirs_absent", w.stats.dirsAbsent).Int("subdirs_recursed", w.stats.subdirsRecursed).Int("files_absent", w.stats.filesAbsent).Int("unreadable_files", w.stats.unreadableFiles).Int("symlinks", w.stats.symlinks).Int("symlink_dirs_followed", w.stats.symlinkDirsFollowed).Int("non_regular_files", w.stats.nonRegularFiles).Msg("shell_startup_files: finished collection")
 	return w.st.Finish(ctx, err)
 }
 
@@ -585,10 +543,10 @@ func (w *shellStartupWalk) enqueueRef(t shellTarget) {
 
 // drainReferences processes the files discovered via source/. directives. The
 // queue grows as referenced files themselves source further files; w.enqueued
-// deduplicates so a path is queued at most once (cycles and duplicate/missing-
-// path spam can't inflate the queue), and the cap bounds the number of targets
-// *dequeued* — i.e. the actual lstat/read work, not just the files emitted —
-// since missing/unreadable/duplicate targets do not increment referencedFiles.
+// deduplicates so a path is queued at most once. This is the loop guard:
+// a cycle of source directives or symbolic links ends when it reaches a path
+// that is already queued. A chain of links whose paths keep growing ends at
+// the system link limit (ELOOP) or path length limit, as a read error.
 func (w *shellStartupWalk) drainReferences(ctx context.Context) error {
 	// Index loop (not range): processTarget → emitFileRecord appends newly
 	// discovered references to w.refQueue mid-drain, and re-evaluating
@@ -597,22 +555,6 @@ func (w *shellStartupWalk) drainReferences(ctx context.Context) error {
 	for i := 0; i < len(w.refQueue); i++ {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if i >= maxShellStartupRefFiles {
-			w.stats.refCapReached = true
-			log.Debug().Int("cap", maxShellStartupRefFiles).Int("skipped", len(w.refQueue)-i).Msg("shell_startup_files: referenced-file cap reached; not following further source directives")
-			// Surface every remaining queued path individually so an analyst can
-			// see exactly which referenced files were not collected, rather than
-			// inferring it from a parent's sourced_references list.
-			for _, skipped := range w.refQueue[i:] {
-				w.stats.referencesSkipped++
-				msg := fmt.Sprintf("not collected: referenced-file cap (%d) reached; referenced_by=%s", maxShellStartupRefFiles, skipped.referencedBy)
-				w.st.Issue(collection.Issue{Kind: "reference_cap", Path: skipped.path, Error: msg, Account: skipped.username})
-				if err := w.emitUncollected(skipped, "skip_reason", msg); err != nil {
-					return err
-				}
-			}
-			break
 		}
 		if err := w.processTarget(ctx, w.refQueue[i]); err != nil {
 			return err
@@ -633,18 +575,6 @@ func (w *shellStartupWalk) walkDir(ctx context.Context, dir string, tmpl shellTa
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if depth > maxShellStartupWalkDepth {
-		log.Debug().Str("path", dir).Int("depth", depth).Msg("shell_startup_files: max directory recursion depth reached; not descending further")
-		// A limit leaves the directory out (U5): partial, no collection_error.
-		// The directory has its own item record with skip_reason (R11).
-		w.stats.depthSkipped++
-		msg := fmt.Sprintf("max recursion depth %d reached; directory not read", maxShellStartupWalkDepth)
-		w.st.Issue(collection.Issue{Kind: "max_depth", Path: dir, Error: msg, Account: tmpl.username})
-		skipped := tmpl
-		skipped.path = dir
-		return w.emitUncollected(skipped, "skip_reason", msg)
-	}
-
 	// Lstat (no-follow) before reading so we can detect symlinked directories
 	// and follow them deliberately (the target is what actually runs on the
 	// host). This also closes a TOCTOU window where a subdirectory is swapped
@@ -662,6 +592,15 @@ func (w *shellStartupWalk) walkDir(ctx context.Context, dir string, tmpl shellTa
 		}
 		log.Debug().Int("depth", depth).Str("path", dir).Err(err).Msg("shell_startup_files: directory unreadable; surfacing in status and skipping")
 		return w.sourceFailure(ctx, dir, "lstat", err)
+	}
+	if di.Mode()&os.ModeSymlink != 0 && depth > 0 {
+		// The walk follows a symbolic link only at the root. A subdirectory
+		// that became a link after its entry Lstat is an entry link: a
+		// metadata record, and its target is a referenced file. So the walk
+		// enters only real directories and cannot loop.
+		t := tmpl
+		t.path = dir
+		return w.emitFileRecord(ctx, t, di)
 	}
 	if di.Mode()&os.ModeSymlink != 0 {
 		target, readlinkErr := os.Readlink(dir)
@@ -778,53 +717,34 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		// the target's content is the code that actually runs — capture it as a
 		// referenced file. We resolve one hop and lstat the target fresh, never
 		// opening through the link; a target that is itself a symlink recurses
-		// (bounded by refDepth + the dedupe set). Whether the target is captured,
-		// unresolvable, or depth-capped is always surfaced, never implied.
-		var child *shellTarget
-		switch meta.Symlink {
-		case "":
+		// (the dedupe set of enqueueRef ends a cycle). Whether the target is
+		// captured or unresolvable is always surfaced, never implied.
+		if meta.Symlink == "" {
 			// Readlink failed: the target (the code that runs) is unknown. Surface
 			// it rather than silently implying a metadata-only-symlink with no target.
 			data["read_error"] = "entry is a symbolic link; readlink failed — target unresolved and not captured"
 			data["evidence_partial"] = true
 			w.stats.readlinkErrors++
 			w.st.Issue(collection.Issue{Kind: "readlink", Path: t.path, Error: "symlink target unresolved (readlink failed); not captured", Account: t.username})
-		default:
-			target := meta.Symlink
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(t.path), target)
-			}
-			target = filepath.Clean(target)
-			data["symlink_target_resolved"] = target
-			if t.refDepth < maxShellStartupRefDepth {
-				child = &shellTarget{
-					path: target, scope: t.scope, family: t.family, phase: phaseSourced,
-					home: t.home, username: t.username, zdotdir: t.zdotdir,
-					sourceType: shellStartupSourceReferenced, referencedBy: t.path,
-					directive: meta.Symlink, refKind: "symlink_target", refDepth: t.refDepth + 1,
-				}
-			} else {
-				// Consistent with directive following: surface the depth-capped
-				// target as unresolved rather than dropping it silently.
-				data["unresolved_references"] = []map[string]any{{
-					"directive": meta.Symlink, "reason": "max source-follow depth reached", "kind": "symlink_target",
-				}}
-				w.stats.unresolvedReferences++
-				w.stats.referencesSkipped++
-			}
-		}
-
-		if child != nil {
-			log.Debug().Str("path", t.path).Msg("shell_startup_files: entry is a symlink; emitting metadata-only record and capturing its target")
-		} else {
 			log.Debug().Str("path", t.path).Msg("shell_startup_files: entry is a symlink; emitting metadata-only record (target not captured)")
+			return w.st.Emit(w.record(meta, eventTime, eventDesc, t, data))
 		}
+		target := meta.Symlink
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(t.path), target)
+		}
+		target = filepath.Clean(target)
+		data["symlink_target_resolved"] = target
+		log.Debug().Str("path", t.path).Msg("shell_startup_files: entry is a symlink; emitting metadata-only record and capturing its target")
 		if err := w.st.Emit(w.record(meta, eventTime, eventDesc, t, data)); err != nil {
 			return err
 		}
-		if child != nil {
-			w.enqueueRef(*child)
-		}
+		w.enqueueRef(shellTarget{
+			path: target, scope: t.scope, family: t.family, phase: phaseSourced,
+			home: t.home, username: t.username, zdotdir: t.zdotdir,
+			sourceType: shellStartupSourceReferenced, referencedBy: t.path,
+			directive: meta.Symlink, refKind: "symlink_target", refDepth: t.refDepth + 1,
+		})
 		return nil
 	}
 
@@ -836,7 +756,7 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, t, data))
 	}
 
-	content, truncated, openIssues, readErr := readAtOutputSpoolFileNoFollow(t.path, fi, maxShellStartupFileBytes)
+	content, openIssues, readErr := readFileNoFollow(t.path, fi)
 	if len(openIssues) > 0 {
 		data["integrity_issues"] = openIssues
 	}
@@ -845,29 +765,19 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		w.readIssue(t, readErr.Error())
 		data["read_error"] = readErr.Error()
 		data["evidence_partial"] = true
+		addReadFailurePrefix(data, "content", readErr)
 		log.Debug().Str("path", t.path).Err(readErr).Msg("shell_startup_files: file content unreadable; emitting partial record")
 		return w.st.Emit(w.record(meta, eventTime, eventDesc, t, data))
 	}
 
-	setShellStartupContent(data, content, truncated)
-	if !truncated && len(openIssues) == 0 {
+	setContent(data, content)
+	if len(openIssues) == 0 {
 		// The whole content of the file that the object describes.
 		setFileObjectSHA1(data, "file", data["content_sha1"].(string))
 	}
-	if truncated {
-		w.stats.truncatedFiles++
-		// The record keeps only a prefix of the file (R5).
-		data["evidence_partial"] = true
-		w.st.Issue(collection.Issue{Kind: "file_truncated", Path: t.path, Error: fmt.Sprintf("content truncated at %d bytes of %d; source directives may be incomplete", maxShellStartupFileBytes, fi.Size()), Account: t.username})
-		// A directive (or env assignment) past the cap cannot be seen, so mark
-		// the reference set as possibly incomplete rather than implying it is whole.
-		data["directives_possibly_incomplete"] = true
-		log.Debug().Str("path", t.path).Int("cap", maxShellStartupFileBytes).Int64("file_size", fi.Size()).Msg("shell_startup_files: file exceeded read cap; captured truncated content (source directives may be incomplete)")
-	}
 
 	// Resolve source/. directives and attach them to this record before emitting,
-	// then enqueue the resolved files for collection. Truncated content may have
-	// cut a directive mid-line, so resolution is best-effort on the captured bytes.
+	// then enqueue the resolved files for collection.
 	children, unresolved := w.resolveReferences(t, content)
 	if len(children) > 0 {
 		refs := make([]string, len(children))
@@ -880,9 +790,7 @@ func (w *shellStartupWalk) emitFileRecord(ctx context.Context, t shellTarget, fi
 		data["unresolved_references"] = unresolved
 		w.stats.unresolvedReferences += len(unresolved)
 	}
-	if !truncated {
-		log.Debug().Str("path", t.path).Int("content_size", len(content)).Int("sourced_refs", len(children)).Msg("shell_startup_files: read file content; emitting record")
-	}
+	log.Debug().Str("path", t.path).Int("content_size", len(content)).Int("sourced_refs", len(children)).Msg("shell_startup_files: read file content; emitting record")
 
 	if err := w.st.Emit(w.record(meta, eventTime, eventDesc, t, data)); err != nil {
 		return err
@@ -939,25 +847,13 @@ func (w *shellStartupWalk) baseData(t shellTarget, meta fileMetadata, dedupeKey 
 // directives, and env-var indirection (BASH_ENV/ENV name a file sourced for
 // non-interactive bash/sh; ZDOTDIR relocates the zsh dotfiles). Each resolved
 // target becomes a child to collect; unresolvable ones (command substitution,
-// unknown variables, depth limit) are returned as surfaced descriptors, never
-// silently dropped. Recursion is bounded by refDepth.
+// unknown variables) are returned as surfaced descriptors, never silently
+// dropped. The dedupe set of enqueueRef ends a cycle of references.
 func (w *shellStartupWalk) resolveReferences(parent shellTarget, content []byte) (children []shellTarget, unresolved []map[string]any) {
 	directives := parseShellSourceDirectives(content)
 	assignments := parseShellEnvAssignments(content)
 	if len(directives) == 0 && len(assignments) == 0 {
 		return nil, nil
-	}
-	if parent.refDepth >= maxShellStartupRefDepth {
-		// Surface that this file pulls in further files we will not follow,
-		// rather than silently stopping at the depth limit.
-		for _, d := range directives {
-			unresolved = append(unresolved, map[string]any{"directive": d, "reason": "max source-follow depth reached", "kind": "source"})
-		}
-		for _, a := range assignments {
-			unresolved = append(unresolved, map[string]any{"directive": a.raw, "reason": "max source-follow depth reached", "kind": a.kind})
-		}
-		w.stats.referencesSkipped += len(unresolved)
-		return nil, unresolved
 	}
 	sourcingDir := filepath.Dir(parent.path)
 
@@ -1057,7 +953,7 @@ type shellDeniedRead struct {
 // after an EPERM (collection.MacOSProtectionFor).
 var (
 	shellStartupLstat                  = os.Lstat
-	shellStartupReadZDotDirFile        = readShellFileBestEffort
+	shellStartupReadZDotDirFile        = readRegularFile
 	shellStartupEntryFlags             = collection.EntryFlags
 	shellStartupRootWithFullDiskAccess = collection.RootWithFullDiskAccess
 )
@@ -1087,24 +983,6 @@ func shellStartupDedupeKey(path string, fi os.FileInfo) string {
 		return filepath.Clean(path)
 	}
 	return canonicalPath(path)
-}
-
-// setShellStartupContent records file content faithfully: SHA1 and size always,
-// the raw text when the bytes are valid UTF-8 (the normal case for shell
-// scripts), or base64 for binary content so nothing is lost. The content is
-// captured as-is and never executed or interpreted.
-func setShellStartupContent(data map[string]any, content []byte, truncated bool) {
-	data["content_size"] = len(content)
-	data["content_sha1"] = sha1Sum(content)
-	if truncated {
-		data["content_truncated"] = true
-	}
-	if utf8.Valid(content) {
-		data["content_raw"] = string(content)
-		return
-	}
-	data["content_binary"] = true
-	data["content_base64"] = base64.StdEncoding.EncodeToString(content)
 }
 
 // shellFamilyForFile reports the shell a startup file belongs to as a triage
@@ -1152,23 +1030,17 @@ func (w *shellStartupWalk) record(meta fileMetadata, eventTime time.Time, eventD
 
 // emitUnreadable emits a partial record for a candidate/entry that could not be
 // lstat'd, so the path is preserved even without metadata. No event time exists,
-// and the path is audit evidence.
-func (w *shellStartupWalk) emitUnreadable(t shellTarget, errMsg string) error {
-	return w.emitUncollected(t, "read_error", errMsg)
-}
-
-// emitUncollected emits a partial record for one item that the run does not
-// collect: field (read_error or skip_reason) holds the cause, and
+// and the path is audit evidence: read_error holds the cause, and
 // evidence_partial is true (R2). The record keeps the path and the labels of
 // t.
-func (w *shellStartupWalk) emitUncollected(t shellTarget, field, msg string) error {
+func (w *shellStartupWalk) emitUnreadable(t shellTarget, errMsg string) error {
 	data := map[string]any{
 		"source_type":      string(t.sourceType),
 		"record_kind":      shellStartupKindFile,
 		"scope":            t.scope,
 		"path":             t.path,
 		"filename":         filepath.Base(t.path),
-		field:              msg,
+		"read_error":       errMsg,
 		"evidence_partial": true,
 	}
 	if t.phase != "" {
@@ -1513,12 +1385,4 @@ func cleanPaths(in []string) []string {
 		out[i] = filepath.Clean(p)
 	}
 	return out
-}
-
-// readShellFileBestEffort reads up to the byte limit for ZDOTDIR lookup.
-// It follows dotfile symlinks that point to regular files.
-// A device or a target above the limit causes an error.
-// The caller reports the error and keeps the previous directory.
-func readShellFileBestEffort(path string) ([]byte, error) {
-	return readRegularFile(path, maxZDotDirResolveBytes)
 }

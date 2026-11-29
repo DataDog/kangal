@@ -8,12 +8,15 @@ package system
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -79,10 +82,7 @@ func TestIsAtJobSpoolFilenameRejectsNonSpoolEntries(t *testing.T) {
 
 func TestParseAtJobBodyFixture(t *testing.T) {
 	content := readFixture(t, "a0001a019bdcd2")
-	got, err := parseAtJobBody(content)
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody(content)
 	if got.UID != "501" {
 		t.Errorf("UID = %q, want 501", got.UID)
 	}
@@ -111,10 +111,9 @@ func TestParseAtJobBodyFixture(t *testing.T) {
 
 func TestParseAtJobBodyCases(t *testing.T) {
 	cases := []struct {
-		name    string
-		body    string
-		check   func(t *testing.T, got atBody)
-		wantErr bool
+		name  string
+		body  string
+		check func(t *testing.T, got atBody)
 	}{
 		{
 			name: "quoted env exports",
@@ -146,29 +145,17 @@ func TestParseAtJobBodyCases(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseAtJobBody([]byte(tc.body))
-			if tc.wantErr {
-				if err == nil {
-					t.Fatal("expected error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("parseAtJobBody: %v", err)
-			}
-			tc.check(t, got)
+			tc.check(t, parseAtJobBody([]byte(tc.body)))
 		})
 	}
 }
 
-func TestParseAtJobBodyScannerError(t *testing.T) {
-	content := []byte(strings.Repeat("x", maxAtJobFileBytes+1))
-	_, err := parseAtJobBody(content)
-	if err == nil {
-		t.Fatal("expected scanner error for oversized line")
-	}
-	if !strings.Contains(err.Error(), "scanning at job body") {
-		t.Fatalf("error = %q, want scanning context", err.Error())
+// A job body line larger than 4 MiB is parsed whole.
+func TestParseAtJobBodyLargeLine(t *testing.T) {
+	line := strings.Repeat("x", 4<<20+1)
+	got := parseAtJobBody([]byte("#!/bin/sh\n# atrun uid=501 gid=20\n" + line + "\n"))
+	if got.Command != line {
+		t.Fatalf("Command length = %d, want %d", len(got.Command), len(line))
 	}
 }
 
@@ -288,8 +275,8 @@ func TestParseAtqMacOSLineRejectsNonASCIIQueue(t *testing.T) {
 
 func TestCollectAtqRecordsAttemptedCommandError(t *testing.T) {
 	m := newAtJobsModule()
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", errors.New("permission denied")
 	}
 	got := m.collectAtq(t.Context())
 	if !got.Attempted {
@@ -620,8 +607,8 @@ func TestAtJobsReconciliationWithAtq(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqFixtureLine(), "atq (test)", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqFixtureLine(), "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -655,9 +642,9 @@ func TestAtJobsCommandOnlyRecord(t *testing.T) {
 	dir := t.TempDir()
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
-			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -702,9 +689,9 @@ func TestAtJobsCommandOnlyRecordIncludesAtCByDefault(t *testing.T) {
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
 	m.atCDisabled = false
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
-			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 	}
 	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
 		return "#!/bin/sh\necho from at -c\n", "at -c " + jobID, nil
@@ -742,8 +729,8 @@ func TestAtJobsEmitsUnparsedAtqLines(t *testing.T) {
 		"this is not a valid atq row\n"
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return atqStdout, "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return atqStdout, "", "atq -v", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -801,8 +788,8 @@ func TestAtJobsEmptyAtqSetsMismatchReason(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -859,8 +846,8 @@ func TestAtJobsAtqCommandError(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", errors.New("permission denied")
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -1093,8 +1080,8 @@ func TestAtJobsAtqErrorOnEmptyQueueInStatusRecord(t *testing.T) {
 	dir := t.TempDir()
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "", "atq (test)", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "", "", "atq (test)", errors.New("permission denied")
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -1316,10 +1303,10 @@ func TestAtJobsDuplicateAtqFingerprintEmitted(t *testing.T) {
 	dir := t.TempDir()
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
 			"Thu Apr 27 07:46:00 2021 jsmith a a0001a019bdcd2\n" +
-			"Fri May 26 12:00:00 2026 jsmith a a0001a019bdcd2\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith a a0001a019bdcd2\n", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -1365,17 +1352,6 @@ func TestUnescapeAppleAtShellValue(t *testing.T) {
 	}
 }
 
-func TestCapCommandOutput(t *testing.T) {
-	out, truncated := capCommandOutput("abcdef", 3)
-	if out != "abc" || !truncated {
-		t.Fatalf("capCommandOutput() = (%q, %v), want (%q, %v)", out, truncated, "abc", true)
-	}
-	out, truncated = capCommandOutput("abc", 3)
-	if out != "abc" || truncated {
-		t.Fatalf("capCommandOutput() = (%q, %v), want (%q, %v)", out, truncated, "abc", false)
-	}
-}
-
 func TestParseAtJobBodyUserPhaseExportsAreCommands(t *testing.T) {
 	body := "#!/bin/sh\n# atrun uid=501 gid=20\n" +
 		`export SSH_CLIENT=203.0.113.1\ 49152\ 22` + "\n" +
@@ -1386,10 +1362,7 @@ func TestParseAtJobBodyUserPhaseExportsAreCommands(t *testing.T) {
 		"export MALICIOUS=1\n" +
 		"MALICIOUS=1; export MALICIOUS\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if got.EnvExports["SSH_CLIENT"] != "203.0.113.1 49152 22" {
 		t.Errorf("SSH_CLIENT = %q, want preamble export", got.EnvExports["SSH_CLIENT"])
 	}
@@ -1420,10 +1393,7 @@ func TestParseAtJobBodyAppleExportEnv(t *testing.T) {
 		"}\n" +
 		"unset OLDPWD\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if got.EnvExports["SSH_CONNECTION"] != "203.0.113.1 49152 198.51.100.2 22" {
 		t.Errorf("SSH_CONNECTION = %q", got.EnvExports["SSH_CONNECTION"])
 	}
@@ -1445,10 +1415,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"}\n" +
 			"unset OLDPWD\n" +
 			"/usr/bin/logger -t task done\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if got.Umask != "22" {
 			t.Errorf("Umask = %q, want 22", got.Umask)
 		}
@@ -1462,10 +1429,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /tmp || {\n exit 1\n}\n" +
 			"OLDPWD=/some/path; export OLDPWD\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if len(got.Commands) != 1 || got.Command != "/usr/bin/true" {
 			t.Fatalf("Commands = %#v, Command = %q", got.Commands, got.Command)
 		}
@@ -1476,10 +1440,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /tmp || {\n exit 1\n}\n" +
 			"umask 077\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if got.Umask != "22" {
 			t.Errorf("Umask = %q, want preamble 22", got.Umask)
 		}
@@ -1493,10 +1454,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /Users/jsmith || {\n exit 1\n}\n" +
 			"cd /tmp || exit 1\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		want := []string{"cd /tmp || exit 1", "/usr/bin/true"}
 		if len(got.Commands) != len(want) {
 			t.Fatalf("Commands = %#v, want %#v", got.Commands, want)
@@ -1513,10 +1471,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			"cd /tmp || {\n exit 1\n}\n" +
 			"# atrun uid=999 gid=999\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		if got.UID != "501" || got.GID != "20" {
 			t.Errorf("UID/GID = %s/%s, want 501/20", got.UID, got.GID)
 		}
@@ -1533,10 +1488,7 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 			" exit 1\n" +
 			"}\n" +
 			"/usr/bin/true\n"
-		got, err := parseAtJobBody([]byte(body))
-		if err != nil {
-			t.Fatalf("parseAtJobBody: %v", err)
-		}
+		got := parseAtJobBody([]byte(body))
 		want := []string{" suspicious_wrapper_line", "/usr/bin/true"}
 		if len(got.Commands) != len(want) {
 			t.Fatalf("Commands = %#v, want %#v", got.Commands, want)
@@ -1549,23 +1501,19 @@ func TestParseAtJobBodyPhases(t *testing.T) {
 	})
 }
 
-func TestReadAtJobFileNoFollowPreservesOpenIssuesOnReadError(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "oversize")
-	writeBytes(t, path, bytes.Repeat([]byte("x"), maxAtOutputSpoolBytes+1))
+// A file larger than the old 4 MiB limit is read whole.
+func TestReadAtJobFileNoFollowReadsWholeFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large")
+	content := bytes.Repeat([]byte("x"), 4<<20+1)
+	writeBytes(t, path, content)
 	fi, err := os.Lstat(path)
 	if err != nil {
 		t.Fatalf("lstat: %v", err)
 	}
-	_, issues, err := readAtJobFileNoFollow(path, fi, maxAtOutputSpoolBytes)
-	if err == nil {
-		t.Fatal("expected read error for oversized file")
+	got, issues, err := readFileNoFollow(path, fi)
+	if err != nil || len(issues) != 0 || !bytes.Equal(got, content) {
+		t.Fatalf("readFileNoFollow() = %d bytes, %v, %v, want all %d bytes", len(got), issues, err, len(content))
 	}
-	if !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("error = %v", err)
-	}
-	// openIssues is returned alongside the size error (empty when lstat/fstat match).
-	_ = issues
 }
 
 func TestAtAppendIntegrityIssuesOutputSpool(t *testing.T) {
@@ -2077,9 +2025,9 @@ func TestAtCDefaultAttemptsCommandOnlyAtqJob(t *testing.T) {
 
 	m := newTestAtJobsModuleWithTargets([]string{filepath.Join(dir, "empty-jobs")}, nil, []string{filepath.Join(dir, "missing")})
 	m.atCDisabled = false
-	m.atqRunner = func(_ context.Context) (string, string, error) {
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
 		return "Date                 Owner Queue Job#\n" +
-			"Fri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+			"Fri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2183,8 +2131,8 @@ func macOSAtqDoneFixtureLine() string {
 
 func TestCollectAtqUsesVerboseInvocation(t *testing.T) {
 	m := newAtJobsModule()
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqDoneFixtureLine(), "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqDoneFixtureLine(), "", "atq -v", nil
 	}
 	res := m.collectAtq(t.Context())
 	if res.Invocation != "atq -v" {
@@ -2204,8 +2152,8 @@ func TestCollectAtqUsesVerboseInvocation(t *testing.T) {
 
 func TestCollectAtqPreservesStdoutOnError(t *testing.T) {
 	m := newAtJobsModule()
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqFixtureLine(), "atq -v", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqFixtureLine(), "", "atq -v", errors.New("permission denied")
 	}
 	res := m.collectAtq(t.Context())
 	if !strings.Contains(res.Err, "permission denied") {
@@ -2222,8 +2170,8 @@ func TestAtJobsCollectAtqErrorPreservesStdoutOnStatusRecord(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return macOSAtqFixtureLine(), "atq -v", errors.New("permission denied")
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return macOSAtqFixtureLine(), "", "atq -v", errors.New("permission denied")
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2268,8 +2216,8 @@ func TestAtJobsPOSIXAtqUniqueFileMatch(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "26    Tue Apr 27 07:46:00 2021\n", "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "26    Tue Apr 27 07:46:00 2021\n", "", "atq -v", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2300,8 +2248,8 @@ func TestAtJobsPOSIXAtqAmbiguousJobIDEmitsCommandOnly(t *testing.T) {
 	writeBytes(t, filepath.Join(jobsDir, "b0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
 
 	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
-	m.atqRunner = func(_ context.Context) (string, string, error) {
-		return "26    Tue Apr 27 07:46:00 2021\n", "atq -v", nil
+	m.atqRunner = func(_ context.Context) (string, string, string, error) {
+		return "26    Tue Apr 27 07:46:00 2021\n", "", "atq -v", nil
 	}
 	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
 		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
@@ -2453,10 +2401,11 @@ func TestAtJobsSymlinkCanonicalSourcePath(t *testing.T) {
 	}
 }
 
-func TestAtJobsOutputSpoolTruncatedContent(t *testing.T) {
+// A large output spool file is kept whole, with its full-file SHA-1.
+func TestAtJobsOutputSpoolLargeContentKeptWhole(t *testing.T) {
 	dir := t.TempDir()
 	spoolDir := filepath.Join(dir, "spool")
-	large := strings.Repeat("x", maxAtOutputSpoolBytes+1024)
+	large := strings.Repeat("x", 256<<10+1024)
 	writeFile(t, filepath.Join(spoolDir, "a0001a019bdcd2"), large)
 
 	m := newTestAtJobsModuleWithTargets(nil, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
@@ -2478,21 +2427,71 @@ func TestAtJobsOutputSpoolTruncatedContent(t *testing.T) {
 	if spool == nil {
 		t.Fatal("missing output spool record")
 	}
-	if spool.Data["content_truncated"] != true {
-		t.Errorf("content_truncated = %v, want true", spool.Data["content_truncated"])
+	for _, key := range []string{"content_truncated", "sha1_truncated_content", "read_error", "evidence_partial"} {
+		if _, ok := spool.Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, spool.Data[key])
+		}
 	}
-	if _, ok := spool.Data["read_error"]; ok {
-		t.Fatalf("read_error should not be set for truncation: %v", spool.Data["read_error"])
+	if spool.Data["content_raw"] != large || spool.Data["sha1"] != sha1Sum([]byte(large)) {
+		t.Fatal("content_raw or sha1 is not of the whole file")
 	}
-	if _, ok := spool.Data["sha1"]; ok {
-		t.Fatal("full-file sha1 must not be set for truncated output spool content")
+}
+
+// Non-UTF-8 job and output spool content uses the emond names:
+// content_binary and content_base64, with no content_raw.
+func TestAtJobsNonUTF8ContentUsesContentBase64(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	spoolDir := filepath.Join(dir, "spool")
+	jobBody := append(readFixture(t, "a0001a019bdcd2"), 0xff, 0xfe, '\n')
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), jobBody)
+	spoolBody := []byte("out\xff\xfe")
+	writeBytes(t, filepath.Join(spoolDir, "a0002a019bdcd2"), spoolBody)
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, []string{spoolDir}, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
 	}
-	if _, ok := spool.Data["sha1_truncated_content"].(string); !ok {
-		t.Fatal("sha1_truncated_content missing")
+
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
 	}
-	raw, _ := spool.Data["content_raw"].(string)
-	if len(raw) != maxAtOutputSpoolBytes {
-		t.Fatalf("content_raw len = %d, want %d", len(raw), maxAtOutputSpoolBytes)
+	want := map[string][]byte{
+		string(atKindJob):           jobBody,
+		string(atSourceOutputSpool): spoolBody,
+	}
+	seen := map[string]bool{}
+	for _, rec := range recs {
+		key, _ := rec.Data["record_kind"].(string)
+		if key != atKindJob {
+			key, _ = rec.Data["source_type"].(string)
+		}
+		body, ok := want[key]
+		if !ok {
+			continue
+		}
+		seen[key] = true
+		if rec.Data["content_base64"] != base64.StdEncoding.EncodeToString(body) {
+			t.Errorf("%s content_base64 = %v, want all bytes", key, rec.Data["content_base64"])
+		}
+		if rec.Data["content_binary"] != true {
+			t.Errorf("%s content_binary = %v, want true", key, rec.Data["content_binary"])
+		}
+		for _, absent := range []string{"content_raw", "content_raw_base64", "content_truncated", "evidence_partial"} {
+			if _, ok := rec.Data[absent]; ok {
+				t.Errorf("%s %s = %v, want absent", key, absent, rec.Data[absent])
+			}
+		}
+		if rec.Data["sha1"] != sha1Sum(body) {
+			t.Errorf("%s sha1 = %v, want SHA-1 of all bytes", key, rec.Data["sha1"])
+		}
+	}
+	for key := range want {
+		if !seen[key] {
+			t.Errorf("missing %s record", key)
+		}
 	}
 }
 
@@ -2501,10 +2500,7 @@ func TestParseAtJobBodyMultilineExport(t *testing.T) {
 		`export VAR=alpha"` + "\n" +
 		`"beta` + "\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if got.EnvExports["VAR"] != "alpha\nbeta" {
 		t.Errorf("VAR = %q, want alpha\\nbeta", got.EnvExports["VAR"])
 	}
@@ -2521,10 +2517,7 @@ func TestParseAtJobBodyMultilineCdWrapper(t *testing.T) {
 		" exit 1\n" +
 		"}\n" +
 		"/usr/bin/true\n"
-	got, err := parseAtJobBody([]byte(body))
-	if err != nil {
-		t.Fatalf("parseAtJobBody: %v", err)
-	}
+	got := parseAtJobBody([]byte(body))
 	if len(got.Commands) != 1 || got.Command != "/usr/bin/true" {
 		t.Fatalf("Commands = %#v, want only /usr/bin/true", got.Commands)
 	}
@@ -2576,8 +2569,8 @@ func TestAtJobsStatusContract(t *testing.T) {
 func TestAtJobsStatusRecordsAtqFailure(t *testing.T) {
 	m := newEmptyAtJobsModule(t)
 	m.atqDisabled = false
-	m.atqRunner = func(context.Context) (string, string, error) {
-		return "", "atq -v", errors.New("exit status 1: permission denied")
+	m.atqRunner = func(context.Context) (string, string, string, error) {
+		return "", "", "atq -v", errors.New("exit status 1: permission denied")
 	}
 	recs, err := collectSystemTestModule(t.Context(), m, nil)
 	if err != nil {
@@ -2687,8 +2680,8 @@ func TestAtJobsStatusAtrunPlistUnparsedKeepsEvidence(t *testing.T) {
 func TestAtJobsStatusAtqFailureWithOutput(t *testing.T) {
 	m := newEmptyAtJobsModule(t)
 	m.atqDisabled = false
-	m.atqRunner = func(context.Context) (string, string, error) {
-		return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", errors.New("exit status 1")
+	m.atqRunner = func(context.Context) (string, string, string, error) {
+		return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", errors.New("exit status 1")
 	}
 	recs, err := collectSystemTestModule(t.Context(), m, nil)
 	if err != nil {
@@ -2772,8 +2765,8 @@ func TestAtJobsStatusAtCFailure(t *testing.T) {
 				m.targetsResolver = func() atTargets { return atTargets{JobsDirs: []string{jobsDir}} }
 			} else {
 				m.atqDisabled = false
-				m.atqRunner = func(context.Context) (string, string, error) {
-					return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "atq (test)", nil
+				m.atqRunner = func(context.Context) (string, string, string, error) {
+					return "Date                 Owner Queue Job#\nFri May 26 12:00:00 2026 jsmith b 99\n", "", "atq (test)", nil
 				}
 			}
 			recs, err := collectSystemTestModule(t.Context(), m, nil)
@@ -2894,5 +2887,187 @@ func TestAtJobsFileObjectHasWholeContentSHA1(t *testing.T) {
 	}
 	if len(seen) < 4 {
 		t.Errorf("records with sha1 = %v, want a job, a spool control, an output spool and an access control record", seen)
+	}
+}
+
+// The stderr of an atq run that exits 0 is kept whole on the atrun_daemon
+// record, as base64 when it is not valid UTF-8, and is a stderr issue.
+func TestAtqStderrOnSuccessKept(t *testing.T) {
+	for _, tc := range []struct{ stderr, key string }{
+		{"atq: warning\n", "atq_stderr"},
+		{"atq: \xff\xfe", "atq_stderr_base64"},
+	} {
+		m := newEmptyAtJobsModule(t)
+		m.atqDisabled = false
+		m.atqRunner = func(context.Context) (string, string, string, error) {
+			return "", tc.stderr, "atq -v", nil
+		}
+		recs, err := collectSystemTestModule(t.Context(), m, nil)
+		if err != nil {
+			t.Fatalf("Stream: %v", err)
+		}
+		want := tc.stderr
+		if tc.key == "atq_stderr_base64" {
+			want = base64.StdEncoding.EncodeToString([]byte(tc.stderr))
+		}
+		var daemon, status map[string]any
+		for _, r := range recs {
+			switch r.Data["record_kind"] {
+			case atKindAtrunDaemon:
+				daemon = r.Data
+			case collection.StatusRecordKind:
+				status = r.Data
+			}
+		}
+		if daemon[tc.key] != want {
+			t.Errorf("%s = %v, want %q", tc.key, daemon[tc.key], want)
+		}
+		issues, _ := status["source_issues"].([]map[string]any)
+		if len(issues) != 1 || issues[0]["kind"] != "stderr" || status["partial"] != false {
+			t.Errorf("status = %v, want one stderr issue and partial false", status)
+		}
+	}
+}
+
+// atq output larger than 1 MiB is kept whole on the atrun_daemon record.
+func TestAtqLargeOutputKeptWhole(t *testing.T) {
+	out := "Date                 Owner Queue Job#\n" + strings.Repeat("this is not a valid atq row\n", (1<<20)/28+1)
+	m := newEmptyAtJobsModule(t)
+	m.atqDisabled = false
+	m.atqRunner = func(context.Context) (string, string, string, error) {
+		return out, "", "atq -v", nil
+	}
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindAtrunDaemon {
+			if r.Data["atq_output_raw"] != out {
+				t.Fatalf("atq_output_raw = %d bytes, want all %d bytes", len(fmt.Sprint(r.Data["atq_output_raw"])), len(out))
+			}
+			return
+		}
+	}
+	t.Fatal("missing atrun_daemon record")
+}
+
+// at -c output larger than 1 MiB is kept whole on the job record.
+func TestAtCLargeOutputKeptWhole(t *testing.T) {
+	dir := t.TempDir()
+	jobsDir := filepath.Join(dir, "jobs")
+	writeBytes(t, filepath.Join(jobsDir, "a0001a019bdcd2"), readFixture(t, "a0001a019bdcd2"))
+	out := "#!/bin/sh\n" + strings.Repeat("/usr/bin/logger padding\n", (1<<20)/24+1)
+
+	m := newTestAtJobsModuleWithTargets([]string{jobsDir}, nil, []string{filepath.Join(dir, "missing")})
+	m.atqDisabled = true
+	m.atCDisabled = false
+	m.atrunResolver = func(_ context.Context) *atDaemonStatus {
+		return &atDaemonStatus{statusInfo: statusInfo{Source: "test"}}
+	}
+	m.atcRunner = func(_ context.Context, jobID string) (string, string, error) {
+		return out, "at -c " + jobID, nil
+	}
+	recs, err := collectSystemTestModule(t.Context(), m, nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for _, r := range recs {
+		if r.Data["record_kind"] == atKindJob {
+			if r.Data["at_c_output"] != out {
+				t.Fatalf("at_c_output = %d bytes, want all %d bytes", len(fmt.Sprint(r.Data["at_c_output"])), len(out))
+			}
+			return
+		}
+	}
+	t.Fatal("missing job record")
+}
+
+// runAtCommand keeps more than 1 MiB of stderr whole: in the error when the
+// command fails, and in the returned stderr when it exits 0.
+func TestRunAtCommandKeepsWholeStderr(t *testing.T) {
+	const size = 1<<20 + 7
+	want := strings.Repeat("E", size)
+	script := fmt.Sprintf("head -c %d /dev/zero | tr '\\000' E >&2; exit $0", size)
+	for _, exit := range []string{"1", "0"} {
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", script, exit)
+		_, stderr, err := runAtCommand(cmd)
+		if stderr != want {
+			t.Fatalf("exit %s: stderr = %d bytes, want all %d bytes", exit, len(stderr), size)
+		}
+		switch exit {
+		case "1":
+			if err == nil || !strings.HasSuffix(err.Error(), ": "+want) {
+				t.Fatalf("exit 1: error does not hold all of stderr (%d bytes)", len(fmt.Sprint(err)))
+			}
+		case "0":
+			if err != nil {
+				t.Fatalf("exit 0: err = %v", err)
+			}
+		}
+	}
+}
+
+// A FIFO that replaced a regular file after its lstat does not block the
+// open, and the reader refuses it with no bytes.
+func TestReadAtJobFileNoFollowRefusesFIFO(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular")
+	writeBytes(t, regular, []byte("job"))
+	fi, err := os.Lstat(regular)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	type result struct {
+		content []byte
+		issues  []string
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		content, issues, err := readFileNoFollow(fifo, fi)
+		done <- result{content, issues, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err == nil || got.content != nil || len(got.issues) == 0 {
+			t.Fatalf("readFileNoFollow(FIFO) = %q, %v, %v, want an error, no bytes and integrity issues", got.content, got.issues, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("readFileNoFollow blocked on a FIFO")
+	}
+}
+
+// Command output that is not valid UTF-8 goes to the _base64 field with
+// every byte: at -c output and atq output.
+func TestAtCommandOutputNonUTF8KeepsExactBase64(t *testing.T) {
+	const raw = "echo hi\xff\xfe\n"
+	want := base64.StdEncoding.EncodeToString([]byte(raw))
+
+	m := newAtJobsModule()
+	m.atcRunner = func(context.Context, string) (string, string, error) {
+		return raw, "at -c 1", nil
+	}
+	st := collection.NewStatus(collection.StatusEnvelope{Module: atModuleName, Category: atCategory}, func(types.Record) error { return nil })
+	rec := types.Record{Data: map[string]any{}}
+	m.enrichWithAtC(t.Context(), st, &rec, "1", 1, false, true)
+	if rec.Data["at_c_output_base64"] != want {
+		t.Errorf("at_c_output_base64 = %#v, want %q", rec.Data["at_c_output_base64"], want)
+	}
+	if _, ok := rec.Data["at_c_output"]; ok {
+		t.Errorf("at_c_output = %#v, want absent", rec.Data["at_c_output"])
+	}
+
+	data := map[string]any{}
+	addAtqCommandStatusFields(data, false, &atqResult{Attempted: true, Raw: raw})
+	if data["atq_output_raw_base64"] != want {
+		t.Errorf("atq_output_raw_base64 = %#v, want %q", data["atq_output_raw_base64"], want)
+	}
+	if _, ok := data["atq_output_raw"]; ok {
+		t.Errorf("atq_output_raw = %#v, want absent", data["atq_output_raw"])
 	}
 }

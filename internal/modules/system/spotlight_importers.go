@@ -60,7 +60,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 	st := collection.NewStatus(env, emit)
 	st.Set("scope", "installed_bundles_in_declared_roots")
 	st.Set("home_scope", "discovered_local_accounts")
-	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "chunks_emitted", "event_time_fallback_count", "enrichment_failed_count", "symlinks_excluded", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
+	for _, counter := range []string{"roots_count", "roots_scanned_count", "roots_excluded", "entries_count", "candidate_entries_count", "bundles_emitted", "source_read_errors", "home_discovery_errors", "event_time_fallback_count", "enrichment_failed_count", "symlinks_excluded", collection.DataVaultCounter, collection.ProtectedByMacOSCounter} {
 		st.Add(counter, 0)
 	}
 	defer func() {
@@ -70,7 +70,7 @@ func (m documentPluginModule) Stream(ctx context.Context, run *collection.Run, e
 	record := func(root documentPluginRoot, path, kind string, data map[string]any, event time.Time, desc string) error {
 		data["record_kind"] = kind
 		rec := types.Record{Module: env.Module, Category: env.Category, Hostname: env.Hostname, CollectionID: env.CollectionID, Collected: time.Now().UTC(), EventTime: event, EventTimeDesc: desc, SourcePath: path, Username: root.username, Tool: "kangal", ToolVersion: types.Version, Data: data}
-		return emitPluginRecord(ctx, st, rec)
+		return st.Emit(rec)
 	}
 	// failedWith records one failed root: the status counter, a
 	// source_status record, and st.SourceFailureWith (the source error and a

@@ -4,7 +4,7 @@
 **Evidence type**: plist + filesystem + code signing/Gatekeeper<br>
 **Default paths**: `/System/Library/Spotlight`, `/Library/Spotlight`, each discovered local account's `~/Library/Spotlight`<br>
 **Source code**: `internal/modules/system/spotlight_importers.go`<br>
-**Last updated**: 2026-11-25
+**Last updated**: 2026-11-27
 
 ## Description
 
@@ -78,17 +78,12 @@ This module adds:
 | `source_read_errors` | Root open, identity, read, close or integrity failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
 | `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
 | `event_time_fallback_count` | Bundles without an entry modification time. These records use collection time. |
-| `chunks_emitted` | `evidence_chunk` records written for large records. |
 | `enrichment_failed_count` | `bundle` records whose executable hash, code signing, Apple signature or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
 | `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 | `data_vaults_excluded` | Homes and roots with the `UF_DATAVAULT` flag that gave EPERM. Each one has an `excluded_entry` record. Present also when it is 0. It does not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). |
 | `protected_by_macos_excluded` | Homes and roots with no `UF_DATAVAULT` flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. Present also when it is 0. It does not set `partial`. |
 
 A run without errors and with zero bundles means that no matching entry was found in the selected roots.
-
-### `evidence_chunk`
-
-One part of a record whose full data exceeds the record limit. A summary alone does not contain the full evidence.
 
 ## Data formatting
 
@@ -98,7 +93,7 @@ The bit string keeps the decoded IEEE-754 representation. Finite reals are JSON 
 Plist dates outside years 0000–9999 use an object with string fields `type: "plist_date"` and `value`.
 `value` contains the formatted RFC3339Nano date. Other dates use JSON timestamp strings.
 
-Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. A very large record is written as [linked chunk records](../guide/output.md#large-output-records).
+Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a very large record into [linked chunk records](../guide/output.md#large-output-records).
 
 `info_plist_raw` has only `length`, `sha1`, and `base64`. These describe the kept bytes: the whole file, or after a read failure the bytes read before the failure.
 `info_plist_sha1` describes the full stream only after a full read and successful integrity checks. Decode failure alone does not remove this digest.
@@ -150,7 +145,7 @@ Time when Kangal builds the record.
 
 **Source:** Record construction
 
-Bundle entry modification time when available, otherwise collection time. Source status records use collection time. The `collection_error` and `collection_status` records use the time the module started. Chunks and summaries copy the parent time. These times do not prove installation or execution.
+Bundle entry modification time when available, otherwise collection time. Source status records use collection time. The `collection_error` and `collection_status` records use the time the module started. These times do not prove installation or execution.
 
 ### `event_time_desc`
 
@@ -186,7 +181,7 @@ Record fields described below.
 
 **Source:** Record role
 
-`bundle`, `source_status`, `collection_error`, `excluded_entry`, `collection_status`, or `evidence_chunk`.
+`bundle`, `source_status`, `collection_error`, `excluded_entry`, or `collection_status`.
 
 ### `data.scope`
 
@@ -568,84 +563,6 @@ The failed source in a `collection_error` record: the root path, or `home_discov
 
 The path of the failed source in a `collection_error` record.
 
-### `data.evidence_chunked`
-
-**Source:** Chunk encoding
-
-True on a summary when the full encoded record is larger than 920 KiB. Smaller records keep their data in one record. Datadog can truncate a log above 1 MB even when intake reports success.[^output].
-
-### `data.evidence_id`
-
-**Source:** Chunk encoding
-
-SHA-256 of the full initial JSON record. Match children to the summary with this ID, then order children by `chunk_index`. Decode `data_base64` and join the bytes. Compare the count, offsets, lengths, and `evidence_sha256` with the summary before you parse the full data JSON. Missing chunks or a failed checksum prevent reconstruction; checksums do not prove authenticity.[^impl].
-
-### `data.evidence_sha256`
-
-**Source:** Chunk encoding
-
-Summary and child: SHA-256 of initial data JSON.
-
-### `data.evidence_bytes`
-
-**Source:** Chunk encoding
-
-Summary: initial data byte count.
-
-### `data.evidence_chunks`
-
-**Source:** Chunk encoding
-
-Summary: child count.
-
-### `data.evidence_encoding`
-
-**Source:** Chunk encoding
-
-Summary: `json;base64`.
-
-### `data.original_record_kind`
-
-**Source:** Chunk encoding
-
-Child: parent record_kind.
-
-### `data.chunk_index`
-
-**Source:** Chunk encoding
-
-Child: zero-based index.
-
-### `data.chunk_offset`
-
-**Source:** Chunk encoding
-
-Child: initial data byte offset.
-
-### `data.chunk_count`
-
-**Source:** Chunk encoding
-
-Child: total child count.
-
-### `data.data_base64`
-
-**Source:** Chunk encoding
-
-Base64 of this part of the initial data JSON. Each child contains at most 192 KiB before base64 encoding.
-
-### `data.data_length`
-
-**Source:** Chunk encoding
-
-Child: decoded byte count.
-
-### `data.data_total_length`
-
-**Source:** Chunk encoding
-
-Child: initial data byte count.
-
 ### `data.apple_signature.observed_verification.status`
 
 **Source:** Verification and integrity checks
@@ -873,7 +790,7 @@ The bundle record is a full record from a live run on macOS 26.7.2 as a user wit
 
 ### Collection status
 
-This status has the counts of an earlier real run in the current schema. The user root paths are placeholders. Small source records required no evidence chunks.
+This status has the counts of an earlier real run in the current schema. The user root paths are placeholders.
 
 ```json
 {
@@ -889,7 +806,6 @@ This status has the counts of an earlier real run in the current schema. The use
   "data": {
     "bundles_emitted": 18,
     "candidate_entries_count": 18,
-    "chunks_emitted": 0,
     "data_vaults_excluded": 0,
     "entries_count": 19,
     "event_time_fallback_count": 0,
@@ -922,6 +838,4 @@ This status has the counts of an earlier real run in the current schema. The use
 [^3]: [Apple, Code Signing Guide](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Introduction/Introduction.html) — signatures and requirements. The collector uses the local codesign verification interface.
 [^4]: [Apple, Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) — notarization and distribution policy. Gatekeeper policy failure is distinct from source absence.
 
-[^output]: [Datadog, Send logs](https://docs.datadoghq.com/api/latest/logs/send-logs/) — per-log intake limit and truncation behavior.
-
-[^impl]: [Kangal, shared bundle acquisition](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plugin_bundles.go), [record chunking](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plugin_records.go), and [module source](https://github.com/DataDog/kangal/blob/main/internal/modules/system/spotlight_importers.go) — emitted fields, failure paths, and timestamps.
+[^impl]: [Kangal, shared bundle acquisition](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plugin_bundles.go) and [module source](https://github.com/DataDog/kangal/blob/main/internal/modules/system/spotlight_importers.go) — emitted fields, failure paths, and timestamps.

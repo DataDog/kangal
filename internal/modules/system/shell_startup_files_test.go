@@ -91,17 +91,6 @@ func findShellRecord(t *testing.T, files []types.Record, path string) types.Reco
 	return types.Record{}
 }
 
-// shellHasIssue reports whether the status has an issue of kind for path.
-func shellHasIssue(status types.Record, kind, path string) bool {
-	issues, _ := status.Data["source_issues"].([]map[string]any)
-	for _, issue := range issues {
-		if issue["kind"] == kind && issue["path"] == path {
-			return true
-		}
-	}
-	return false
-}
-
 func writeShellFile(t *testing.T, path string, content []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -587,38 +576,33 @@ func TestShellStartupDuplicateReferencesDeduped(t *testing.T) {
 	}
 }
 
-func TestShellStartupTruncation(t *testing.T) {
+// A startup file larger than the old 640 KiB limit is kept whole, and a
+// source directive at its end is followed.
+func TestShellStartupLargeFileKeptWhole(t *testing.T) {
 	home := t.TempDir()
-	big := bytes.Repeat([]byte("A"), maxShellStartupFileBytes+1)
+	frag := filepath.Join(home, "late.sh")
+	writeShellFile(t, frag, []byte("export LATE=1\n"))
+	big := append(bytes.Repeat([]byte("# pad\n"), (640<<10)/6+1), []byte("source "+frag+"\n")...)
 	zshenvPath := filepath.Join(home, ".zshenv")
 	writeShellFile(t, zshenvPath, big)
 
 	status, files := splitShellRecords(t, collectShell(t, []string{home}, nil))
 
 	rec := findShellRecord(t, files, zshenvPath)
-	if rec.Data["content_truncated"] != true {
-		t.Error("expected content_truncated=true for oversized file")
+	if rec.Data["content_raw"] != string(big) || rec.Data["content_size"] != len(big) {
+		t.Errorf("content_size = %v, want all %d bytes", rec.Data["content_size"], len(big))
 	}
-	if file, _ := rec.Data["file"].(map[string]any); file["sha1"] != nil {
-		t.Errorf("file.sha1 = %v, want none for a prefix hash", file["sha1"])
+	if file, _ := rec.Data["file"].(map[string]any); file["sha1"] != sha1Sum(big) {
+		t.Errorf("file.sha1 = %v, want the whole-file SHA-1", file["sha1"])
 	}
-	if rec.Data["content_size"] != maxShellStartupFileBytes {
-		t.Errorf("content_size = %v, want %d (capped)", rec.Data["content_size"], maxShellStartupFileBytes)
+	for _, key := range []string{"content_truncated", "directives_possibly_incomplete", "evidence_partial"} {
+		if _, ok := rec.Data[key]; ok {
+			t.Errorf("%s = %v, want absent", key, rec.Data[key])
+		}
 	}
-	if rec.Data["directives_possibly_incomplete"] != true {
-		t.Error("expected directives_possibly_incomplete=true on a truncated file")
-	}
-	if status.Data["truncated_files_skipped"] != 1 {
-		t.Errorf("truncated_files_skipped = %v, want 1", status.Data["truncated_files_skipped"])
-	}
-	if rec.Data["evidence_partial"] != true {
-		t.Error("expected evidence_partial=true on a truncated file")
-	}
-	if !shellHasIssue(status, "file_truncated", zshenvPath) {
-		t.Errorf("source_issues = %v, want a file_truncated entry for %q", status.Data["source_issues"], zshenvPath)
-	}
-	if status.Data["partial"] != true {
-		t.Errorf("partial = %v, want true", status.Data["partial"])
+	findShellRecord(t, files, frag)
+	if _, ok := status.Data["truncated_files_skipped"]; ok || status.Data["partial"] != false {
+		t.Errorf("status = %v, want no truncated_files_skipped and partial false", status.Data)
 	}
 }
 
@@ -829,24 +813,49 @@ func TestShellStartupUnreadableHomeKeepsZDotDirCandidates(t *testing.T) {
 	}
 }
 
-// A directory below the walk depth limit has its own file record with
-// skip_reason and evidence_partial, so the path is not only in the issue
-// sample (R11).
-func TestShellStartupDepthLimitDirHasRecord(t *testing.T) {
+// A file deeper than the old 16-level limit is collected: the walk enters
+// only real directories, so it needs no depth limit.
+func TestShellStartupDeepFileCollected(t *testing.T) {
 	etc := t.TempDir()
 	dir := filepath.Join(etc, "profile.d")
-	for range maxShellStartupWalkDepth + 1 {
+	for range 17 {
 		dir = filepath.Join(dir, "d")
 	}
-	writeShellFile(t, filepath.Join(dir, "deep.sh"), []byte("deep\n"))
+	deep := filepath.Join(dir, "deep.sh")
+	writeShellFile(t, deep, []byte("deep\n"))
 
 	status, files := splitShellRecords(t, collectShell(t, nil, []string{etc}))
-	rec := findShellRecord(t, files, dir)
-	if rec.Data["evidence_partial"] != true || !strings.Contains(fmt.Sprint(rec.Data["skip_reason"]), "max recursion depth") {
-		t.Errorf("depth-limited dir record = %#v, want skip_reason and evidence_partial", rec.Data)
+	if rec := findShellRecord(t, files, deep); rec.Data["content_raw"] != "deep\n" {
+		t.Errorf("deep file record = %#v, want its content", rec.Data)
 	}
-	if status.Data["depth_limit_skipped"] != 1 || status.Data["partial"] != true {
-		t.Errorf("status = %#v, want depth_limit_skipped 1 and partial", status.Data)
+	if _, ok := status.Data["depth_limit_skipped"]; ok || status.Data["partial"] != false {
+		t.Errorf("status = %#v, want no depth_limit_skipped and partial false", status.Data)
+	}
+}
+
+// A subdirectory link inside a startup directory is an entry link: the walk
+// does not enter it, so a link back to the root cannot loop.
+func TestShellStartupSubdirLinkNotFollowed(t *testing.T) {
+	etc := t.TempDir()
+	root := filepath.Join(etc, "profile.d")
+	writeShellFile(t, filepath.Join(root, "a.sh"), []byte("a\n"))
+	loop := filepath.Join(root, "loop")
+	if err := os.Symlink(root, loop); err != nil {
+		t.Fatal(err)
+	}
+
+	status, files := splitShellRecords(t, collectShell(t, nil, []string{etc}))
+	rec := findShellRecord(t, files, loop)
+	if issues, _ := rec.Data["integrity_issues"].([]string); !slices.Contains(issues, "symbolic_link") {
+		t.Errorf("link record = %#v, want a symbolic_link entry record", rec.Data)
+	}
+	for _, r := range files {
+		if path, _ := r.Data["path"].(string); strings.HasPrefix(path, loop+string(os.PathSeparator)) {
+			t.Errorf("record %s is below the link, want none", path)
+		}
+	}
+	if status.Data["termination"] != collection.TerminationCompleted {
+		t.Errorf("termination = %v, want completed", status.Data["termination"])
 	}
 }
 
@@ -1115,41 +1124,52 @@ func TestShellStartupFilesDsclFailure(t *testing.T) {
 	}
 }
 
-func TestShellStartupReferenceDepthStatus(t *testing.T) {
+// A reference chain longer than the old 8-level limit is followed to its
+// end, and a cycle of references ends at a path that is already queued.
+func TestShellStartupReferenceChainFollowed(t *testing.T) {
 	for _, kind := range []string{"source", "symlink", "BASH_ENV"} {
-		for _, length := range []int{maxShellStartupRefDepth, maxShellStartupRefDepth + 1} {
-			t.Run(fmt.Sprintf("%s_%d", kind, length), func(t *testing.T) {
+		for _, cycle := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_cycle_%v", kind, cycle), func(t *testing.T) {
 				home, err := filepath.EvalSymlinks(t.TempDir())
 				if err != nil {
 					t.Fatal(err)
 				}
+				const length = 9
 				paths := []string{filepath.Join(home, ".bashrc")}
 				for i := 1; i <= length; i++ {
 					paths = append(paths, filepath.Join(home, fmt.Sprintf("ref%d", i)))
 				}
 				for i, path := range paths {
-					if i == length {
-						writeShellFile(t, path, []byte("export END=1\n"))
-						continue
+					next := ""
+					if i < length {
+						next = paths[i+1]
+					} else if cycle {
+						next = paths[1]
 					}
-					switch kind {
-					case "symlink":
-						if err := os.Symlink(paths[i+1], path); err != nil {
+					switch {
+					case next == "":
+						writeShellFile(t, path, []byte("export END=1\n"))
+					case kind == "symlink":
+						if err := os.Symlink(next, path); err != nil {
 							t.Fatal(err)
 						}
-					case "source":
-						writeShellFile(t, path, []byte("source "+paths[i+1]+"\n"))
-					case "BASH_ENV":
-						writeShellFile(t, path, []byte("BASH_ENV="+paths[i+1]+"\n"))
+					case kind == "source":
+						writeShellFile(t, path, []byte("source "+next+"\n"))
+					case kind == "BASH_ENV":
+						writeShellFile(t, path, []byte("BASH_ENV="+next+"\n"))
 					}
 				}
 				status, files := splitShellRecords(t, collectShell(t, []string{home}, nil))
-				skipped := length - maxShellStartupRefDepth
-				if status.Data["partial"] != (skipped > 0) || status.Data["references_skipped"] != skipped {
-					t.Errorf("status = %#v, want partial %v, references_skipped %d", status.Data, skipped > 0, skipped)
+				if status.Data["partial"] != false {
+					t.Errorf("status = %#v, want partial false", status.Data)
 				}
-				if len(files) != maxShellStartupRefDepth+1 {
-					t.Errorf("files = %d, want %d", len(files), maxShellStartupRefDepth+1)
+				for _, key := range []string{"references_skipped", "ref_cap_reached"} {
+					if _, ok := status.Data[key]; ok {
+						t.Errorf("status has %s", key)
+					}
+				}
+				if len(files) != length+1 {
+					t.Errorf("files = %d, want %d", len(files), length+1)
 				}
 			})
 		}
@@ -1181,34 +1201,23 @@ func TestShellStartupSymlinkDirToFileIsExcluded(t *testing.T) {
 	}
 }
 
-// A reference past the referenced-file cap is left out by a limit: a record
-// with skip_reason and evidence_partial, a reference_cap issue and
-// references_skipped (U5, A10). No collection_error.
-func TestShellStartupReferenceCapIsSkipped(t *testing.T) {
+// More than the old 512 referenced files are all followed.
+func TestShellStartupManyReferencesFollowed(t *testing.T) {
 	home := t.TempDir()
 	var script bytes.Buffer
-	for i := range maxShellStartupRefFiles + 1 {
+	for i := range 513 {
 		fmt.Fprintf(&script, "source %s/missing%d\n", home, i)
 	}
 	writeShellFile(t, filepath.Join(home, ".zshrc"), script.Bytes())
 
 	status, recs := splitShellRecords(t, collectShell(t, []string{home}, nil))
-	skippedPath := fmt.Sprintf("%s/missing%d", home, maxShellStartupRefFiles)
-	var skipped []types.Record
 	for _, r := range recs {
-		if r.Data["record_kind"] == collection.ErrorRecordKind {
-			t.Errorf("collection_error record %v, want none", r.Data)
-		}
-		if r.Data["skip_reason"] != nil {
-			skipped = append(skipped, r)
+		if r.Data["record_kind"] == collection.ErrorRecordKind || r.Data["skip_reason"] != nil {
+			t.Errorf("record %v, want no collection_error and no skip_reason", r.Data)
 		}
 	}
-	if len(skipped) != 1 || skipped[0].Data["path"] != skippedPath || skipped[0].Data["evidence_partial"] != true {
-		t.Fatalf("skipped records = %v, want one partial record for %s", skipped, skippedPath)
-	}
-	if status.Data["references_skipped"] != 1 || status.Data["ref_cap_reached"] != true || !shellHasIssue(status, "reference_cap", skippedPath) {
-		t.Errorf("references_skipped = %v ref_cap_reached = %v source_issues = %v, want 1, true and a reference_cap issue",
-			status.Data["references_skipped"], status.Data["ref_cap_reached"], status.Data["source_issues"])
+	if status.Data["referenced_files_excluded"] != 513 || status.Data["partial"] != false {
+		t.Errorf("referenced_files_excluded = %v partial = %v, want 513 and false", status.Data["referenced_files_excluded"], status.Data["partial"])
 	}
 }
 
@@ -1221,4 +1230,33 @@ func TestShellStartupFilesStatusContract(t *testing.T) {
 	}}
 	statustest.Completed(t, "shell_startup_files", m, newTestCollectionRun(m))
 	statustest.SinkFailure(t, m, newTestCollectionRun(m), 1)
+}
+
+// walkDir below the root does not follow a directory that is a symbolic
+// link: it emits one link record, queues the target as a referenced file,
+// and reads nothing below the link.
+func TestShellStartupWalkDirLinkBelowRootNotFollowed(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "real")
+	writeShellFile(t, filepath.Join(target, "inside.sh"), []byte("inside\n"))
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	walk, recs := newShellStartupTestWalk()
+	walk.seen = map[string]struct{}{}
+	walk.enqueued = map[string]struct{}{}
+	tmpl := shellTarget{scope: "system", sourceType: shellStartupSourceSystemFile}
+	if err := walk.walkDir(t.Context(), link, tmpl, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(*recs) != 1 || (*recs)[0].Data["path"] != link {
+		t.Fatalf("records = %v, want one record for the link", *recs)
+	}
+	if issues, _ := (*recs)[0].Data["integrity_issues"].([]string); !slices.Contains(issues, "symbolic_link") {
+		t.Errorf("link record = %v, want a symbolic_link entry", (*recs)[0].Data)
+	}
+	if len(walk.refQueue) != 1 || walk.refQueue[0].path != target {
+		t.Errorf("reference queue = %v, want the link target %s", walk.refQueue, target)
+	}
 }

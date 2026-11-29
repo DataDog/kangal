@@ -8,7 +8,6 @@ package orchestration
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/DataDog/kangal/internal/collection"
@@ -106,10 +105,6 @@ func (s *codeSignService) verifyAppleCommands(ctx context.Context, path string, 
 	output, err := s.run(callCtx, codeSignExecutable, "--verify", "-R=anchor apple", path)
 	if callCtx.Err() != nil {
 		return result, commandAssessmentError("codesign", path, output, callCtx.Err())
-	}
-	if output.truncated {
-		result.Diagnostic = output.text
-		return result, fmt.Errorf("Apple signature verification: %w", errors.Join(errSecurityToolOutputTruncated, err))
 	}
 	if err == nil {
 		result.Status, result.SignatureValid, result.AppleAnchor = "apple", boolPointer(true), boolPointer(true)

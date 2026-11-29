@@ -33,8 +33,7 @@ import (
 	"github.com/DataDog/kangal/internal/sysretry"
 	"github.com/DataDog/kangal/internal/types"
 
-	sqlite "modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
+	_ "modernc.org/sqlite"
 
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sys/unix"
@@ -71,20 +70,6 @@ const (
 	// read first in every database that has them (tccGrantTables).
 	tccGrantsTableAccess      = "access"
 	tccGrantsTableMDMOverride = "mdm_overrides"
-
-	// tccGrantsBlobCap bounds retained blob representations. The original
-	// length and a SHA-256 over the complete bytes are always emitted, so
-	// retention loss is visible but complete content identity is preserved.
-	tccGrantsBlobCap = 4096
-
-	// tccMaxComponentBytes is the BOUNDS bytes-read limit for one staged
-	// component (database, -wal, -shm, -journal).
-	tccMaxComponentBytes = 8 << 20
-
-	// tccMaxRowsPerDatabase is the BOUNDS items-per-artifact limit on rows
-	// retained from one database across all tables. Rows past it are counted,
-	// never silently dropped.
-	tccMaxRowsPerDatabase = 4096
 
 	// maxTCCGrantsIdentifierBytes is the longest table name interpolated into
 	// SQL (an approved specification exception).
@@ -491,13 +476,12 @@ func (i tccStatInfo) Mode() os.FileMode {
 	return mode
 }
 
-// tccTableResult is how many rows of one table were emitted, how many were
-// past the row limit, and the table's read error.
+// tccTableResult is how many rows of one table were emitted and the
+// table's read error.
 // A partial row set from an interrupted iteration is kept alongside the error.
 type tccTableResult struct {
 	table   string
 	emitted int
-	skipped int
 	err     error
 }
 
@@ -519,11 +503,10 @@ type tccScopeOutcome struct {
 	// source: uf_datavault_error after an EPERM (FailureFields).
 	sourceFields map[string]any
 	// excluded is the excluded_entry of a database that macOS protects.
-	excluded    *collection.Exclusion
-	grantRows   int
-	tableRows   int
-	rowsSkipped int
-	tablesRead  int
+	excluded   *collection.Exclusion
+	grantRows  int
+	tableRows  int
+	tablesRead int
 }
 
 // failSource records text as one of the scope's errors and marks the
@@ -1274,8 +1257,8 @@ func (m tccGrantsModule) collectScope(
 	case failed > 0:
 		outcome.state = tccScopePartial
 	}
-	if outcome.state == tccScopeRead && (acq.ChangedDuringStaging || outcome.rowsSkipped > 0) {
-		// A torn staged set or rows past the limit is never a complete read.
+	if outcome.state == tccScopeRead && acq.ChangedDuringStaging {
+		// A torn staged set is never a complete read.
 		outcome.state = tccScopePartial
 	}
 
@@ -1283,13 +1266,11 @@ func (m tccGrantsModule) collectScope(
 }
 
 // tallyTCCTables records what each table yielded on the outcome — tables
-// read, rows past the limit, table errors, and the limit and torn-copy
-// notes — and returns the failed-table and emitted-row counts. A table
+// read, table errors, and the torn-copy note — and returns the failed-table and emitted-row counts. A table
 // stopped by an interruption is neither read nor failed.
 func tallyTCCTables(outcome *tccScopeOutcome, results []tccTableResult, acq tccGrantsAcquisition, scope tccGrantsScope) (failed, recovered int) {
 	for _, result := range results {
 		recovered += result.emitted
-		outcome.rowsSkipped += result.skipped
 		switch {
 		case result.err == nil:
 			// A table counts as read once all of its rows were emitted.
@@ -1312,9 +1293,6 @@ func tallyTCCTables(outcome *tccScopeOutcome, results []tccTableResult, acq tccG
 	if acq.ChangedDuringStaging {
 		outcome.errors = append(outcome.errors, "a component changed during staging, so the staged copy may be torn")
 	}
-	if outcome.rowsSkipped > 0 {
-		outcome.errors = append(outcome.errors, fmt.Sprintf("%d rows past the %d-row limit were not emitted", outcome.rowsSkipped, tccMaxRowsPerDatabase))
-	}
 	return failed, recovered
 }
 
@@ -1336,7 +1314,6 @@ func (m tccGrantsModule) finishScope(
 		"path":               outcome.scope.path,
 		"grants_emitted":     outcome.grantRows,
 		"table_rows_emitted": outcome.tableRows,
-		"rows_skipped":       outcome.rowsSkipped,
 		"tables_read_count":  outcome.tablesRead,
 	}
 	if outcome.scope.kind == "user" {
@@ -1581,27 +1558,7 @@ func (tccGrantsModule) queryTCCScope(ctx context.Context, scope tccGrantsScope, 
 		}
 	}()
 
-	// One connection carries the engine's length limit at the staging
-	// bound: a value stored in one component file cannot exceed it, so such
-	// cells still read (and are bounded by the reader), while a computed
-	// generated or default value past it fails its table read instead of
-	// being built in memory.
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		acq.FailurePhase = "open"
-		return nil, acq, fmt.Errorf("open connection: %w", err)
-	}
-	defer func() {
-		if closeErr := conn.Close(); closeErr != nil {
-			log.Debug().Err(closeErr).Str("scope", scope.kind).Msg("tcc_grants: the module cannot close the TCC database connection")
-		}
-	}()
-	if _, err := sqlite.Limit(conn, sqlite3.SQLITE_LIMIT_LENGTH, tccMaxComponentBytes); err != nil {
-		acq.FailurePhase = "open"
-		return nil, acq, fmt.Errorf("set value length limit: %w", err)
-	}
-
-	tableList, err := sqliteTableNames(ctx, conn)
+	tableList, err := sqliteTableNames(ctx, db)
 	if err != nil {
 		acq.FailurePhase = "list_tables"
 		return nil, acq, fmt.Errorf("list tables: %w", err)
@@ -1609,8 +1566,7 @@ func (tccGrantsModule) queryTCCScope(ctx context.Context, scope tccGrantsScope, 
 	acq.Tables = tableList
 	log.Debug().Str("scope", scope.kind).Int("table_count", len(tableList)).Msg("tcc_grants: the TCC database is open and its tables are known")
 
-	// Grant tables are read first so the row limit never starves them; every
-	// other table follows in name order.
+	// Grant tables are read first; every other table follows in name order.
 	var order []string
 	for _, table := range []string{tccGrantsTableAccess, tccGrantsTableMDMOverride} {
 		if slices.Contains(tableList, table) {
@@ -1629,18 +1585,16 @@ func (tccGrantsModule) queryTCCScope(ctx context.Context, scope tccGrantsScope, 
 		}
 	}
 	var results []tccTableResult
-	remaining := tccMaxRowsPerDatabase
 	for _, table := range order {
 		stopped := false
-		emitted, skipped, err := sqliteDynamicRows(ctx, conn, table, remaining, func(row, columnNames, columnValues map[string]any) error {
+		emitted, err := sqliteDynamicRows(ctx, db, table, func(row, columnNames, columnValues map[string]any) error {
 			if err := emit(&acq, table, row, columnNames, columnValues); err != nil {
 				stopped = true
 				return err
 			}
 			return nil
 		})
-		remaining -= emitted
-		results = append(results, tccTableResult{table: table, emitted: emitted, skipped: skipped, err: err})
+		results = append(results, tccTableResult{table: table, emitted: emitted, err: err})
 		if stopped {
 			// A rejected record or an interruption stops the scope.
 			break
@@ -1696,13 +1650,6 @@ func stageTCCComponents(ctx context.Context, sourcePath, stagingDir string, acq 
 			acq.FailurePhase = "stage"
 			acq.CopyError = "lstat " + filepath.Base(component) + ": " + statErr.Error()
 			return fmt.Errorf("lstat %s: %w", filepath.Base(component), statErr)
-		}
-		if fi.Size() > tccMaxComponentBytes {
-			// Above the bytes-read limit nothing is copied; the size stays
-			// visible in the scope outcome.
-			acq.FailurePhase = "stage"
-			acq.CopyError = fmt.Sprintf("%s is %d bytes, above the %d-byte staging limit", filepath.Base(component), fi.Size(), tccMaxComponentBytes)
-			return errors.New(acq.CopyError)
 		}
 		if !fi.Mode().IsRegular() {
 			// The pre-staging observation should have refused this;
@@ -1825,18 +1772,12 @@ func stageOneComponent(ctx context.Context, component string, pre os.FileInfo, s
 	if err != nil {
 		return "", 0, fmt.Errorf("create staged %s: %w", filepath.Base(component), err)
 	}
-	// The copy itself is bounded: a component that grows after its
-	// pre-open size check never stages past the limit. The digest covers
-	// exactly the bytes written to the staged copy.
+	// The digest covers exactly the bytes written to the staged copy.
 	digest := sha1.New() // #nosec G401 -- SHA-1 is the required forensic output contract.
-	n, err := io.Copy(io.MultiWriter(dst, digest), io.LimitReader(src, tccMaxComponentBytes+1))
+	n, err := io.Copy(io.MultiWriter(dst, digest), src)
 	if err != nil {
 		dst.Close()
 		return "", 0, fmt.Errorf("copy %s: %w", filepath.Base(component), err)
-	}
-	if n > tccMaxComponentBytes {
-		dst.Close()
-		return "", 0, fmt.Errorf("%s grew past the %d-byte staging limit while it was copied", filepath.Base(component), tccMaxComponentBytes)
 	}
 	if err := dst.Close(); err != nil {
 		return "", 0, fmt.Errorf("close staged %s: %w", filepath.Base(component), err)
@@ -1894,8 +1835,8 @@ func (m tccGrantsModule) emitGrant(
 	outcome *tccScopeOutcome,
 	fn func(types.Record) error,
 ) error {
-	// The row map contains only source columns (already normalized with
-	// bounded blob representations by the row reader): acquisition
+	// The row map contains only source columns (already normalized by the
+	// row reader): acquisition
 	// metadata is carried out of band, so no reserved key can collide
 	// with or suppress a real column.
 	columns := row
@@ -1921,15 +1862,10 @@ func (m tccGrantsModule) emitGrant(
 		data["columns_values"] = columnValues
 	}
 	if len(columnNames) > 0 {
-		// A column key stands in for a name that was cut or not valid UTF-8
-		// (OUT-5): the original name is kept here and the row is marked.
+		// A column key stands in for a name that is not valid UTF-8
+		// (OUT-5): the original name is kept here whole, so the row is not
+		// partial.
 		data["column_names_base64"] = maps.Clone(columnNames)
-		data["evidence_partial"] = true
-	}
-	if tccRowCellTruncated(columns) {
-		// A cell cut to its bounded form keeps its length and digest, but
-		// the row no longer carries that cell's complete content.
-		data["evidence_partial"] = true
 	}
 	if outOfRange {
 		// OUT-2: the raw value is kept, so this is a value error that sets
@@ -1960,16 +1896,6 @@ func (m tccGrantsModule) emitGrant(
 	rec := newRecord(tccGrantsModuleName, tccGrantsCategory, "kangal", collectedAt, eventTime,
 		eventDesc, tccEnvelopePath(scope.path), snapshot.Hostname(), scope.username, data)
 	return fn(rec)
-}
-
-// tccRowCellTruncated reports whether any cell was cut to its bounded form.
-func tccRowCellTruncated(columns map[string]any) bool {
-	for _, cell := range columns {
-		if m, ok := cell.(map[string]any); ok && m["truncated"] == true {
-			return true
-		}
-	}
-	return false
 }
 
 // tccGrantTables are the tables whose rows are permission grants; rows of
@@ -2019,7 +1945,6 @@ func addTCCStatus(st *collection.Status, stats *tccGrantsStats) {
 		"scopes_interrupted_skipped":         stats.scopeStateCount(tccScopeInterrupted),
 		"grants_emitted":                     stats.grantTotal(),
 		"table_rows_emitted":                 stats.outcomeTotal(func(o tccScopeOutcome) int { return o.tableRows }),
-		"rows_skipped":                       stats.outcomeTotal(func(o tccScopeOutcome) int { return o.rowsSkipped }),
 		"accounts_excluded":                  stats.accountsExcluded,
 		"homes_excluded":                     stats.homesExcluded,
 		collection.DataVaultCounter:          0, // Exclude counts each one
@@ -2152,15 +2077,9 @@ func tccClientLabel(v any) string {
 
 // --- sqlite helpers -------------------------------------------------------------
 
-// sqliteQueryer is the query surface shared by *sql.DB and *sql.Conn.
-type sqliteQueryer interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
 // sqliteTableNames lists every table in the database in sorted order so the
 // analyst sees what exists beyond what the module reads.
-func sqliteTableNames(ctx context.Context, db sqliteQueryer) ([]string, error) {
+func sqliteTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -2177,38 +2096,34 @@ func sqliteTableNames(ctx context.Context, db sqliteQueryer) ([]string, error) {
 	return names, rows.Err()
 }
 
-// sqliteDynamicRows passes up to limit rows of one table, with every column
-// the live schema exposes, to emit as each row is scanned, reusing one scan
-// buffer, and counts the rows past the limit as skipped without decoding
-// them. No row is retained.
+// sqliteDynamicRows passes every row of one table, with every column the
+// live schema exposes, to emit as each row is scanned, reusing one scan
+// buffer. No row is retained.
 // A mid-iteration failure returns after the rows already emitted; an emit
 // error stops the scan and is returned. Column and table names are
 // validated before use in SQL.
-func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limit int, emit func(row, columnNames, columnValues map[string]any) error) (emitted, skipped int, err error) {
+func sqliteDynamicRows(ctx context.Context, db *sql.DB, table string, emit func(row, columnNames, columnValues map[string]any) error) (emitted int, err error) {
 	if !isSafeSQLiteIdentifier(table) {
 		// The name is untrusted and unbounded: quote only its preview.
 		preview, _ := tccPreview(table)
-		return 0, 0, fmt.Errorf("the table name %q (%d bytes) is not a simple SQLite identifier", preview, len(table))
+		return 0, fmt.Errorf("the table name %q (%d bytes) is not a simple SQLite identifier", preview, len(table))
 	}
 	// SELECT * with rows.Columns() captures every column the live schema
 	// returns, including generated columns that PRAGMA table_info hides.
-	// Only rows within the budget are read; the rest are counted, never
-	// decoded.
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("SELECT * FROM %s LIMIT %d", quoteSQLiteIdentifier(table), max(limit, 0)))
+	rows, err := db.QueryContext(ctx, "SELECT * FROM "+quoteSQLiteIdentifier(table))
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	defer rows.Close()
 	columns, err := rows.Columns()
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	// Column names are used only as record map keys — the query is a
 	// literal SELECT * — so legal-but-unusual names (spaces, punctuation,
-	// Unicode) are kept instead of rejecting the table; a name over the
-	// cell cap is shortened once per table, keeping its complete length and
-	// digest. Only the table name is interpolated into SQL and stays
-	// validated.
+	// Unicode) are kept instead of rejecting the table; a name that is not
+	// valid UTF-8 gets a key with its length and digest, once per table.
+	// Only the table name is interpolated into SQL and stays validated.
 	keys := make([]string, len(columns))
 	used := make(map[string]bool, len(columns))
 	// Reserve unchanged names first, so a generated key never claims an
@@ -2224,8 +2139,8 @@ func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limi
 		if keys[i] == col {
 			continue
 		}
-		// The key is a bounded, JSON-safe stand-in (a long or invalid UTF-8
-		// name); the original bytes stay recoverable from the row. A stand-in
+		// The key is a JSON-safe stand-in for a name that is not valid
+		// UTF-8; the original bytes stay recoverable from the row. A stand-in
 		// equal to a real column name is numbered apart from it: SQLite
 		// rejects duplicate column names, so only a stand-in can collide.
 		key := keys[i]
@@ -2248,10 +2163,8 @@ func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limi
 	}
 	for rows.Next() {
 		if err := rows.Scan(dests...); err != nil {
-			return emitted, skipped, err
+			return emitted, err
 		}
-		// Values are normalized here so blob and text payloads are bounded
-		// before the row is emitted.
 		row := make(map[string]any, len(columns))
 		var columnValues map[string]any
 		for i, key := range keys {
@@ -2265,18 +2178,11 @@ func sqliteDynamicRows(ctx context.Context, db sqliteQueryer, table string, limi
 			}
 		}
 		if err := emit(row, columnNames, columnValues); err != nil {
-			return emitted, skipped, err
+			return emitted, err
 		}
 		emitted++
 	}
-	if err := rows.Err(); err != nil || emitted < limit {
-		return emitted, skipped, err
-	}
-	var total int
-	if err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", quoteSQLiteIdentifier(table))).Scan(&total); err != nil {
-		return emitted, skipped, fmt.Errorf("count rows past the limit: %w", err)
-	}
-	return emitted, max(total-emitted, 0), nil
+	return emitted, rows.Err()
 }
 
 // quoteSQLiteIdentifier quotes name as an SQLite identifier: it doubles
@@ -2308,10 +2214,8 @@ func isSafeSQLiteIdentifier(s string) bool {
 var jsonPointerEscaper = strings.NewReplacer("~", "~0", "/", "~1")
 
 // sqliteNormalizeValue converts scanned SQLite driver values into
-// JSON-ready shapes. Blobs, text that is not valid UTF-8 (as blobs, to keep
-// its exact bytes), and text over the cell cap retain bounded
-// representations plus their original length, full-content hash, and
-// truncation flag, so no cell enters a record at full size.
+// JSON-ready shapes. A blob, or text that is not valid UTF-8 (as a blob, to
+// keep its exact bytes), keeps all of its bytes with its length and SHA-256.
 //
 // A NaN/±Inf float or a date outside years 0–9999 becomes an encodable
 // string, and standIn is its columns_values entry (FIELD stand-in rule).
@@ -2324,9 +2228,6 @@ func sqliteNormalizeValue(v any) (normalized any, standIn map[string]any) {
 		// its exact bytes keep the blob representation.
 		if !utf8.ValidString(value) {
 			return tccBlobMeta([]byte(value)), nil
-		}
-		if len(value) > tccGrantsBlobCap {
-			return tccTextMeta(value), nil
 		}
 		return value, nil
 	case time.Time:
@@ -2346,74 +2247,28 @@ func sqliteNormalizeValue(v any) (normalized any, standIn map[string]any) {
 	}
 }
 
-// tccBlobMeta formats one blob with bounded retained representations. The
-// original length, a SHA-256 over the complete bytes, and the truncation
-// flag are always present, so retention loss is visible while complete
-// content identity is preserved.
+// tccBlobMeta formats all the bytes of one blob with their length and
+// SHA-256.
 func tccBlobMeta(data []byte) map[string]any {
-	retained := data
-	truncated := false
-	if len(data) > tccGrantsBlobCap {
-		retained = data[:tccGrantsBlobCap]
-		truncated = true
-	}
+	sum := sha256.Sum256(data)
 	return map[string]any{
-		"value":     string(retained),
-		"hex":       fmt.Sprintf("%X", retained),
-		"base64":    base64.StdEncoding.EncodeToString(retained),
-		"length":    len(data),
-		"truncated": truncated,
-		"sha256":    hex.EncodeToString(tccSHA256(data)),
+		"base64": base64.StdEncoding.EncodeToString(data),
+		"length": len(data),
+		"sha256": hex.EncodeToString(sum[:]),
 	}
 }
 
-// tccTextMeta bounds one text cell over the cell cap to a valid-UTF-8
-// prefix, with the original length and a SHA-256 over the complete text.
-func tccTextMeta(text string) map[string]any {
-	sum := sha256.Sum256([]byte(text))
-	return map[string]any{
-		"value":     tccUTF8Prefix(text, tccGrantsBlobCap),
-		"length":    len(text),
-		"truncated": true,
-		"sha256":    hex.EncodeToString(sum[:]),
-	}
-}
-
-// tccColumnKey bounds a column name used as a record key. A name over the
-// cell cap, or that is not valid UTF-8, keeps a valid-UTF-8 prefix followed
-// by its complete length and SHA-256, so two such names never collide. A
-// key equal to another column's unchanged name is numbered apart from it
+// tccColumnKey returns the record key of a column name. A name that is not
+// valid UTF-8 would encode to U+FFFD and collide with a sibling, so its key
+// is the name with U+FFFD replacements, followed by its length and SHA-256.
+// A key equal to another column's unchanged name is numbered apart from it
 // by sqliteDynamicRows.
 func tccColumnKey(name string) string {
-	valid := utf8.ValidString(name)
-	if len(name) <= tccGrantsBlobCap && valid {
+	if utf8.ValidString(name) {
 		return name
 	}
-	// A name that is not valid UTF-8 would encode to U+FFFD and collide
-	// with a sibling, so it gets the digest form at any length.
 	sum := sha256.Sum256([]byte(name))
-	prefix := name
-	if len(name) > tccGrantsBlobCap {
-		prefix = tccUTF8Prefix(name, tccGrantsBlobCap-128)
-	}
-	return fmt.Sprintf("%s…[%d bytes, sha256:%s]", strings.ToValidUTF8(prefix, "�"), len(name), hex.EncodeToString(sum[:]))
-}
-
-// tccUTF8Prefix returns the longest prefix of s of at most n bytes that
-// ends on a rune boundary.
-func tccUTF8Prefix(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
-
-func tccSHA256(data []byte) []byte {
-	sum := sha256.Sum256(data)
-	return sum[:]
+	return fmt.Sprintf("%s…[%d bytes, sha256:%s]", strings.ToValidUTF8(name, "�"), len(name), hex.EncodeToString(sum[:]))
 }
 
 // tccStripPath unwraps path-bearing filesystem errors so structured log
