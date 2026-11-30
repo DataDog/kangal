@@ -41,7 +41,7 @@ func TestFilesystemTimelineProtectedDirectoriesAreExcludedNotPartial(t *testing.
 			{exclusion: &vault},
 			{exclusion: &protected},
 		},
-		summary: collection.FilesystemSummary{IssueCount: 3, KeptEvidenceIssueCount: 3, Issues: issues},
+		summary: collection.FilesystemSummary{Issues: issues},
 	}
 	var emitted []types.Record
 	if err := (module{}).Stream(t.Context(), newTimelineTestRun(t, handle), func(record types.Record) error {
@@ -108,7 +108,7 @@ func timelineProtectedHandle(t *testing.T) *fakeTimelineFilesystemHandle {
 	}
 	return &fakeTimelineFilesystemHandle{
 		deliveries: []timelineTestDelivery{{candidate: &entry}, {exclusion: &exclusion}},
-		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+		summary:    collection.FilesystemSummary{Issues: []collection.FilesystemIssue{issue}},
 	}
 }
 

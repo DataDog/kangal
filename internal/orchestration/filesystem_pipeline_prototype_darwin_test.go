@@ -197,7 +197,7 @@ func runFilesystemPipeline(ctx context.Context, root, outputPath, variant string
 		}
 		var handles map[string]collection.FilesystemHandle
 		var err error
-		source, handles, err = newFilesystemSource(ctx, request, func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil }, walk, filesystemQueueCapacity, filesystemIssueLimit)
+		source, handles, err = newFilesystemSource(ctx, request, func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil }, walk, filesystemQueueCapacity)
 		if err != nil {
 			return nil, nil, err
 		}

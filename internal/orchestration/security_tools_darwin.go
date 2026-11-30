@@ -10,12 +10,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -63,49 +61,19 @@ func (l *securityToolLimiter) release() {
 }
 
 type securityCommandOutput struct {
-	text      string
-	truncated bool
+	text string
 }
 
 type securityCommandRunner func(context.Context, string, ...string) (securityCommandOutput, error)
 
-type boundedCommandBuffer struct {
-	mu        sync.Mutex
-	buffer    bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *boundedCommandBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	original := len(p)
-	remaining := b.limit - b.buffer.Len()
-	if remaining <= 0 {
-		b.truncated = b.truncated || original > 0
-		return original, nil
-	}
-	if len(p) > remaining {
-		p = p[:remaining]
-		b.truncated = true
-	}
-	_, _ = b.buffer.Write(p)
-	return original, nil
-}
-
-func (b *boundedCommandBuffer) output() securityCommandOutput {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return securityCommandOutput{text: b.buffer.String(), truncated: b.truncated}
-}
-
 func runSecurityCommand(ctx context.Context, executable string, args ...string) (securityCommandOutput, error) {
-	// The security tools keep all of their output (OUT-7, BOUNDS): the buffer
-	// has no effective limit, so output().truncated stays false.
-	buffer := &boundedCommandBuffer{limit: math.MaxInt}
+	// The security tools keep all of their output (OUT-7, BOUNDS). Stdout and
+	// Stderr share one writer, so exec.Cmd calls Write from one goroutine at
+	// a time.
+	var buffer bytes.Buffer
 	cmd := exec.CommandContext(ctx, executable, args...)
-	cmd.Stdout = buffer
-	cmd.Stderr = buffer
+	cmd.Stdout = &buffer
+	cmd.Stderr = &buffer
 	cmd.WaitDelay = securityToolWaitDelay
 	cmd.Dir = string(filepath.Separator)
 	cmd.Env = []string{
@@ -114,7 +82,7 @@ func runSecurityCommand(ctx context.Context, executable string, args ...string) 
 		"LC_ALL=C",
 	}
 	err := cmd.Run()
-	output := buffer.output()
+	output := securityCommandOutput{text: buffer.String()}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return output, context.Cause(ctx)
 	}

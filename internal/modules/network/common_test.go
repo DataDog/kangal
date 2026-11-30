@@ -110,9 +110,6 @@ func requireStderrPointers(t *testing.T, status types.Record, want map[string]st
 		}
 		got[path] = text
 	}
-	if _, ok := status.Data["source_issues_truncated"]; ok {
-		t.Errorf("source_issues_truncated present, want the full sample")
-	}
 	if len(got) != len(want) {
 		t.Errorf("stderr issues = %d, want %d", len(got), len(want))
 	}

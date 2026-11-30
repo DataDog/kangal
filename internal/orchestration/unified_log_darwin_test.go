@@ -11,7 +11,9 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -66,7 +68,7 @@ func (c *unifiedLogRunnerCapture) run(ctx context.Context, args []string, env []
 			c.waited.Store(true)
 			return c.waitErr
 		},
-		stderr: func() (string, bool) { return c.stderr, false },
+		stderr: func() string { return c.stderr },
 	}, nil
 }
 
@@ -682,6 +684,45 @@ func TestUnifiedLogSourceReportsStartReadAndWaitPhases(t *testing.T) {
 	})
 }
 
+// The default runner keeps the whole stderr text. The stand-in program writes
+// more than the old 64 KiB stderr limit, and the summary keeps all of it.
+func TestUnifiedLogDefaultRunnerKeepsWholeStderr(t *testing.T) {
+	dir := t.TempDir()
+	want := strings.Repeat("log: diagnostic line\n", 8<<10) + "last line"
+	if len(want) <= 64<<10 {
+		t.Fatalf("stderr text is %d bytes, want more than 64 KiB", len(want))
+	}
+	stderrPath := filepath.Join(dir, "stderr.txt")
+	if err := os.WriteFile(stderrPath, []byte("\n"+want+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	program := filepath.Join(dir, "log")
+	script := "#!/bin/sh\nexec cat '" + stderrPath + "' >&2\n"
+	if err := os.WriteFile(program, []byte(script), 0o700); err != nil { // #nosec G306 -- the test program must be executable.
+		t.Fatal(err)
+	}
+	original := unifiedLogBinary
+	unifiedLogBinary = program
+	t.Cleanup(func() { unifiedLogBinary = original })
+
+	source, handles, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), defaultUnifiedLogRunner, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	if err := source.Prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	result := consumeUnifiedLog(t, handles["unifiedlogs"])
+	if err := source.Run(t.Context()); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	got := receiveUnifiedLogResult(t, result)
+	if got.summary.Stderr != want {
+		t.Errorf("summary.Stderr has %d bytes, want %d bytes of the program stderr", len(got.summary.Stderr), len(want))
+	}
+}
+
 func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t *testing.T) {
 	t.Run("default runner marks release before process start", func(t *testing.T) {
 		ctx, cancel := context.WithCancelCause(t.Context())
@@ -758,7 +799,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 					<-ctx.Done()
 					return context.Cause(ctx)
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
@@ -798,7 +839,7 @@ func TestUnifiedLogSourceCancellationDistinguishesReleaseFromCollectionCancel(t 
 					<-allowWait
 					return errWait
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
@@ -948,7 +989,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 					<-ctx.Done()
 					return errors.New("signal: killed")
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 	}
@@ -1016,7 +1057,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 			return &unifiedLogProcess{
 				stdout: io.NopCloser(strings.NewReader("")),
 				wait:   func() error { return errWait },
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		source, _, err := newUnifiedLogSource(t.Context(), singleAllUnifiedLogRequest(), runner, 4)
@@ -1046,7 +1087,7 @@ func TestUnifiedLogSourceCollectionCancelIsNotSourceFailure(t *testing.T) {
 					<-ctx.Done()
 					return errWait
 				},
-				stderr: func() (string, bool) { return "", false },
+				stderr: func() string { return "" },
 			}, nil
 		}
 		collectionCtx, cancelCollection := context.WithCancel(t.Context())
@@ -1142,7 +1183,7 @@ func TestFocusedLogLifetime(t *testing.T) {
 		return &unifiedLogProcess{
 			stdout: stdout,
 			wait:   func() error { return nil },
-			stderr: func() (string, bool) { return "", false },
+			stderr: func() string { return "" },
 		}, nil
 	}
 	request := unifiedLogRequest{
@@ -1256,7 +1297,7 @@ func blockingUnifiedLogRunner(started chan<- struct{}) unifiedLogRunner {
 				<-ctx.Done()
 				return context.Cause(ctx)
 			},
-			stderr: func() (string, bool) { return "", false },
+			stderr: func() string { return "" },
 		}, nil
 	}
 }

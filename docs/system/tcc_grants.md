@@ -127,8 +127,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 |---|---|---|
 | Simple SQLite table name | 128 bytes | The module does not read the table. The scope outcome records that the table name is not a simple SQLite identifier, and the scope is `partial`. |
 | Table name in an error and envelope source path | 4096 bytes | The module keeps a preview with the length. The full database path stays in `data`. |
-| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits it into chunks. The status record drops issues from the end of `source_issues` instead, and it keeps every other value. |
-| Listed source issues | 1,024 entries, and the record size | `source_issues_truncated` is `true`. `source_issue_count` counts every issue. The module still processed each omitted home. |
+| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits it into chunks. This includes the status record with all its `source_issues`. |
 | `dscl` run time | 5 seconds | `dscl` is a failed source, and the filesystem fallback runs. |
 
 ## Field reference

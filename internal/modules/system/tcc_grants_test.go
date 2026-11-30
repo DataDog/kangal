@@ -1789,37 +1789,27 @@ func TestTCCIssueHomeScopes(t *testing.T) {
 	}
 }
 
-// The status record lists at most collection.MaxStatusIssues source issues
-// and flags the omission.
-// A full list alone does not set partial (OUT-4); an omitted issue that lost
-// evidence still does.
-func TestTCCStatusDiscoveryIssuesBounded(t *testing.T) {
-	for _, tc := range []struct {
-		issues, listed int
-		truncated      bool
-		lastLossy      bool
-	}{
-		{issues: collection.MaxStatusIssues, listed: collection.MaxStatusIssues},
-		{issues: collection.MaxStatusIssues + 1, listed: collection.MaxStatusIssues, truncated: true},
-		{issues: collection.MaxStatusIssues + 1, listed: collection.MaxStatusIssues, truncated: true, lastLossy: true},
-	} {
-		discovered := make([]tccSourceIssue, tc.issues)
+// The status record lists every source issue. A full list alone does not
+// set partial (OUT-4); an issue that lost evidence does.
+func TestTCCStatusListsEveryDiscoveryIssue(t *testing.T) {
+	const count = 2000
+	for _, lastLossy := range []bool{false, true} {
+		discovered := make([]tccSourceIssue, count)
 		for i := range discovered {
 			discovered[i] = tccSourceIssue{kind: "home_without_account", path: fmt.Sprintf("/Users/u%d", i), err: "no directory-service account publishes this home"}
 		}
-		if tc.lastLossy {
+		if lastLossy {
 			// A symlinked home loses its database, so the issue sets partial.
 			discovered[len(discovered)-1].kind = "home_symlink"
 			discovered[len(discovered)-1].partial = true
 		}
 		status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccGrantsStats{sourceIssues: discovered})
 		listed, _ := status.Data["source_issues"].([]map[string]any)
-		flag, flagged := status.Data["source_issues_truncated"]
-		if len(listed) != tc.listed || flagged != tc.truncated || (flagged && flag != true) {
-			t.Errorf("%d issues: listed %d, truncated %v (present %v); want %d, %v", tc.issues, len(listed), flag, flagged, tc.listed, tc.truncated)
+		if len(listed) != count || status.Data["source_issue_count"] != count {
+			t.Errorf("last lossy %v: listed %d, source_issue_count %v; want %d", lastLossy, len(listed), status.Data["source_issue_count"], count)
 		}
-		if status.Data["partial"] != tc.lastLossy {
-			t.Errorf("%d issues (last lossy %v): partial = %v, want %v", tc.issues, tc.lastLossy, status.Data["partial"], tc.lastLossy)
+		if status.Data["partial"] != lastLossy {
+			t.Errorf("last lossy %v: partial = %v, want %v", lastLossy, status.Data["partial"], lastLossy)
 		}
 	}
 }
@@ -2882,52 +2872,40 @@ func TestTCCStageOpenRefusesAncestorSymlink(t *testing.T) {
 	}
 }
 
-// Each status issue entry keeps its full path and error, and the status
-// record stays under the output limit: Finish drops issues from the sample.
-func TestTCCStatusIssueEntriesBounded(t *testing.T) {
+// Each status issue entry keeps its full path and error, also when the
+// status record is larger than one output line. The output writer splits a
+// large record into chunks with no loss.
+func TestTCCStatusIssueEntriesKeptWhole(t *testing.T) {
 	t.Run("oversized entry", func(t *testing.T) {
-		values := map[string]string{
-			"path":  "/" + strings.Repeat("h", 1<<20),
-			"error": strings.Repeat("e", 1<<20),
-		}
+		path := "/" + strings.Repeat("h", 1<<20)
+		errText := strings.Repeat("e", 1<<20)
 		stats := &tccGrantsStats{sourceIssues: []tccSourceIssue{
-			{kind: "unusable_uid", path: values["path"], err: values["error"], partial: true},
+			{kind: "unusable_uid", path: path, err: errText, partial: true},
 			{kind: "home_without_account", path: "/Users/short", err: "no directory-service account publishes this home"},
 		}}
 		status := tccTestStatus(time.Now(), collection.Snapshot{}, stats)
-		line, err := status.JSONLine()
-		if err != nil || len(line) > tccTestMaxRecordBytes {
-			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, tccTestMaxRecordBytes)
+		issues, _ := status.Data["source_issues"].([]map[string]any)
+		if len(issues) != 2 || issues[0]["path"] != path || issues[0]["error"] != errText {
+			t.Fatalf("source_issues = %d entries, want 2 with the first kept whole", len(issues))
 		}
-		// The first issue does not fit, so Finish drops the sample from its
-		// tail. The count stays complete.
-		if issues, _ := status.Data["source_issues"].([]map[string]any); len(issues) != 0 {
-			t.Errorf("source_issues = %d entries, want 0", len(issues))
-		}
-		if status.Data["source_issue_count"] != 2 || status.Data["source_issues_truncated"] != true || status.Data["partial"] != true {
-			t.Errorf("source_issue_count/truncated/partial = %v/%v/%v, want 2/true/true",
-				status.Data["source_issue_count"], status.Data["source_issues_truncated"], status.Data["partial"])
+		if status.Data["source_issue_count"] != 2 || status.Data["partial"] != true {
+			t.Errorf("source_issue_count/partial = %v/%v, want 2/true",
+				status.Data["source_issue_count"], status.Data["partial"])
 		}
 	})
 	t.Run("full list of large entries", func(t *testing.T) {
 		large := strings.Repeat("x", 8<<10)
-		issues := make([]tccSourceIssue, collection.MaxStatusIssues)
+		issues := make([]tccSourceIssue, 200)
 		for i := range issues {
 			issues[i] = tccSourceIssue{kind: "unusable_uid", path: "/" + large, err: large, partial: true}
 		}
 		status := tccTestStatus(time.Now(), collection.Snapshot{}, &tccGrantsStats{sourceIssues: issues})
 		line, err := status.JSONLine()
-		if err != nil || len(line) > tccTestMaxRecordBytes {
-			t.Fatalf("status record: %d bytes, error %v, want <= %d", len(line), err, tccTestMaxRecordBytes)
+		if err != nil || len(line) <= tccTestMaxRecordBytes {
+			t.Fatalf("status record: %d bytes, error %v, want a record over %d", len(line), err, tccTestMaxRecordBytes)
 		}
-		// The byte budget bounds the list: some entries
-		// are listed, the omission is flagged, and nothing was collapsed.
-		listed, _ := status.Data["source_issues"].([]map[string]any)
-		if len(listed) == 0 || len(listed) >= len(issues) {
-			t.Errorf("listed %d of %d issues, want some but not all", len(listed), len(issues))
-		}
-		if status.Data["source_issues_truncated"] != true {
-			t.Errorf("source_issues_truncated = %v, want true", status.Data["source_issues_truncated"])
+		if listed, _ := status.Data["source_issues"].([]map[string]any); len(listed) != len(issues) {
+			t.Errorf("listed %d of %d issues, want all", len(listed), len(issues))
 		}
 	})
 }
@@ -2976,8 +2954,7 @@ func TestTCCSearchOnlyFoldersReportAbsent(t *testing.T) {
 }
 
 // The status record keeps every failed source and its full text, and it is
-// partial. Finish keeps the record under the output limit by dropping
-// issues only; the output writer splits a record that is still too large.
+// partial. The output writer splits a large record.
 func TestTCCStatusRecordKeepsFailedSources(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

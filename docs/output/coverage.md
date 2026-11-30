@@ -47,8 +47,7 @@ walker records can be different from the device ID that `stat` gives. Each obser
 Module content readers use their own integrity checks without replacing the
 walker observation.
 
-Each consumer summary counts all issues and gives a bounded sample of issue
-descriptions. The timeline also receives every non-symlink coverage failure.
+Each consumer summary lists every issue. The timeline also receives every non-symlink coverage failure.
 Its module emits coverage records for those failures and terminal source failures.
 A path that macOS protects gets an `excluded_entry` record, not a coverage
 record. A `firmlink_not_present` issue gets no record.

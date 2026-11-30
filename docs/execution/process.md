@@ -847,7 +847,7 @@ True because the production ps and lsof invocations run concurrently
 
 **Source:** lsof stderr
 
-The full stderr of the lsof run, with no cap. Kangal removes the leading and trailing white space. The key is only present when lsof printed stderr. Each line is also a `source_issues` entry of kind `stderr`. But the shared issue sample has a limit, so use this key for the complete text.
+The full stderr of the lsof run, with no cap. Kangal removes the leading and trailing white space. The key is only present when lsof printed stderr. Each line is also a `source_issues` entry of kind `stderr`.
 
 ### `data.ps_stderr`
 

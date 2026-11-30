@@ -879,11 +879,11 @@ func TestStatusContractNetworkConnections(t *testing.T) {
 	})
 }
 
-// TestNetworkConnectionsKeepsStderrAboveStatusLimit checks R17: the status
-// keeps the full stderr of each command in a descriptive key, also when the
-// stderr is larger than the status record limit. Each stderr issue stays in
-// the sample as a short pointer to its key.
-func TestNetworkConnectionsKeepsStderrAboveStatusLimit(t *testing.T) {
+// TestNetworkConnectionsKeepsLargeStderr checks R17: the status keeps the
+// full stderr of each command in a descriptive key, also when the stderr is
+// larger than one output line. Each stderr issue in source_issues is a short
+// pointer to its key.
+func TestNetworkConnectionsKeepsLargeStderr(t *testing.T) {
 	out := lsofFixture([]string{"p100", "cserver", "u501", "Lalice", "f3", "tIPv4", "PTCP", "n127.0.0.1:8080", "TST=LISTEN"})
 	lsofStderr := "lsof: " + strings.Repeat("w", 1<<20)
 	pathStderr := "lsof path: " + strings.Repeat("p", 1<<20)

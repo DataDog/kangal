@@ -198,12 +198,11 @@ type UnifiedLogSummary struct {
 	BackpressureEvents   int
 	BackpressureDuration time.Duration
 
-	Stderr          string
-	StderrTruncated bool
-	PrepareError    string
-	StartError      string
-	ReadError       string
-	WaitError       string
+	Stderr       string
+	PrepareError string
+	StartError   string
+	ReadError    string
+	WaitError    string
 }
 
 // UnifiedLogHandle consumes the pre-registered bounded stream for one selected

@@ -366,9 +366,9 @@ every item on each review of this page, per
 - document `filesystem_entry`, `coverage_error`, `excluded_entry`, and `collection_status`,
   including every nested observation and coverage field and every status
   field that the module adds;
-- distinguish the bounded status issue sample
+- distinguish the status issue list
   ([orchestration contract](../../references/kangal-collection-orchestration/filesystem.md#darwin-filesystem-streaming))
-  from the complete streamed non-symlink coverage-error records;
+  from the streamed non-symlink coverage-error records;
 - explain that a mount or validated duplicate firmlink is a visible boundary
   entry with no timeline descent, while unique Data paths remain in scope;
 - explain one `fstat` per opened directory and the rare

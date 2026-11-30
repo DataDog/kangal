@@ -119,15 +119,13 @@ When changing this contract, test at least:
   birth time remains the Unix epoch and does not trigger a fallback;
 - directory symlinks are not followed, matching symlinks and other non-regular
   entries retain evidence without target reads, and root/directory/bulk/entry/
-  readlink coverage issues produce exact totals plus up to 1,024 retained issue
-  details;
+  readlink coverage issues each appear in the summary;
 - a symlink that is not followed counts in `symlinks_excluded`, is not an
   issue and does not make collection status partial; the npm parser can still try a routed package-slot target manifest
   explicitly, but the record remains partial because target packages are
   unexpanded, unless the target is in a routed pnpm store;
-- the timeline route receives every coverage failure even after the
-  1,024-detail summary sample is full, preserves a related candidate when one is
-  available, and applies the same bounded queue pressure as candidate delivery;
+- the timeline route receives every coverage failure, preserves a related
+  candidate when one is available, and applies the same bounded queue pressure as candidate delivery;
 - `filesystem_timeline` emits each complete observation and coverage failure
   inline, performs no open or enrichment, uses available modification time or
   a counted collection-time fallback, retains no catalog or spool, and emits

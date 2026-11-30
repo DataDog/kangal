@@ -95,7 +95,7 @@ func TestFilesystemTimelineCaseAliasRespectsMountBoundary(t *testing.T) {
 				t.Fatalf("partition alias was not recognized: %v", err)
 			}
 			return nil
-		}, 8, filesystemIssueLimit)
+		}, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestFilesystemTimelineRootNormalizationFailurePreservesOtherConsumers(t *te
 				return fn(path, filesystemTestDirEntry{name: path, typeMode: fs.ModeDir}, nil)
 			}
 			return getattrlistbulkWalkDir(path, fn)
-		}, 8, filesystemIssueLimit)
+		}, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestFilesystemTimelineRootNormalizationFailurePreservesOtherConsumers(t *te
 	if paths := filesystemCandidatePaths(ide.candidates); !slices.Equal(paths, []string{file}) {
 		t.Errorf("IDE paths = %v, want %s", paths, file)
 	}
-	if ide.summary.IssueCount != 0 {
+	if len(ide.summary.Issues) != 0 {
 		t.Errorf("IDE inherited timeline failure: %+v", ide.summary)
 	}
 }

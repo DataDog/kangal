@@ -84,7 +84,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 
 | Limit | Value | Effect when reached |
 |---|---|---|
-| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits a large record into chunks. The status record keeps every other value. |
+| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits a large record into chunks. This includes the status record. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
 | Tracked executions | 1024 processes | The module forgets the oldest process. A later exit event of that process becomes an execution with `exit_trailer_ambiguous`. |

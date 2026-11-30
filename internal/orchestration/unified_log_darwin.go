@@ -24,10 +24,12 @@ import (
 	"github.com/DataDog/kangal/internal/collection"
 )
 
+// unifiedLogBinary is a variable so that a test can run the default runner
+// against a stand-in program.
+var unifiedLogBinary = "/usr/bin/log"
+
 const (
-	unifiedLogBinary        = "/usr/bin/log"
 	unifiedLogQueueCapacity = 16
-	unifiedLogStderrBytes   = 64 << 10
 	unifiedLogWaitDelay     = 5 * time.Second
 
 	// unifiedLogSudoPredicate reduces a focused query to sudo command
@@ -100,7 +102,7 @@ var (
 type unifiedLogProcess struct {
 	stdout io.ReadCloser
 	wait   func() error
-	stderr func() (string, bool)
+	stderr func() string
 }
 
 type unifiedLogRunner func(context.Context, []string, []string) (*unifiedLogProcess, error)
@@ -520,9 +522,7 @@ func (s *unifiedLogSource) Run(ctx context.Context) (returnErr error) {
 		stopProcess(readErr)
 	}
 	waitErr := proc.wait()
-	stderr, stderrTruncated := proc.stderr()
-	summary.Stderr = strings.TrimSpace(stderr)
-	summary.StderrTruncated = stderrTruncated
+	summary.Stderr = strings.TrimSpace(proc.stderr())
 
 	processCause := context.Cause(processCtx)
 	lastRelease := s.noConsumers() && errors.Is(processCause, errUnifiedLogLastRelease)
@@ -1047,7 +1047,9 @@ func containsAny(value string, candidates ...string) bool {
 }
 
 func defaultUnifiedLogRunner(ctx context.Context, args []string, env []string) (*unifiedLogProcess, error) {
-	stderr := &boundedCommandBuffer{limit: unifiedLogStderrBytes}
+	// Wait returns after the stderr copy ends, so stderr() reads a complete
+	// buffer.
+	var stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, unifiedLogBinary, args...)
 	var killedByLastRelease atomic.Bool
 	cmd.Cancel = func() error {
@@ -1059,7 +1061,7 @@ func defaultUnifiedLogRunner(ctx context.Context, args []string, env []string) (
 	}
 	cmd.Env = slices.Clone(env)
 	cmd.Dir = "/"
-	cmd.Stderr = stderr
+	cmd.Stderr = &stderr
 	cmd.WaitDelay = unifiedLogWaitDelay
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -1080,10 +1082,7 @@ func defaultUnifiedLogRunner(ctx context.Context, args []string, env []string) (
 			}
 			return err
 		},
-		stderr: func() (string, bool) {
-			output := stderr.output()
-			return output.text, output.truncated
-		},
+		stderr: stderr.String,
 	}, nil
 }
 

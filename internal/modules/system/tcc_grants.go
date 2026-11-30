@@ -1930,7 +1930,7 @@ func tccGrantTime(columns map[string]any, collectedAt time.Time, table string) (
 // addTCCStatus writes the module counters and the source issues to st
 // (OUT-4). A scope state that loses evidence is an _errors or _skipped
 // counter, so it sets partial. Emit counts the records with
-// evidence_partial: true. Finish keeps the record under the output limit.
+// evidence_partial: true. The output writer splits a large record.
 func addTCCStatus(st *collection.Status, stats *tccGrantsStats) {
 	for counter, n := range map[string]int{
 		"scope_count":                        stats.scopesTotal,

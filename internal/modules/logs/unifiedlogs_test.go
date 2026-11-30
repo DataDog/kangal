@@ -586,7 +586,6 @@ this is not json
 		QueueCapacity:        32,
 		BackpressureEvents:   2,
 		BackpressureDuration: 15*time.Millisecond + 900*time.Microsecond,
-		StderrTruncated:      true,
 	})
 	handle.query.End = end
 
@@ -616,7 +615,6 @@ this is not json
 		"backpressure_events":      2,
 		"backpressure_duration_ms": int64(15),
 		"stderr":                   "provider warning",
-		"stderr_truncated":         true,
 	}
 	for key, wantValue := range want {
 		if got := status.Data[key]; got != wantValue {

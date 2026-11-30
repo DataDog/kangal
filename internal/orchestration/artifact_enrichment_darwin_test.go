@@ -1388,19 +1388,8 @@ func TestRunSecurityCommandKeepsWholeOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runSecurityCommand() error = %v", err)
 	}
-	if want := strings.Repeat("a", size) + "diagnostic\n"; output.text != want || output.truncated {
-		t.Fatalf("output length = %d truncated = %v, want %d bytes whole", len(output.text), output.truncated, len(want))
-	}
-}
-
-func TestBoundedCommandBuffer(t *testing.T) {
-	buffer := &boundedCommandBuffer{limit: 4}
-	if n, err := buffer.Write([]byte("abcdefgh")); err != nil || n != 8 {
-		t.Fatalf("Write() = (%d, %v), want (8, nil)", n, err)
-	}
-	output := buffer.output()
-	if output.text != "abcd" || !output.truncated {
-		t.Fatalf("output = %#v, want bounded truncated text", output)
+	if want := strings.Repeat("a", size) + "diagnostic\n"; output.text != want {
+		t.Fatalf("output length = %d, want %d bytes whole", len(output.text), len(want))
 	}
 }
 

@@ -787,7 +787,7 @@ func TestIDEAutomationStreamRefusesChangedCandidateBeforeRead(t *testing.T) {
 func TestIDEAutomationStreamProviderFailureSummaryEmitsStatus(t *testing.T) {
 	sourceErr := &collection.FilesystemSourceError{Phase: collection.FilesystemErrorWalk, Path: "/Users", Err: fs.ErrPermission}
 	handle := &fakeIDEFilesystemHandle{
-		summary: collection.FilesystemSummary{WalkError: sourceErr.Error(), IssueCount: 1},
+		summary: collection.FilesystemSummary{WalkError: sourceErr.Error()},
 	}
 	records := streamIDEAutomationTest(t, handle)
 	if err := statustest.Validate(records); err != nil {
@@ -1146,15 +1146,13 @@ func TestIDEFilesystemMetadataIssuesUseOnlyAvailableComparableFields(t *testing.
 	}
 }
 
-func TestIDEAutomationStatusIncludesRetainedIssues(t *testing.T) {
+func TestIDEAutomationStatusIncludesWalkerIssues(t *testing.T) {
 	handle := &fakeIDEFilesystemHandle{summary: collection.FilesystemSummary{
-		IssueCount:      2,
-		Issues:          []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
-		IssuesTruncated: true,
+		Issues: []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
 	}}
 	records := streamIDEAutomationTest(t, handle)
 	status := records[0].Data
-	if status["source_issue_count"] != 2 || status["source_issues_truncated"] != true {
+	if status["source_issue_count"] != 1 {
 		t.Errorf("status issue summary = %#v", status)
 	}
 	if !strings.Contains(status["source_issues"].([]map[string]any)[0]["error"].(string), "denied") {
@@ -1162,7 +1160,7 @@ func TestIDEAutomationStatusIncludesRetainedIssues(t *testing.T) {
 	}
 }
 
-func TestIDEAutomationStatusUsesExactWalkerIssueCount(t *testing.T) {
+func TestIDEAutomationStatusPartialOnlyForWalkerIssues(t *testing.T) {
 	tests := []struct {
 		name    string
 		summary collection.FilesystemSummary
@@ -1170,15 +1168,14 @@ func TestIDEAutomationStatusUsesExactWalkerIssueCount(t *testing.T) {
 	}{
 		{
 			name:    "only excluded symlinks",
-			summary: collection.FilesystemSummary{SymlinksExcluded: collection.MaxStatusIssues + 1},
+			summary: collection.FilesystemSummary{SymlinksExcluded: 2000},
 			want:    false,
 		},
 		{
-			name: "one unretained coverage issue exists",
+			name: "one coverage issue exists",
 			summary: collection.FilesystemSummary{
-				IssueCount:       1,
-				IssuesTruncated:  true,
-				SymlinksExcluded: collection.MaxStatusIssues + 1,
+				Issues:           []collection.FilesystemIssue{{Kind: collection.FilesystemIssueWalk, Path: "/Users/a", Error: "denied"}},
+				SymlinksExcluded: 2000,
 			},
 			want: true,
 		},
@@ -1239,7 +1236,7 @@ func TestIDEAutomationRecordsWalkerExclusions(t *testing.T) {
 	exclusion, _ := collection.FilesystemIssueExclusion(issue, nil)
 	records := streamIDEAutomationTest(t, &fakeIDEFilesystemHandle{
 		exclusions: []collection.Exclusion{exclusion},
-		summary:    collection.FilesystemSummary{IssueCount: 1, KeptEvidenceIssueCount: 1, Issues: []collection.FilesystemIssue{issue}},
+		summary:    collection.FilesystemSummary{Issues: []collection.FilesystemIssue{issue}},
 	})
 	excluded := 0
 	for _, record := range records {

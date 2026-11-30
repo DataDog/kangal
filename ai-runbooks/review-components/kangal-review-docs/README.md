@@ -272,7 +272,7 @@ points:
   successful fallback type
   recovery with the `getattrlistbulk+fstatat` source and original diagnostic,
   failed and identity-mismatched fallback metadata preservation, unspecified
-  entry order, fixed module queues, immediate routing, bounded pressure/issues,
+  entry order, fixed module queues, immediate routing, bounded pressure, every issue,
   and inline module parsing;
 - every filesystem candidate exposes the complete walker observation, every
   module record made from it includes that observation, and the module owns

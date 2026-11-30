@@ -25,10 +25,7 @@ import (
 	"github.com/DataDog/kangal/internal/sysretry"
 )
 
-const (
-	filesystemQueueCapacity = 64
-	filesystemIssueLimit    = collection.MaxStatusIssues
-)
+const filesystemQueueCapacity = 64
 
 var (
 	errFilesystemNotPrepared   = errors.New("shared filesystem source is not prepared")
@@ -86,10 +83,8 @@ type filesystemConsumerStats struct {
 	symlinksExcluded     int
 	mountBoundaries      int
 	firmlinkDuplicates   int
-	keptEvidenceIssues   int
 	backpressureEvents   int
 	backpressureDuration time.Duration
-	issueCount           int
 	issues               []collection.FilesystemIssue
 }
 
@@ -200,7 +195,6 @@ type filesystemSource struct {
 	canonicalRoot         func(string) (string, error)
 	// rootWithFullDiskAccess runs only after an EPERM walk error.
 	rootWithFullDiskAccess func() bool
-	issueLimit             int
 	onBackpressure         func(string)
 	consumers              []*filesystemConsumer
 	byModule               map[string]*filesystemConsumer
@@ -230,7 +224,6 @@ func newFilesystemResource(ctx context.Context, request filesystemRequest) (live
 		defaultFilesystemRoots,
 		parallelFilesystemWalkDir,
 		filesystemQueueCapacity,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -257,7 +250,6 @@ func newFilesystemSource(
 	discoverRoots filesystemRootDiscovery,
 	walkDir filesystemWalkDir,
 	queueCapacity int,
-	issueLimit int,
 ) (*filesystemSource, map[string]collection.FilesystemHandle, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -270,9 +262,6 @@ func newFilesystemSource(
 	}
 	if queueCapacity <= 0 {
 		return nil, nil, fmt.Errorf("filesystem queue capacity must be positive")
-	}
-	if issueLimit <= 0 {
-		return nil, nil, fmt.Errorf("filesystem issue limit must be positive")
 	}
 	if len(request.interests) == 0 {
 		return nil, nil, fmt.Errorf("filesystem source requires at least one interest")
@@ -295,7 +284,6 @@ func newFilesystemSource(
 		observePartition:       lstatFilesystemCandidate,
 		canonicalRoot:          canonicalFilesystemRoot,
 		rootWithFullDiskAccess: collection.RootWithFullDiskAccess,
-		issueLimit:             issueLimit,
 		byModule:               make(map[string]*filesystemConsumer, len(request.consumers)),
 		matches:                make([]filesystemConsumerMatch, 0, len(request.consumers)),
 		activeConsumers:        len(request.consumers),
@@ -1607,12 +1595,11 @@ func (s *filesystemSource) addIssue(
 	candidate *collection.FilesystemCandidate,
 	streamCoverage bool,
 ) {
-	consumer.stats.issueCount++
+	consumer.stats.issues = append(consumer.stats.issues, issue)
 	// An issue that keeps evidence is not a coverage loss. When it is a path
 	// that the walker excluded by design, the consumer gets it as one
 	// exclusion, and Consume counts it when the module does not take it.
 	if collection.IssueKeepsEvidence(string(issue.Kind)) {
-		consumer.stats.keptEvidenceIssues++
 		if exclusion, ok := collection.FilesystemIssueExclusion(issue, candidate); ok {
 			_ = s.sendDelivery(s.ctx, consumer, filesystemDelivery{exclusion: exclusion, excluded: true})
 		}
@@ -1622,9 +1609,6 @@ func (s *filesystemSource) addIssue(
 		// A detached consumer or canceled collection cannot accept more durable
 		// output. The normal release path unblocks this bounded send.
 		_ = s.sendCoverageError(s.ctx, consumer, coverageError)
-	}
-	if len(consumer.stats.issues) < s.issueLimit {
-		consumer.stats.issues = append(consumer.stats.issues, issue)
 	}
 }
 
@@ -1648,13 +1632,10 @@ func (s *filesystemSource) finishConsumers(base collection.FilesystemSummary) {
 		summary.SymlinksExcluded = stats.symlinksExcluded
 		summary.MountBoundariesNotDescended = stats.mountBoundaries
 		summary.FirmlinkDuplicatesNotDescended = stats.firmlinkDuplicates
-		summary.KeptEvidenceIssueCount = stats.keptEvidenceIssues
 		summary.QueueCapacity = cap(consumer.queue)
 		summary.BackpressureEvents = stats.backpressureEvents
 		summary.BackpressureDuration = stats.backpressureDuration
-		summary.IssueCount = stats.issueCount
 		summary.Issues = slices.Clone(stats.issues)
-		summary.IssuesTruncated = stats.issueCount > len(stats.issues)
 		delivery := filesystemDelivery{terminal: true, summary: summary}
 
 		select {

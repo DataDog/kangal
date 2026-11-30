@@ -110,7 +110,6 @@ func TestFilesystemSummaryKeptEvidenceIssuesAreNotPartial(t *testing.T) {
 		wantPartial bool
 	}{
 		{"protected paths only", FilesystemSummary{
-			IssueCount: 3, KeptEvidenceIssueCount: 3,
 			Excluded: map[string]int{DataVaultCounter: 1, ProtectedByMacOSCounter: 1},
 			Issues: []FilesystemIssue{
 				{Kind: FilesystemIssueDataVault, Path: "/Library/Caches/com.apple.aned", Error: "operation not permitted"},
@@ -118,8 +117,14 @@ func TestFilesystemSummaryKeptEvidenceIssuesAreNotPartial(t *testing.T) {
 				{Kind: FilesystemIssueFirmlinkNotPresent, Path: "/System/Volumes/Data/AppleInternal", Error: "firmlink not present on this Mac"},
 			},
 		}, false},
-		{"kept issues beyond the sample", FilesystemSummary{IssueCount: 5, KeptEvidenceIssueCount: 5}, false},
-		{"one walk issue beyond the sample", FilesystemSummary{IssueCount: 5, KeptEvidenceIssueCount: 4}, true},
+		{"kept issues", FilesystemSummary{Issues: []FilesystemIssue{
+			{Kind: FilesystemIssueDataVault, Path: "/a", Error: "operation not permitted"},
+			{Kind: FilesystemIssueProtectedByMacOS, Path: "/b", Error: "operation not permitted"},
+		}}, false},
+		{"one walk issue", FilesystemSummary{Issues: []FilesystemIssue{
+			{Kind: FilesystemIssueDataVault, Path: "/a", Error: "operation not permitted"},
+			{Kind: FilesystemIssueWalk, Path: "/c", Error: "permission denied"},
+		}}, true},
 	} {
 		var records []map[string]any
 		st := NewStatus(StatusEnvelope{Module: "m", Category: "c"}, func(r types.Record) error {
@@ -138,7 +143,7 @@ func TestFilesystemSummaryKeptEvidenceIssuesAreNotPartial(t *testing.T) {
 			data[ProtectedByMacOSCounter] != tc.summary.Excluded[ProtectedByMacOSCounter] {
 			t.Errorf("%s: excluded counts = %v, %v", tc.name, data[DataVaultCounter], data[ProtectedByMacOSCounter])
 		}
-		if reasons := PartialReasons(data); !tc.wantPartial && len(tc.summary.Issues) == tc.summary.IssueCount && len(reasons) != 0 {
+		if reasons := PartialReasons(data); !tc.wantPartial && len(reasons) != 0 {
 			t.Errorf("%s: PartialReasons = %v, want none (no Full Disk Access hint)", tc.name, reasons)
 		}
 	}

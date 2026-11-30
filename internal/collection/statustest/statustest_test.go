@@ -212,16 +212,6 @@ func TestValidateRejects(t *testing.T) {
 			r[1].Data["source_errors"] = map[string]any{"x": "y"}
 			return r
 		}, "source_errors"},
-		{"source_issues too many", func(r []types.Record) []types.Record {
-			issues := make([]map[string]any, collection.MaxStatusIssues+1)
-			for i := range issues {
-				issues[i] = map[string]any{"kind": "walk", "path": "", "error": ""}
-			}
-			r[1].Data["source_issues"] = issues
-			r[1].Data["source_issue_count"] = len(issues)
-			r[1].Data["partial"] = true
-			return r
-		}, "source_issues"},
 		{"source_issues extra key", func(r []types.Record) []types.Record {
 			r[1].Data["source_issues"] = []map[string]any{{"kind": "stderr", "path": "", "error": "", "x": 1}}
 			r[1].Data["source_issue_count"] = 1
@@ -240,14 +230,11 @@ func TestValidateRejects(t *testing.T) {
 			r[1].Data["source_issues"] = []map[string]any{{"kind": "stderr", "path": "", "error": ""}}
 			return r
 		}, "source_issue_count"},
-		{"truncated false", func(r []types.Record) []types.Record {
-			r[1].Data["source_issues_truncated"] = false
+		{"source_issue_count above len", func(r []types.Record) []types.Record {
+			r[1].Data["source_issues"] = []map[string]any{{"kind": "stderr", "path": "", "error": ""}}
+			r[1].Data["source_issue_count"] = 2
 			return r
-		}, "source_issues_truncated"},
-		{"truncated without more", func(r []types.Record) []types.Record {
-			r[1].Data["source_issues_truncated"] = true
-			return r
-		}, "source_issues_truncated"},
+		}, "source_issue_count"},
 		{"counter suffix", func(r []types.Record) []types.Record { r[1].Data["entries"] = 3; return r }, "suffix"},
 		{"negative", func(r []types.Record) []types.Record { r[1].Data["items_count"] = -1; return r }, "negative"},
 		{"banned key", func(r []types.Record) []types.Record { r[1].Data["warning"] = "x"; return r }, "banned"},

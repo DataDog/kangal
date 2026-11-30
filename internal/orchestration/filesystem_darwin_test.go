@@ -8,6 +8,7 @@ package orchestration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -75,7 +76,6 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEConsumers(t *testing.T) {
 			return parallelFilesystemWalkDir(ctx, path, fn)
 		},
 		8,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -134,7 +134,7 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEConsumers(t *testing.T) {
 			t.Errorf("%s symlinks not followed = %d, want 2", name, result.summary.SymlinksExcluded)
 		}
 		// An excluded symlink is a counter, not an issue.
-		if result.summary.IssueCount != 0 || len(result.summary.Issues) != 0 || result.summary.IssuesTruncated {
+		if len(result.summary.Issues) != 0 {
 			t.Errorf("%s issue summary = %+v, want no issues", name, result.summary)
 		}
 		if !slices.Equal(result.summary.Roots, []string{root}) {
@@ -203,7 +203,6 @@ func TestFilesystemSourceWalksOnceAndRoutesIDEAndNPMInterests(t *testing.T) {
 			return filepath.WalkDir(path, fn)
 		},
 		16,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -335,7 +334,6 @@ func TestFilesystemSourceScopesGitHooksBroadRootAndNestedPartitions(t *testing.T
 			return walk(outsideRoot)
 		},
 		16,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -482,7 +480,6 @@ func TestFilesystemSourceSkipsResolvedPartitionAliasFromBroadRoot(t *testing.T) 
 			return nil
 		},
 		4,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -572,7 +569,6 @@ func TestFilesystemSourceSkipsPartitionCaseAliasByDirectoryIdentity(t *testing.T
 			return nil
 		},
 		4,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -846,7 +842,6 @@ func TestFilesystemSourceRoutesNonDirectoryNPMScopeWithoutFollowingTarget(t *tes
 			})
 		},
 		8,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -968,7 +963,6 @@ func TestFilesystemNPMRootIssuesDoNotMarkIDEConsumerPartial(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
 		filesystemTestWalkDir,
 		2,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -991,10 +985,10 @@ func TestFilesystemNPMRootIssuesDoNotMarkIDEConsumerPartial(t *testing.T) {
 	}
 	npm := receiveFilesystemResult(t, npmResult)
 	ide := receiveFilesystemResult(t, ideResult)
-	if npm.summary.IssueCount != 1 || len(npm.summary.Issues) != 1 {
+	if len(npm.summary.Issues) != 1 {
 		t.Errorf("npm issue summary = %+v, want one npm discovery issue", npm.summary)
 	}
-	if ide.summary.IssueCount != 0 || len(ide.summary.Issues) != 0 {
+	if len(ide.summary.Issues) != 0 {
 		t.Errorf("IDE issue summary = %+v, want no npm-specific issue", ide.summary)
 	}
 }
@@ -1122,7 +1116,6 @@ func TestFilesystemSourceRoutesCaseVariantNPMLayout(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
 		func(_ context.Context, path string, fn fs.WalkDirFunc) error { return filepath.WalkDir(path, fn) },
 		16,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1184,7 +1177,6 @@ func TestFilesystemPrepareDoesNotDiscoverOrWalk(t *testing.T) {
 			return nil
 		},
 		1,
-		1,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1223,7 +1215,6 @@ func TestFilesystemPrepareCancellationIsNotSourceFailure(t *testing.T) {
 			func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
 			filesystemTestWalkDir,
 			2,
-			2,
 		)
 		if err != nil {
 			t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1259,7 +1250,6 @@ func TestFilesystemPrepareOnReleasedSourceIsSourceFailure(t *testing.T) {
 		filesystemTestRequest("ide_automation"),
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
 		filesystemTestWalkDir,
-		2,
 		2,
 	)
 	if err != nil {
@@ -1304,7 +1294,6 @@ func TestFilesystemWalkEntryErrorsArePartialCoverage(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
 		func(_ context.Context, path string, fn fs.WalkDirFunc) error { return fn(path, nil, walkIssue) },
 		2,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1321,8 +1310,8 @@ func TestFilesystemWalkEntryErrorsArePartialCoverage(t *testing.T) {
 	if got.err != nil {
 		t.Fatalf("Consume() error = %v", got.err)
 	}
-	if got.summary.IssueCount != 1 || len(got.summary.Issues) != 1 {
-		t.Fatalf("issue summary = %+v, want one retained issue", got.summary)
+	if len(got.summary.Issues) != 1 {
+		t.Fatalf("issue summary = %+v, want one issue", got.summary)
 	}
 	if got.summary.Issues[0].Kind != collection.FilesystemIssueWalk || got.summary.Issues[0].Error != walkIssue.Error() {
 		t.Errorf("walk issue = %+v", got.summary.Issues[0])
@@ -1363,7 +1352,6 @@ func TestFilesystemClassificationFailureMarksUnmatchedDescendingConsumerPartial(
 			}, classificationErr)
 		},
 		2,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1384,8 +1372,8 @@ func TestFilesystemClassificationFailureMarksUnmatchedDescendingConsumerPartial(
 	if len(got.candidates) != 0 {
 		t.Errorf("candidates = %d, want no IDE artifact match", len(got.candidates))
 	}
-	if got.summary.IssueCount != 1 || len(got.summary.Issues) != 1 {
-		t.Fatalf("issue summary = %+v, want one retained classification issue", got.summary)
+	if len(got.summary.Issues) != 1 {
+		t.Fatalf("issue summary = %+v, want one classification issue", got.summary)
 	}
 	issue := got.summary.Issues[0]
 	if issue.Kind != collection.FilesystemIssueStat || issue.Path != unknownPath || issue.Error != fs.ErrPermission.Error() {
@@ -1424,7 +1412,6 @@ func TestFilesystemClassificationFailureCountsMatchingCandidateOnce(t *testing.T
 			}, classificationErr)
 		},
 		2,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1445,8 +1432,8 @@ func TestFilesystemClassificationFailureCountsMatchingCandidateOnce(t *testing.T
 	if gotPaths := filesystemCandidatePaths(got.candidates); !slices.Equal(gotPaths, []string{matchPath}) {
 		t.Fatalf("candidate paths = %v, want one partial match %q", gotPaths, matchPath)
 	}
-	if got.summary.IssueCount != 1 || len(got.summary.Issues) != 1 {
-		t.Fatalf("issue summary = %+v, want one retained classification issue", got.summary)
+	if len(got.summary.Issues) != 1 {
+		t.Fatalf("issue summary = %+v, want one classification issue", got.summary)
 	}
 	issue := got.summary.Issues[0]
 	if issue.Kind != collection.FilesystemIssueStat || issue.Path != matchPath {
@@ -1462,7 +1449,6 @@ func TestFilesystemWalkIssuesRespectConsumerPruning(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
 		filesystemTestWalkDir,
 		1,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1473,19 +1459,19 @@ func TestFilesystemWalkIssuesRespectConsumerPruning(t *testing.T) {
 	interestMask := filesystemInterestBit(collection.FilesystemInterestIDEArtifacts)
 	source.addWalkIssue(root, filepath.Join(root, "Library"), nil, interestMask, issue)
 	consumer := source.byModule["ide_automation"]
-	if consumer.stats.issueCount != 0 {
-		t.Fatalf("issues below a pruned directory = %d, want 0", consumer.stats.issueCount)
+	if len(consumer.stats.issues) != 0 {
+		t.Fatalf("issues below a pruned directory = %d, want 0", len(consumer.stats.issues))
 	}
 
 	source.addWalkIssue(root, filepath.Join(root, "projects"), nil, interestMask, issue)
-	if consumer.stats.issueCount != 1 {
-		t.Errorf("issues below a searched directory = %d, want 1", consumer.stats.issueCount)
+	if len(consumer.stats.issues) != 1 {
+		t.Errorf("issues below a searched directory = %d, want 1", len(consumer.stats.issues))
 	}
 }
 
-func TestFilesystemIssueRetentionKeepsHead(t *testing.T) {
+func TestFilesystemKeepsEveryIssueInOrder(t *testing.T) {
 	consumer := &filesystemConsumer{}
-	source := &filesystemSource{issueLimit: 2}
+	source := &filesystemSource{}
 	for _, issue := range []collection.FilesystemIssue{
 		{Kind: collection.FilesystemIssueWalk, Path: "/unreadable", Error: fs.ErrPermission.Error()},
 		{Kind: collection.FilesystemIssueStat, Path: "/missing", Error: fs.ErrNotExist.Error()},
@@ -1493,23 +1479,29 @@ func TestFilesystemIssueRetentionKeepsHead(t *testing.T) {
 	} {
 		source.addIssue(consumer, issue, nil, false)
 	}
-
-	if consumer.stats.issueCount != 3 {
-		t.Errorf("issue count = %d, want 3", consumer.stats.issueCount)
+	// More issues than any earlier per-consumer limit.
+	const extra = 2000
+	for i := range extra {
+		source.addIssue(consumer, collection.FilesystemIssue{Kind: collection.FilesystemIssueStat, Path: fmt.Sprintf("/extra/%d", i)}, nil, false)
 	}
-	if len(consumer.stats.issues) != 2 {
-		t.Fatalf("retained issue count = %d, want 2", len(consumer.stats.issues))
+
+	if len(consumer.stats.issues) != 3+extra {
+		t.Fatalf("issues = %d, want %d", len(consumer.stats.issues), 3+extra)
 	}
 	wantKinds := []collection.FilesystemIssueKind{
 		collection.FilesystemIssueWalk,
 		collection.FilesystemIssueStat,
+		collection.FilesystemIssueReadlink,
 	}
-	gotKinds := []collection.FilesystemIssueKind{
-		consumer.stats.issues[0].Kind,
-		consumer.stats.issues[1].Kind,
+	var gotKinds []collection.FilesystemIssueKind
+	for _, issue := range consumer.stats.issues[:3] {
+		gotKinds = append(gotKinds, issue.Kind)
 	}
 	if !slices.Equal(gotKinds, wantKinds) {
-		t.Errorf("retained issue kinds = %v, want %v", gotKinds, wantKinds)
+		t.Errorf("issue kinds = %v, want %v", gotKinds, wantKinds)
+	}
+	if last := consumer.stats.issues[len(consumer.stats.issues)-1].Path; last != fmt.Sprintf("/extra/%d", extra-1) {
+		t.Errorf("last issue path = %q, want the last added issue", last)
 	}
 }
 
@@ -1535,7 +1527,7 @@ func TestFilesystemCandidateLabelsOnlyMatchedInterests(t *testing.T) {
 	}
 }
 
-func TestFilesystemCandidateObservationFailuresAreRoutedAndCapped(t *testing.T) {
+func TestFilesystemCandidateObservationFailuresAreRouted(t *testing.T) {
 	root := t.TempDir()
 	missing := filepath.Join(root, "tasks.json")
 	source, handles, err := newFilesystemSource(
@@ -1549,7 +1541,6 @@ func TestFilesystemCandidateObservationFailuresAreRoutedAndCapped(t *testing.T) 
 			return fn(missing, filesystemTestDirEntry{name: "tasks.json", typeMode: fs.ModeSymlink}, nil)
 		},
 		2,
-		1,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1578,8 +1569,8 @@ func TestFilesystemCandidateObservationFailuresAreRoutedAndCapped(t *testing.T) 
 			t.Errorf("issue = %+v, want no issue for an excluded symlink", issue)
 		}
 	}
-	if got.summary.IssueCount != 2 || len(got.summary.Issues) != 1 || !got.summary.IssuesTruncated {
-		t.Errorf("issue summary = %+v, want 2 exact and 1 retained", got.summary)
+	if len(got.summary.Issues) != 2 {
+		t.Errorf("issue summary = %+v, want 2 issues, all listed", got.summary)
 	}
 	if got.summary.SymlinksExcluded != 1 {
 		t.Errorf("symlinks not followed = %d, want 1", got.summary.SymlinksExcluded)
@@ -1594,7 +1585,6 @@ func TestFilesystemFatalWalkFailureReturnsTypedErrorAndSummary(t *testing.T) {
 		filesystemTestRequest("ide_automation"),
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
 		func(context.Context, string, fs.WalkDirFunc) error { return walkFailure },
-		2,
 		2,
 	)
 	if err != nil {
@@ -1629,7 +1619,6 @@ func TestFilesystemBackpressureStopsAfterIdempotentLastRelease(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
 		filesystemTestWalkDir,
 		1,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1684,7 +1673,6 @@ func TestFilesystemRunCancellationUnblocksBoundedBackpressure(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
 		filesystemTestWalkDir,
 		1,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1734,7 +1722,6 @@ func TestFilesystemCallbackErrorThenReleaseUnblocksBackpressure(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
 		filesystemTestWalkDir,
 		1,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1792,7 +1779,6 @@ func TestFilesystemHandleRejectsNilAndRepeatedConsume(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
 		filesystemTestWalkDir,
 		1,
-		1,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1828,7 +1814,6 @@ func TestFilesystemReleaseOneConsumerKeepsOtherConsumerActive(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return []string{root}, nil },
 		filesystemTestWalkDir,
 		1,
-		2,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -1862,7 +1847,6 @@ func TestFilesystemReleasedConsumersDoNotKeepSearchScopeActive(t *testing.T) {
 		filesystemTestRequest("first", "second"),
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
 		filesystemTestWalkDir,
-		1,
 		1,
 	)
 	if err != nil {
@@ -1960,7 +1944,6 @@ func TestFilesystemNestedRootsAreExactPartitions(t *testing.T) {
 			return filepath.WalkDir(path, fn)
 		},
 		4,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2330,7 +2313,6 @@ func TestFilesystemBaseRootDiscoveryStopsAfterCancellation(t *testing.T) {
 					return nil
 				},
 				1,
-				filesystemIssueLimit,
 			)
 			if err != nil {
 				t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2398,7 +2380,6 @@ func TestFilesystemRunChecksCancellationAfterEachRootDiscovery(t *testing.T) {
 				return nil
 			},
 			1,
-			filesystemIssueLimit,
 		)
 		if err != nil {
 			t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2429,7 +2410,7 @@ func TestFilesystemRunChecksCancellationAfterEachRootDiscovery(t *testing.T) {
 		if npmDiscoveryCalls.Load() != 0 || walkCalls.Load() != 0 || len(source.roots) != 0 {
 			t.Errorf("Run used canceled base discovery: npm=%d walk=%d roots=%v", npmDiscoveryCalls.Load(), walkCalls.Load(), source.roots)
 		}
-		if got := source.byModule["npm_packages"].stats.issueCount; got != 0 {
+		if got := len(source.byModule["npm_packages"].stats.issues); got != 0 {
 			t.Errorf("Run retained %d issue(s) from canceled base discovery", got)
 		}
 	})
@@ -2451,7 +2432,7 @@ func TestFilesystemRunChecksCancellationAfterEachRootDiscovery(t *testing.T) {
 		if walkCalls.Load() != 0 || len(source.roots) != 0 {
 			t.Errorf("Run used canceled npm discovery: walk=%d roots=%v", walkCalls.Load(), source.roots)
 		}
-		if got := source.byModule["npm_packages"].stats.issueCount; got != 0 {
+		if got := len(source.byModule["npm_packages"].stats.issues); got != 0 {
 			t.Errorf("Run retained %d issue(s) from canceled npm discovery", got)
 		}
 	})
@@ -2475,7 +2456,6 @@ func TestFilesystemNPMRootDiscoveryStopsAfterLastRelease(t *testing.T) {
 			return nil
 		},
 		1,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2619,7 +2599,6 @@ func TestNewFilesystemSourceRejectsUnsupportedInterest(t *testing.T) {
 		func(context.Context) ([]string, []collection.FilesystemIssue) { return nil, nil },
 		filesystemTestWalkDir,
 		1,
-		1,
 	)
 	if err == nil {
 		t.Fatal("newFilesystemSource() error = nil, want unsupported-interest error")
@@ -2664,7 +2643,6 @@ func TestFilesystemTimelineRoutesEveryInScopeEntryAndKeepsBoundaries(t *testing.
 			})
 		},
 		8,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2767,7 +2745,6 @@ func TestFilesystemTimelineInterestStaysOnEveryPartition(t *testing.T) {
 			})
 		},
 		16,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2827,7 +2804,7 @@ func TestFilesystemTimelineInterestStaysOnEveryPartition(t *testing.T) {
 	}
 }
 
-func TestFilesystemTimelineStreamsEveryCoverageErrorPastSummaryLimit(t *testing.T) {
+func TestFilesystemTimelineStreamsEveryCoverageError(t *testing.T) {
 	request := filesystemRequest{
 		interests: []collection.FilesystemInterest{collection.FilesystemInterestTimeline},
 		consumers: []sourceConsumer{{
@@ -2852,7 +2829,6 @@ func TestFilesystemTimelineStreamsEveryCoverageErrorPastSummaryLimit(t *testing.
 			return nil
 		},
 		2,
-		1,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2876,8 +2852,8 @@ func TestFilesystemTimelineStreamsEveryCoverageErrorPastSummaryLimit(t *testing.
 	if len(result.coverageErrors) != 3 {
 		t.Errorf("streamed coverage errors = %d, want 3", len(result.coverageErrors))
 	}
-	if result.summary.IssueCount != 3 || len(result.summary.Issues) != 1 || !result.summary.IssuesTruncated {
-		t.Errorf("summary = %+v, want exact count 3 and one retained issue", result.summary)
+	if len(result.summary.Issues) != 3 {
+		t.Errorf("summary = %+v, want 3 issues, all listed", result.summary)
 	}
 }
 
@@ -2913,7 +2889,6 @@ func TestFilesystemTimelineWalkCoverageKeepsObservedDirectory(t *testing.T) {
 			return fn(failedDirectory, entry, fs.ErrPermission)
 		},
 		4,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2962,7 +2937,6 @@ func TestFilesystemTimelineStreamsWalkFailureAtObservedBoundary(t *testing.T) {
 			return fn(root, nil, fs.ErrPermission)
 		},
 		2,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -2995,7 +2969,7 @@ func TestFilesystemTimelineStreamsWalkFailureAtObservedBoundary(t *testing.T) {
 	if _, ok := result.coverageErrors[0].Candidate(); ok {
 		t.Error("boundary open failure unexpectedly has a candidate")
 	}
-	if result.summary.IssueCount != 1 || result.summary.MountBoundariesNotDescended != 0 {
+	if len(result.summary.Issues) != 1 || result.summary.MountBoundariesNotDescended != 0 {
 		t.Errorf("summary = %+v, want one issue and no observed boundary count", result.summary)
 	}
 }
@@ -3029,7 +3003,6 @@ func TestFilesystemTimelineDoesNotStreamNarrowInterestDiscoveryFailure(t *testin
 			return fn(root, filesystemTestDirEntry{name: root, typeMode: fs.ModeDir}, nil)
 		},
 		4,
-		filesystemIssueLimit,
 	)
 	if err != nil {
 		t.Fatalf("newFilesystemSource() error = %v", err)
@@ -3053,8 +3026,8 @@ func TestFilesystemTimelineDoesNotStreamNarrowInterestDiscoveryFailure(t *testin
 	if len(result.coverageErrors) != 0 {
 		t.Errorf("coverage errors = %+v, want none for an IDE-only discovery failure", result.coverageErrors)
 	}
-	if result.summary.IssueCount != 1 || len(result.summary.Issues) != 1 || result.summary.Issues[0] != discoveryIssue {
-		t.Errorf("summary issues = %+v, want retained IDE discovery issue", result.summary)
+	if len(result.summary.Issues) != 1 || result.summary.Issues[0] != discoveryIssue {
+		t.Errorf("summary issues = %+v, want the IDE discovery issue", result.summary)
 	}
 }
 
