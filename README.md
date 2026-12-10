@@ -1,22 +1,59 @@
 # Kangal
 
-Kangal is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host.
+Kangal is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host. For more information, refer to the [announcement blog post](https://securitylabs.datadoghq.com/articles/kangal-open-source-macos-forensics/) and the [official documentation](https://legendary-chainsaw-w9we8em.pages.github.io/).
 
 ## Quick start
 
-Build Kangal:
+You can install Kangal from GitHub releases, or using go install:
+
+```shell
+# Install through GitHub releases
+KANGAL_VERSION=$(curl -s https://api.github.com/repos/DataDog/kangal/releases/latest | jq -r .tag_name)
+wget https://github.com/DataDog/kangal/releases/download/$KANGAL_VERSION/kangal-darwin-universal.tar.gz
+tar -xzf kangal-darwin-universal.tar.gz kangal-darwin-universal
+mv kangal-darwin-universal kangal && xattr -d com.apple.quarantine kangal
+./kangal --help
+
+# Install through go install
+go install -v github.com/datadog/kangal/cmd/kangal@latest
+```
+
+You can then execute Kangal:
+
+```
+./kangal list
+./kangal list chrome
+./kangal collect --modules chrome,vscode_extensions,launch_items --no-archive
+```
+
+Sample output:
+
+```
+20261210-161244-HOSTNAME-kangal
+├── apps
+│   └── vscode-extensions.json.gz
+├── browser
+│   ├── chrome-cookies.json.gz
+│   ├── chrome-downloads.json.gz
+│   ├── chrome-extensions.json.gz
+│   ├── chrome-history.json.gz
+│   └── chrome-notifications.json.gz
+├── collection_meta
+│   ├── kangal-debug.json.gz
+│   └── kangal.json.gz
+└── system
+    └── launch-items.json.gz
+```
+
+Some sources require root access or Full Disk Access. For more information, see the [documentation](https://legendary-chainsaw-w9we8em.pages.github.io/).
+
+## Development
+
+Build Kangal locally:
 
 ```bash
 make build
 ```
-
-Collect browser artifacts:
-
-```bash
-./kangal collect -m browser
-```
-
-Kangal writes one `<timestamp>-<host>-kangal.tar` file. Some sources require root access or Full Disk Access. For more information, see the [documentation](https://legendary-chainsaw-w9we8em.pages.github.io/).
 
 ## Contributing
 
