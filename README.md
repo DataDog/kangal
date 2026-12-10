@@ -6,7 +6,7 @@
   <img src="./docs/kangal-with-text.png" alt="Kangal" width="300" />
 </p>
 
-Kangal is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host. For more information, refer to the [announcement blog post](https://securitylabs.datadoghq.com/articles/kangal-open-source-macos-forensics/) and the [official documentation](https://legendary-chainsaw-w9we8em.pages.github.io/).
+Kangal is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host. For more information, refer to the [announcement blog post](https://securitylabs.datadoghq.com/articles/kangal-open-source-macos-forensics/) and the [official documentation](https://datadog.github.io/kangal/).
 
 ## Quick start
 
@@ -51,7 +51,7 @@ Sample output:
     └── launch-items.json.gz
 ```
 
-Some sources require root access or Full Disk Access. For more information, see the [documentation](https://legendary-chainsaw-w9we8em.pages.github.io/).
+Some sources require root access or Full Disk Access. For more information, see the [documentation](https://datadog.github.io/kangal/).
 
 ## Development
 
