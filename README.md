@@ -1,5 +1,11 @@
 # Kangal
 
+[![made-with-Go](https://img.shields.io/badge/Made%20with-Go-1f425f.svg)](http://golang.org) 
+
+<p align="center">
+  <img src="./docs/kangal-with-text.png" alt="Kangal" width="300" />
+</p>
+
 Kangal is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host. For more information, refer to the [announcement blog post](https://securitylabs.datadoghq.com/articles/kangal-open-source-macos-forensics/) and the [official documentation](https://legendary-chainsaw-w9we8em.pages.github.io/).
 
 ## Quick start
