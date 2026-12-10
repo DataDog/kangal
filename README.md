@@ -18,7 +18,7 @@ KANGAL_VERSION=$(curl -s https://api.github.com/repos/DataDog/kangal/releases/la
 wget https://github.com/DataDog/kangal/releases/download/$KANGAL_VERSION/kangal-darwin-universal.tar.gz
 tar -xzf kangal-darwin-universal.tar.gz ./kangal-darwin-universal
 mv kangal-darwin-universal kangal && xattr -d com.apple.quarantine kangal
-./kangal --help
+kangal --help
 
 # Install through go install
 go install -v github.com/datadog/kangal/cmd/kangal@latest
@@ -27,9 +27,9 @@ go install -v github.com/datadog/kangal/cmd/kangal@latest
 You can then execute Kangal:
 
 ```
-./kangal list
-./kangal list chrome
-./kangal collect --modules chrome,vscode_extensions,launch_items --no-archive
+kangal list
+kangal list chrome
+kangal collect --modules chrome,vscode_extensions,launch_items --no-archive
 ```
 
 Sample output:
