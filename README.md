@@ -77,3 +77,7 @@ Although the commit history does not show it, these people were crucial, core co
 - Aurelien Denis ([@adn-ddg](https://github.com/adn-ddg)): many modules, and the optimization of the Kangal AI runbooks.
 - Anton Kalinin: the research for the FSEvents and filesystem timeline modules.
 - Christina Berardi ([@cberardi4](https://github.com/cberardi4)): early support for the project, help to define its direction, internal adoption, and many module contributions.
+
+## Disclaimers
+
+This product includes software developed by the University of California, Berkeley and its contributors.
