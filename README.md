@@ -22,7 +22,7 @@ export PATH="$HOME/.local/bin:$PATH"
 kangal --help
 
 # Install through go install
-go install -v github.com/datadog/kangal/cmd/kangal@latest
+go install -v github.com/DataDog/kangal/cmd/kangal@latest
 ```
 
 You can then execute Kangal:
