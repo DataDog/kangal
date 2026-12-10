@@ -16,7 +16,9 @@ You can install Kangal from GitHub releases, or using go install:
 # Install through GitHub releases
 curl -fL -o kangal-darwin-universal.tar.gz https://github.com/DataDog/kangal/releases/latest/download/kangal-darwin-universal.tar.gz
 tar -xzf kangal-darwin-universal.tar.gz ./kangal-darwin-universal
-mv kangal-darwin-universal kangal && xattr -d com.apple.quarantine kangal
+mkdir -p "$HOME/.local/bin"
+mv kangal-darwin-universal "$HOME/.local/bin/kangal" && xattr -d com.apple.quarantine "$HOME/.local/bin/kangal"
+export PATH="$HOME/.local/bin:$PATH"
 kangal --help
 
 # Install through go install
