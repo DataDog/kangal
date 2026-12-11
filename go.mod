@@ -7,10 +7,10 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/cobra v1.10.2
-	github.com/spf13/pflag v1.0.9
-	golang.org/x/sys v0.50.0
+	github.com/spf13/pflag v1.0.10
+	golang.org/x/sys v0.51.0
 	howett.net/plist v1.0.1
-	modernc.org/sqlite v1.63.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (

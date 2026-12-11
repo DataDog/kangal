@@ -241,8 +241,8 @@ Source: https://proxy.golang.org/github.com/spf13/cobra/@v/v1.10.2.zip
       of your accepting any such warranty or additional liability.
 
 ==============================================================================
-golang.org/x/sys v0.50.0 / LICENSE
-Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.50.0.zip
+golang.org/x/sys v0.51.0 / LICENSE
+Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.51.0.zip
 
 Copyright 2009 The Go Authors.
 
@@ -273,8 +273,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-golang.org/x/sys v0.50.0 / PATENTS
-Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.50.0.zip
+golang.org/x/sys v0.51.0 / PATENTS
+Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.51.0.zip
 
 Additional IP Rights Grant (Patents)
 
@@ -363,8 +363,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/sqlite v1.63.0 / AUTHORS
-Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.63.0.zip
+modernc.org/sqlite v1.64.0 / AUTHORS
+Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.64.0.zip
 
 # This file lists authors for copyright purposes.  This file is distinct from
 # the CONTRIBUTORS files.  See the latter for an explanation.
@@ -376,8 +376,10 @@ Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.63.0.zip
 #
 # Please keep the list sorted.
 
+andig <cpuidle@gmail.com>
 Angus Dippenaar <angusdippenaar@gmail.com>
 Artyom Pervukhin <github@artyom.dev>
+Ashton Kinslow <github@ashtonkinslow.com>
 Chris Gianelloni <wolf31o2@blinklabs.io>
 Dan Kortschak <dan@kortschak.io>
 Dan Peterson <danp@danp.net>
@@ -408,8 +410,8 @@ Zhenghao Zhang zhangzhenghao@hotmail.com
 不插电 <r27153733@gmail.com>
 
 ==============================================================================
-modernc.org/sqlite v1.63.0 / LICENSE
-Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.63.0.zip
+modernc.org/sqlite v1.64.0 / LICENSE
+Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.64.0.zip
 
 Copyright (c) 2017 The Sqlite Authors. All rights reserved.
 
@@ -439,8 +441,8 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/sqlite v1.63.0 / LICENSE-SQLITE
-Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.63.0.zip
+modernc.org/sqlite v1.64.0 / LICENSE-SQLITE
+Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.64.0.zip
 
 SQLite Is Public Domain
 
@@ -799,8 +801,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-github.com/spf13/pflag v1.0.9 / LICENSE
-Source: https://proxy.golang.org/github.com/spf13/pflag/@v/v1.0.9.zip
+github.com/spf13/pflag v1.0.10 / LICENSE
+Source: https://proxy.golang.org/github.com/spf13/pflag/@v/v1.0.10.zip
 
 Copyright (c) 2012 Alex Ogier. All rights reserved.
 Copyright (c) 2012 The Go Authors. All rights reserved.
