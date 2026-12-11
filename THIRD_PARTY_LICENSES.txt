@@ -241,8 +241,8 @@ Source: https://proxy.golang.org/github.com/spf13/cobra/@v/v1.10.2.zip
       of your accepting any such warranty or additional liability.
 
 ==============================================================================
-golang.org/x/sys v0.49.0 / LICENSE
-Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.49.0.zip
+golang.org/x/sys v0.50.0 / LICENSE
+Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.50.0.zip
 
 Copyright 2009 The Go Authors.
 
@@ -273,8 +273,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-golang.org/x/sys v0.49.0 / PATENTS
-Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.49.0.zip
+golang.org/x/sys v0.50.0 / PATENTS
+Source: https://proxy.golang.org/golang.org/x/sys/@v/v0.50.0.zip
 
 Additional IP Rights Grant (Patents)
 
@@ -363,8 +363,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/sqlite v1.61.1 / AUTHORS
-Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.61.1.zip
+modernc.org/sqlite v1.63.0 / AUTHORS
+Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.63.0.zip
 
 # This file lists authors for copyright purposes.  This file is distinct from
 # the CONTRIBUTORS files.  See the latter for an explanation.
@@ -391,6 +391,7 @@ Jan Mercl <0xjnml@gmail.com>
 Josh Bleecher Snyder <josharian@gmail.com>
 Josh Klein <josh.klein@outlook.com>
 Logan Snow <logansnow@protonmail.com>
+Michael Haddon <michael@politepixels.io>
 Michael Hoffmann <mhoffm@posteo.de>
 Michael Rykov <mrykov@gmail.com>
 Morgan Bazalgette <morgan@howl.moe>
@@ -407,8 +408,8 @@ Zhenghao Zhang zhangzhenghao@hotmail.com
 不插电 <r27153733@gmail.com>
 
 ==============================================================================
-modernc.org/sqlite v1.61.1 / LICENSE
-Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.61.1.zip
+modernc.org/sqlite v1.63.0 / LICENSE
+Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.63.0.zip
 
 Copyright (c) 2017 The Sqlite Authors. All rights reserved.
 
@@ -438,8 +439,8 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/sqlite v1.61.1 / LICENSE-SQLITE
-Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.61.1.zip
+modernc.org/sqlite v1.63.0 / LICENSE-SQLITE
+Source: https://proxy.golang.org/modernc.org/sqlite/@v/v1.63.0.zip
 
 SQLite Is Public Domain
 
@@ -831,8 +832,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / AUTHORS
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / AUTHORS
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 # This file lists authors for copyright purposes.  This file is distinct from
 # the CONTRIBUTORS files.  See the latter for an explanation.
@@ -860,8 +861,8 @@ Scot C Bontrager <scot@indievisible.org>
 Steffen Butzer <steffen(dot)butzer@outlook.com>
 
 ==============================================================================
-modernc.org/libc v1.79.0 / LICENSE
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / LICENSE
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2017 The Libc Authors. All rights reserved.
 
@@ -892,8 +893,8 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / LICENSE-3RD-PARTY.md
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / LICENSE-3RD-PARTY.md
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 # Third-Party Software Notices
 
@@ -1365,8 +1366,8 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / grp/grp_darwin_amd64.go, grp/grp_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / grp/grp_darwin_amd64.go, grp/grp_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 -
 Copyright (c) 1989, 1993
@@ -1408,8 +1409,8 @@ SUCH DAMAGE.
 	@(#)grp.h	8.2 (Berkeley) 1/21/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / pwd/pwd_darwin_amd64.go, pwd/pwd_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / pwd/pwd_darwin_amd64.go, pwd/pwd_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 -
 Copyright (c) 1989, 1993
@@ -1453,8 +1454,8 @@ SUCH DAMAGE.
 Portions copyright (c) 2000-2011 Apple Inc. All rights reserved.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / langinfo/langinfo_darwin_amd64.go, langinfo/langinfo_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / langinfo/langinfo_darwin_amd64.go, langinfo/langinfo_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 -
 Copyright (c) 2001 Alexey Zelkin <phantom@FreeBSD.org>
@@ -1484,8 +1485,8 @@ SUCH DAMAGE.
 $FreeBSD: /repoman/r/ncvs/src/include/langinfo.h,v 1.6 2002/09/18 05:54:25 mike Exp $
 
 ==============================================================================
-modernc.org/libc v1.79.0 / wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 -
 Copyright (c)1999 Citrus Project,
@@ -1513,8 +1514,8 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 -
 Copyright (c)1999 Citrus Project,
@@ -1546,8 +1547,8 @@ SUCH DAMAGE.
 $FreeBSD: /repoman/r/ncvs/src/include/wctype.h,v 1.10 2002/08/21 16:19:55 mike Exp $
 
 ==============================================================================
-modernc.org/libc v1.79.0 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (C) 1995, 1996, 1997, and 1998 WIDE Project.
 All rights reserved.
@@ -1577,8 +1578,8 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 1982, 1986, 1990, 1993
 	The Regents of the University of California.  All rights reserved.
@@ -1614,8 +1615,8 @@ SUCH DAMAGE.
 	@(#)in.h	8.3 (Berkeley) 1/3/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / limits/limits_darwin_amd64.go, limits/limits_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / limits/limits_darwin_amd64.go, limits/limits_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 1988, 1993
 	The Regents of the University of California.  All rights reserved.
@@ -1651,8 +1652,8 @@ SUCH DAMAGE.
 	@(#)limits.h	8.2 (Berkeley) 1/4/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / limits/limits_darwin_amd64.go, limits/limits_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / limits/limits_darwin_amd64.go, limits/limits_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 1988, 1993
 	The Regents of the University of California.  All rights reserved.
@@ -1688,8 +1689,8 @@ SUCH DAMAGE.
 	@(#)syslimits.h	8.1 (Berkeley) 6/2/93
 
 ==============================================================================
-modernc.org/libc v1.79.0 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 1995 NeXT Computer, Inc. All rights reserved.
 Copyright (c) 2000-2002 Apple Computer, Inc. All rights reserved.
@@ -1726,8 +1727,8 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / utime/utime_darwin_amd64.go, utime/utime_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / utime/utime_darwin_amd64.go, utime/utime_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000 Apple Computer, Inc. All rights reserved.
 
@@ -1766,8 +1767,8 @@ SUCH DAMAGE.
 	@(#)utime.h	8.1 (Berkeley) 6/2/93
 
 ==============================================================================
-modernc.org/libc v1.79.0 / signal/signal_darwin_amd64.go, signal/signal_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / signal/signal_darwin_amd64.go, signal/signal_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000 Apple Computer, Inc. All rights reserved.
 
@@ -1806,8 +1807,8 @@ SUCH DAMAGE.
 	@(#)signal.h	8.3 (Berkeley) 3/30/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / pthread/pthread_darwin_amd64.go, pthread/pthread_darwin_arm64.go, time/time_darwin_amd64.go, time/time_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / pthread/pthread_darwin_amd64.go, pthread/pthread_darwin_arm64.go, time/time_darwin_amd64.go, time/time_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000 Apple Computer, Inc. All rights reserved.
 
@@ -1850,8 +1851,8 @@ SUCH DAMAGE.
 	@(#)time.h	8.3 (Berkeley) 1/21/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / errno/errno_darwin_amd64.go, errno/errno_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / errno/errno_darwin_amd64.go, errno/errno_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000 Apple Computer, Inc. All rights reserved.
 
@@ -1897,8 +1898,8 @@ SUCH DAMAGE.
 	@(#)errno.h	8.5 (Berkeley) 1/21/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fcntl/fcntl_darwin_amd64.go, fcntl/fcntl_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fcntl/fcntl_darwin_amd64.go, fcntl/fcntl_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000 Apple Computer, Inc. All rights reserved.
 
@@ -1945,8 +1946,8 @@ SUCH DAMAGE.
 	@(#)fcntl.h	8.3 (Berkeley) 1/21/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000 Apple Computer, Inc. All rights reserved.
 
@@ -1986,8 +1987,8 @@ SUCH DAMAGE.
 	@(#)ioccom.h	8.2 (Berkeley) 3/28/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000 Apple Computer, Inc. All rights reserved.
 
@@ -2026,8 +2027,8 @@ SUCH DAMAGE.
 	@(#)wait.h	8.2 (Berkeley) 7/10/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000, 2002 - 2008 Apple Inc. All rights reserved.
 
@@ -2066,8 +2067,8 @@ SUCH DAMAGE.
 	@(#)stdlib.h	8.5 (Berkeley) 5/19/95
 
 ==============================================================================
-modernc.org/libc v1.79.0 / unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000, 2002-2006, 2008-2010, 2012 Apple Inc. All rights reserved.
 
@@ -2110,8 +2111,8 @@ SUCH DAMAGE.
  All Rights Reserved
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000, 2003-2006, 2008, 2012 Apple Inc. All rights reserved.
 
@@ -2149,8 +2150,8 @@ SUCH DAMAGE.
 	@(#)fts.h	8.3 (Berkeley) 8/14/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / stdio/stdio_darwin_amd64.go, stdio/stdio_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / stdio/stdio_darwin_amd64.go, stdio/stdio_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000, 2005, 2007, 2009, 2010 Apple Inc. All rights reserved.
 
@@ -2192,8 +2193,8 @@ SUCH DAMAGE.
 	@(#)stdio.h	8.5 (Berkeley) 4/29/95
 
 ==============================================================================
-modernc.org/libc v1.79.0 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2002 Apple Computer, Inc. All rights reserved.
 
@@ -2238,8 +2239,8 @@ SUCH DAMAGE.
 	@(#)ttydefaults.h	8.4 (Berkeley) 1/21/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fcntl/fcntl_darwin_amd64.go, netdb/netdb_darwin_amd64.go, pthread/pthread_darwin_amd64.go, signal/signal_darwin_amd64.go, stdio/stdio_darwin_amd64.go, stdlib/stdlib_darwin_amd64.go, sys/stat/stat_darwin_amd64.go, time/time_darwin_amd64.go, unistd/unistd_darwin_amd64.go, utime/utime_darwin_amd64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fcntl/fcntl_darwin_amd64.go, netdb/netdb_darwin_amd64.go, pthread/pthread_darwin_amd64.go, signal/signal_darwin_amd64.go, stdio/stdio_darwin_amd64.go, stdlib/stdlib_darwin_amd64.go, sys/stat/stat_darwin_amd64.go, time/time_darwin_amd64.go, unistd/unistd_darwin_amd64.go, utime/utime_darwin_amd64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2003 Apple Computer, Inc. All rights reserved.
 
@@ -2283,8 +2284,8 @@ SUCH DAMAGE.
 	@(#)cdefs.h	8.8 (Berkeley) 1/9/95
 
 ==============================================================================
-modernc.org/libc v1.79.0 / unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2005 Apple Computer, Inc. All rights reserved.
 
@@ -2322,8 +2323,8 @@ SUCH DAMAGE.
 	@(#)select.h	8.2 (Berkeley) 1/4/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / signal/signal_darwin_amd64.go, signal/signal_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / signal/signal_darwin_amd64.go, signal/signal_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2006 Apple Computer, Inc. All rights reserved.
 
@@ -2367,8 +2368,8 @@ SUCH DAMAGE.
 	@(#)signal.h	8.2 (Berkeley) 1/21/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2006 Apple Computer, Inc. All rights reserved.
 
@@ -2407,14 +2408,14 @@ SUCH DAMAGE.
 	@(#)termios.h	8.3 (Berkeley) 3/28/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fcntl/fcntl_darwin_arm64.go, fts/fts_darwin_arm64.go, grp/grp_darwin_arm64.go, langinfo/langinfo_darwin_arm64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_arm64.go, pthread/pthread_darwin_arm64.go, pwd/pwd_darwin_arm64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go, sys/socket/socket_darwin_arm64.go, sys/stat/stat_darwin_arm64.go, sys/types/types_darwin_arm64.go, termios/termios_darwin_arm64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_arm64.go, uuid/uuid/uuid_darwin_arm64.go, wctype/wctype_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fcntl/fcntl_darwin_arm64.go, fts/fts_darwin_arm64.go, grp/grp_darwin_arm64.go, langinfo/langinfo_darwin_arm64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_arm64.go, pthread/pthread_darwin_arm64.go, pwd/pwd_darwin_arm64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go, sys/socket/socket_darwin_arm64.go, sys/stat/stat_darwin_arm64.go, sys/types/types_darwin_arm64.go, termios/termios_darwin_arm64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_arm64.go, uuid/uuid/uuid_darwin_arm64.go, wctype/wctype_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2007 Apple Inc. All rights reserved.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / limits/limits_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / limits/limits_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2007 Apple Inc. All rights reserved.
 Copyright (c) 1988, 1993
@@ -2451,8 +2452,8 @@ SUCH DAMAGE.
 	@(#)limits.h	8.3 (Berkeley) 1/4/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fcntl/fcntl_darwin_arm64.go, netdb/netdb_darwin_arm64.go, pthread/pthread_darwin_arm64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go, sys/stat/stat_darwin_arm64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fcntl/fcntl_darwin_arm64.go, netdb/netdb_darwin_arm64.go, pthread/pthread_darwin_arm64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go, sys/stat/stat_darwin_arm64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2007 Apple Inc. All rights reserved.
 Copyright (c) 2000-2018 Apple Inc. All rights reserved.
@@ -2495,8 +2496,8 @@ SUCH DAMAGE.
 	@(#)cdefs.h	8.8 (Berkeley) 1/9/95
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go, netinet/in/in_darwin_arm64.go, sys/socket/socket_darwin_amd64.go, sys/socket/socket_darwin_arm64.go, sys/types/types_darwin_amd64.go, sys/types/types_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go, netinet/in/in_darwin_arm64.go, sys/socket/socket_darwin_amd64.go, sys/socket/socket_darwin_arm64.go, sys/types/types_darwin_amd64.go, sys/types/types_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2008 Apple Inc. All rights reserved.
 
@@ -2540,8 +2541,8 @@ SUCH DAMAGE.
 	@(#)types.h	8.4 (Berkeley) 1/21/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fcntl/fcntl_darwin_amd64.go, fts/fts_darwin_amd64.go, netdb/netdb_darwin_amd64.go, pthread/pthread_darwin_amd64.go, signal/signal_darwin_amd64.go, stdio/stdio_darwin_amd64.go, stdlib/stdlib_darwin_amd64.go, sys/socket/socket_darwin_amd64.go, sys/stat/stat_darwin_amd64.go, sys/types/types_darwin_amd64.go, time/time_darwin_amd64.go, unistd/unistd_darwin_amd64.go, utime/utime_darwin_amd64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fcntl/fcntl_darwin_amd64.go, fts/fts_darwin_amd64.go, netdb/netdb_darwin_amd64.go, pthread/pthread_darwin_amd64.go, signal/signal_darwin_amd64.go, stdio/stdio_darwin_amd64.go, stdlib/stdlib_darwin_amd64.go, sys/socket/socket_darwin_amd64.go, sys/stat/stat_darwin_amd64.go, sys/types/types_darwin_amd64.go, time/time_darwin_amd64.go, unistd/unistd_darwin_amd64.go, utime/utime_darwin_amd64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2008 Apple Inc. All rights reserved.
 
@@ -2580,8 +2581,8 @@ SUCH DAMAGE.
 	@(#)types.h	8.3 (Berkeley) 1/5/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fcntl/fcntl_darwin_arm64.go, fts/fts_darwin_arm64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_arm64.go, pthread/pthread_darwin_arm64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go, sys/socket/socket_darwin_arm64.go, sys/stat/stat_darwin_arm64.go, sys/types/types_darwin_arm64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fcntl/fcntl_darwin_arm64.go, fts/fts_darwin_arm64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_arm64.go, pthread/pthread_darwin_arm64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go, sys/socket/socket_darwin_arm64.go, sys/stat/stat_darwin_arm64.go, sys/types/types_darwin_arm64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2008 Apple Inc. All rights reserved.
 Copyright 1995 NeXT Computer, Inc. All rights reserved.
@@ -2619,8 +2620,8 @@ SUCH DAMAGE.
 	@(#)types.h	8.3 (Berkeley) 1/5/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2009 Apple Inc. All rights reserved.
 
@@ -2679,15 +2680,15 @@ SOFTWARE.
 --Copyright--
 
 ==============================================================================
-modernc.org/libc v1.79.0 / signal/signal_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / signal/signal_darwin_arm64.go, stdlib/stdlib_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2009 Apple, Inc. All rights reserved.
 Copyright (c) 1992 NeXT Computer, Inc.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2013 Apple Inc. All rights reserved.
 
@@ -2726,8 +2727,8 @@ SUCH DAMAGE.
 	@(#)unistd.h	8.2 (Berkeley) 1/7/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go, sys/stat/stat_darwin_amd64.go, sys/stat/stat_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go, sys/stat/stat_darwin_amd64.go, sys/stat/stat_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2014 Apple Inc. All rights reserved.
 
@@ -2772,8 +2773,8 @@ SUCH DAMAGE.
 	@(#)stat.h	8.9 (Berkeley) 8/17/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2018 Apple Inc. All rights reserved.
 
@@ -2812,8 +2813,8 @@ SUCH DAMAGE.
 $FreeBSD: src/sys/netinet/in.h,v 1.48.2.2 2001/04/21 14:53:06 ume Exp $
 
 ==============================================================================
-modernc.org/libc v1.79.0 / errno/errno_darwin_amd64.go, errno/errno_darwin_arm64.go, fcntl/fcntl_darwin_amd64.go, fcntl/fcntl_darwin_arm64.go, fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go, grp/grp_darwin_amd64.go, grp/grp_darwin_arm64.go, langinfo/langinfo_darwin_amd64.go, langinfo/langinfo_darwin_arm64.go, limits/limits_darwin_amd64.go, limits/limits_darwin_arm64.go, netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go, pthread/pthread_darwin_amd64.go, pthread/pthread_darwin_arm64.go, pwd/pwd_darwin_amd64.go, pwd/pwd_darwin_arm64.go, signal/signal_darwin_amd64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_amd64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go, sys/socket/socket_darwin_amd64.go, sys/socket/socket_darwin_arm64.go, sys/stat/stat_darwin_amd64.go, sys/stat/stat_darwin_arm64.go, sys/types/types_darwin_amd64.go, sys/types/types_darwin_arm64.go, termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go, time/time_darwin_amd64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_amd64.go, utime/utime_darwin_arm64.go, uuid/uuid/uuid_darwin_amd64.go, uuid/uuid/uuid_darwin_arm64.go, wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / errno/errno_darwin_amd64.go, errno/errno_darwin_arm64.go, fcntl/fcntl_darwin_amd64.go, fcntl/fcntl_darwin_arm64.go, fts/fts_darwin_amd64.go, fts/fts_darwin_arm64.go, grp/grp_darwin_amd64.go, grp/grp_darwin_arm64.go, langinfo/langinfo_darwin_amd64.go, langinfo/langinfo_darwin_arm64.go, limits/limits_darwin_amd64.go, limits/limits_darwin_arm64.go, netdb/netdb_darwin_amd64.go, netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_amd64.go, netinet/in/in_darwin_arm64.go, pthread/pthread_darwin_amd64.go, pthread/pthread_darwin_arm64.go, pwd/pwd_darwin_amd64.go, pwd/pwd_darwin_arm64.go, signal/signal_darwin_amd64.go, signal/signal_darwin_arm64.go, stdio/stdio_darwin_amd64.go, stdio/stdio_darwin_arm64.go, stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go, sys/socket/socket_darwin_amd64.go, sys/socket/socket_darwin_arm64.go, sys/stat/stat_darwin_amd64.go, sys/stat/stat_darwin_arm64.go, sys/types/types_darwin_amd64.go, sys/types/types_darwin_arm64.go, termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go, time/time_darwin_amd64.go, time/time_darwin_arm64.go, unistd/unistd_darwin_amd64.go, unistd/unistd_darwin_arm64.go, utime/utime_darwin_amd64.go, utime/utime_darwin_arm64.go, uuid/uuid/uuid_darwin_amd64.go, uuid/uuid/uuid_darwin_arm64.go, wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2018 Apple Inc. All rights reserved.
 
@@ -2855,8 +2856,8 @@ SUCH DAMAGE.
 	@(#)cdefs.h	8.8 (Berkeley) 1/9/95
 
 ==============================================================================
-modernc.org/libc v1.79.0 / sys/socket/socket_darwin_amd64.go, sys/socket/socket_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / sys/socket/socket_darwin_amd64.go, sys/socket/socket_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2000-2019 Apple Inc. All rights reserved.
 
@@ -2901,8 +2902,8 @@ is included in support of clause 2.2 (b) of the Apple Public License,
 Version 2.0.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / poll/poll_darwin_amd64.go, poll/poll_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / poll/poll_darwin_amd64.go, poll/poll_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2004 Apple Computer, Inc. All rights reserved.
 
@@ -2936,20 +2937,20 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / limits/limits_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / limits/limits_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2004-2007 Apple Inc. All rights reserved.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_arm64.go, sys/socket/socket_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / netdb/netdb_darwin_arm64.go, netinet/in/in_darwin_arm64.go, sys/socket/socket_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2006-2007 Apple Inc. All rights reserved.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / wctype/wctype_darwin_amd64.go, wctype/wctype_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Copyright (c) 2017 Apple Inc. All rights reserved.
 
@@ -2979,8 +2980,8 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / termios/termios_darwin_amd64.go, termios/termios_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Include tty ioctl's that aren't just for backwards compatibility
 with the old tty driver.  These ioctl definitions were previously
@@ -3028,8 +3029,8 @@ SUCH DAMAGE.
 	@(#)ttycom.h	8.1 (Berkeley) 3/28/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / netinet/in/in_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / netinet/in/in_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 POSIX 1003.1-2003
 "Inclusion of the <netinet/in.h> header may also make visible all
@@ -3077,8 +3078,8 @@ is included in support of clause 2.2 (b) of the Apple Public License,
 Version 2.0.
 
 ==============================================================================
-modernc.org/libc v1.79.0 / grp/grp_darwin_amd64.go, grp/grp_darwin_arm64.go, pwd/pwd_darwin_amd64.go, pwd/pwd_darwin_arm64.go, uuid/uuid/uuid_darwin_amd64.go, uuid/uuid/uuid_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / grp/grp_darwin_amd64.go, grp/grp_darwin_arm64.go, pwd/pwd_darwin_amd64.go, pwd/pwd_darwin_arm64.go, uuid/uuid/uuid_darwin_amd64.go, uuid/uuid/uuid_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 Public include file for the UUID library
 
@@ -3113,8 +3114,8 @@ DAMAGE.
 %End-Header%
 
 ==============================================================================
-modernc.org/libc v1.79.0 / limits/limits_darwin_amd64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / limits/limits_darwin_amd64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 This is the `system' limits.h, independent of any particular
  compiler.  GCC provides its own limits.h which can be found in
@@ -3154,8 +3155,8 @@ SUCH DAMAGE.
 	@(#)limits.h	8.3 (Berkeley) 1/4/94
 
 ==============================================================================
-modernc.org/libc v1.79.0 / stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go
-Source: https://proxy.golang.org/modernc.org/libc/@v/v1.79.0.zip
+modernc.org/libc v1.80.1 / stdlib/stdlib_darwin_amd64.go, stdlib/stdlib_darwin_arm64.go
+Source: https://proxy.golang.org/modernc.org/libc/@v/v1.80.1.zip
 
 [XSI] The siginfo_t type shall be defined as described in <signal.h>
 [XSI] The rusage structure shall be defined as described in <sys/resource.h>
