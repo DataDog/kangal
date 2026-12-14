@@ -14,7 +14,7 @@ macOS can load authorization plug-ins during authentication through registered m
 
 ### What Kangal collects
 
-Kangal collects entries from the two plug-in directories and compares them with authorization mechanisms. It reports orphan references and coverage limits. Partial or fallback coverage can leave registrations unavailable.
+Kangal collects entries from the two plug-in directories and compares them with authorization mechanisms. It reports orphan references and coverage limits. With partial or fallback coverage, some registrations can be unavailable.
 
 ## Tables used
 
@@ -54,7 +54,7 @@ One plugin label whose bundle lookup failed. `plugin` is the label, `path` is th
 
 ### `collection_error`
 
-One failed whole source, in the standard [`collection_error` shape](../output/status-record.md): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. `check` is a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
+One failed whole source, in the standard [`collection_error` shape](../output/status-record.md): a plugin directory, the auth.db database, or the security CLI fallback. `data.error` starts with the stage. For a directory, the stage is `stat`, `check` or `read directory`. The `check` stage applies to a symlink or a path that is not a directory. The stage is `read` for auth.db and `read rights` for the security CLI. A cancellation does not give this record.
 
 ### `collection_status`
 
@@ -72,83 +72,91 @@ This module adds:
 ## Data formatting
 
 - Authorization database timestamps (`right_created`, `right_modified`) are
-  CFAbsoluteTime (seconds since 2001-01-01 UTC). Both the raw `value` and the
-  `formatted` RFC3339Nano UTC rendering are preserved.
-- `event_time` for plugin records is the bundle's filesystem creation time
-  (falling back to modification time); `event_time_desc` states which one.
-  Both are coarse, forgeable proxies for install/update time.
-- `event_time` for orphan records is the right's `modified` time — a
-  registration-change proxy — falling back to collection time when the right
-  has no modification timestamp; `event_time_desc` states which.
+  CFAbsoluteTime (seconds since 2001-01-01 UTC). Kangal keeps the raw `value`
+  and the `formatted` RFC3339Nano UTC form.
+- For plugin records, `event_time` is the filesystem creation time of the
+  bundle. If that time is not available, Kangal uses the modification time.
+  `event_time_desc` states which one. Both are approximate proxies for
+  install or update time, and an attacker can change them.
+- For orphan records, `event_time` is the `modified` time of the right, a
+  proxy for a registration change. When the right has no modification
+  timestamp, Kangal uses the collection time. `event_time_desc` states which.
 - `collection_error`, `partial_mapping_row`, `unreadable_mapping_row`,
   `unreadable_right`, `plugin_lookup` and `collection_status` records use
   collection time as `event_time`.
 
 **Coverage and interpretation**
 
-When running as root (Kangal's normal mode), the module copies
-`/var/db/auth.db` with its WAL sidecars to a temporary file and reads the
-complete mechanism mapping from the copy — custom rights included
-(`coverage_mode: full`). If the snapshot copy fails, the module does not
-open the live SQLite database: even a read-only connection can create WAL/SHM
-sidecars beside the source. It records the failure and uses the labeled
-security-CLI fallback instead. Corrupt selected values are counted
-(`rows_skipped`) without abandoning later valid rows. Recoverable fields,
-original values, mapping IDs, and field diagnostics remain in
-`partial_mapping_row` records. Dangling `mechanisms_map` registrations with missing rights
-or mechanisms are counted per mapping row (`dangling_rows_count`), with their
-multiplicity and readable values preserved rather than hidden by the join.
-Either condition, or an early iteration failure, sets `coverage_mode: partial`.
-Per-row scan causes are retained in `unreadable_mapping_row` records, and degradation notes and
-counters survive a CLI fallback. Treat `dormant` conclusions under partial
-coverage as limited to the successfully decoded registrations.
+When Kangal runs as root (its normal mode), the module copies
+`/var/db/auth.db` and its WAL sidecars to a temporary file. It reads the
+complete mechanism mapping from the copy, including custom rights
+(`coverage_mode: full`).
 
-If the auth.db snapshot cannot be read (or kangal is run without root, which
-is unsupported), the module falls back to the `security` CLI
-(`coverage_mode: standard`). It takes every right *and rule*
-whose class is `evaluate-mechanisms` in the static
-`/System/Library/Security/authorization.plist` and reads each one live via
-`security authorizationdb read`, as osquery does.[^3] Rules matter because
-rights delegate to them, and auth.db stores both in its `rules` table, so the
-root read already includes them. The macOS 26 policy plist defines six such
-rules: `authenticate`, `entitled`, `kcunlock`, `localauthentication-context`,
-`on-console`, and `psso-screensaver-authenticate`. A plugin registered in a
-rule is reached indirectly, when a right that delegates to the rule (directly
-or through another rule) is evaluated: `LocalAuthentication.bundle` is
-referenced by no right, only by the `localauthentication-context` rule, and
-`CryptoTokenKit.bundle` is also registered in `psso-screensaver-authenticate`.
-A rule name in `referenced_by_rights` therefore means indirect invocation; the
-right-to-rule delegation itself is not emitted.
+If the snapshot copy fails, the module does not open the live SQLite database,
+because a read-only connection can also create WAL/SHM sidecars next to the
+source. The module records the failure and uses the labelled security-CLI
+fallback.
+
+Kangal counts corrupt selected values in `rows_skipped` and continues to read
+later valid rows. `partial_mapping_row` records keep recoverable fields,
+original values, mapping IDs and field diagnostics. Kangal counts dangling
+`mechanisms_map` registrations with missing rights or mechanisms per mapping
+row (`dangling_rows_count`). It keeps their multiplicity and readable values,
+so the join does not hide them. Either condition, or an early iteration
+failure, sets `coverage_mode: partial`. `unreadable_mapping_row` records keep
+the scan cause of each row, and degradation notes and counters stay after a
+CLI fallback. Under partial coverage, treat a `dormant` conclusion as limited
+to the registrations that Kangal decoded.
+
+If Kangal cannot read the auth.db snapshot, the module uses the `security`
+CLI (`coverage_mode: standard`). The same occurs when Kangal runs without root,
+which is not supported. The module takes each right *and rule* whose class is
+`evaluate-mechanisms` in the static
+`/System/Library/Security/authorization.plist`. It reads each one live with
+`security authorizationdb read`, as osquery does.[^3]
+
+Rules are important because rights delegate to them. auth.db stores rights and
+rules in its `rules` table, so the root read already includes them. The
+macOS 26 policy plist defines six such rules: `authenticate`, `entitled`,
+`kcunlock`, `localauthentication-context`, `on-console`, and
+`psso-screensaver-authenticate`. A plugin registered in a rule runs
+indirectly. It runs when the system evaluates a right that delegates to the
+rule, directly or through another rule. For example, no right references
+`LocalAuthentication.bundle`. Only the `localauthentication-context` rule
+references it. `CryptoTokenKit.bundle` is also registered in
+`psso-screensaver-authenticate`. Thus, a rule name in `referenced_by_rights`
+means indirect invocation. Kangal does not emit the right-to-rule delegation.
 
 Standard coverage is narrower than `full`:
 
-- Only the static plist's evaluate-mechanisms set is read. Rights or rules
-  registered at runtime by macOS components or third parties are not seen,
-  and neither is a default entry whose static class is *not*
-  `evaluate-mechanisms` but which was rewritten in auth.db to carry
-  mechanisms — a plausible persistence technique that only `full` coverage
-  reveals. Default evaluate-mechanisms entries are read live, so edits to
-  their mechanism lists are seen. On one macOS 26 host,
+- Kangal reads only the evaluate-mechanisms set of the static plist. It does
+  not see rights or rules that macOS components or third parties register at
+  runtime. It also does not see a default entry whose static class is *not*
+  `evaluate-mechanisms`, but that someone changed in auth.db to have
+  mechanisms. That change is a plausible persistence technique, and only
+  `full` coverage shows it. Kangal reads default evaluate-mechanisms entries
+  live, so it sees changes to their mechanism lists. On one macOS 26 host,
   `FamilyControls.bundle` was `referenced` under `full` through
-  `com.apple.familycontrols.loginwindow.override`, a right macOS created at
-  runtime, but `dormant` under `standard`.
-- If any right or rule read fails, `join_state: dormant` is withheld from
-  every bundle, because the unreadable entry may hold the only reference.
-  Status `right_read_errors` counts the failures, an `unreadable_right` record keeps each one,
-  and `referenced` verdicts and orphans from readable entries still stand.
-  Registrations in the unreadable entries are unknown, so `mechanism_refs`
-  and `orphan_reference` records are a lower bound.
-- A policy plist with zero evaluate-mechanisms rights or rules is reported as
-  empty `standard` coverage with a durable note — itself a tampering-relevant
-  observation — not as a correlation failure.
+  `com.apple.familycontrols.loginwindow.override`, a right that macOS created
+  at runtime. Under `standard`, the same bundle was `dormant`.
+- If a right or rule read fails, Kangal withholds `join_state: dormant` from
+  all bundles, because the unreadable entry can hold the only reference.
+  Status `right_read_errors` counts the failures, and an `unreadable_right`
+  record keeps each one. `referenced` verdicts and orphans from readable
+  entries stay valid. Registrations in the unreadable entries are unknown, so
+  `mechanism_refs` and `orphan_reference` records are a lower bound.
+- Kangal reports a policy plist with zero evaluate-mechanisms rights or rules
+  as empty `standard` coverage with a durable note. It does not report a
+  correlation failure. The empty plist is itself an observation that can be
+  related to tampering.
 
-So under `coverage_mode: standard`, `dormant` means "not referenced by any
-entry in `rights_checked`" — check both fields before trusting it.
+Under `coverage_mode: standard`, `dormant` means "not referenced by any entry
+in `rights_checked`". Check both fields before you trust it.
 
 Signing facts are signals, not verdicts. A reported third-party signing
-identity does not prove benign intent, and Apple's own binaries report
-`TeamIdentifier=not set`, so `team_id` is omitted entirely when unset — an
-attacker-controlled string can never mimic an absent value.[^2]
+identity does not prove benign intent. Apple binaries report
+`TeamIdentifier=not set`, so Kangal omits `team_id` when it is not set. Thus,
+an attacker-controlled string cannot imitate an absent value.[^2]
 
 ## Field reference
 
@@ -168,13 +176,14 @@ The status record is the last record of each run. A sink failure can prevent it.
 
 `full`, `partial`, `standard`, or `unavailable`.
 
-`full` (root: complete auth.db mechanism read, custom rights and rules
-included), `partial` (root: skipped corrupt rows, dangling mappings, or an
-early iteration stop; all recovered valid registrations are preserved),
-`standard` (default mechanism-bearing rights and rules via the `security`
-CLI: root runs after an auth.db read failure, or unsupported unprivileged
-runs), or
-`unavailable` (correlation failed; no `join_state` is emitted).
+- `full`: root run with a complete auth.db mechanism read, including custom
+  rights and rules.
+- `partial`: root run with skipped corrupt rows, dangling mappings or an early
+  iteration stop. Kangal keeps all valid registrations that it recovered.
+- `standard`: default mechanism-bearing rights and rules through the
+  `security` CLI. This mode applies to root runs after an auth.db read
+  failure, and to unprivileged runs, which are not supported.
+- `unavailable`: correlation failed. Kangal emits no `join_state`.
 
 ### `data.plugin_name`
 
@@ -182,13 +191,14 @@ runs), or
 
 Directory entry name, including its suffix; plugin records only.
 
-The bundle's file name (e.g. `CryptoTokenKit.bundle`). The mechanism join
-looks up the registered label plus `.bundle` in each enumerated directory
-and matches filesystem identity (`Lstat` / `SameFile`). This respects the
-volume's case and Unicode normalization semantics without unconditional
-case folding. Original registration spelling remains in `mechanism_refs.plugin`.
-Lookup errors or an identity absent from the enumerated bundle set are
-recorded as `plugin_lookup` records and `bundle_lookup` issues rather than treated as missing bundles.
+The file name of the bundle (for example `CryptoTokenKit.bundle`). For the
+mechanism join, Kangal looks up the registered label plus `.bundle` in each
+enumerated directory. It then matches filesystem identity (`Lstat` /
+`SameFile`). This method uses the case and Unicode normalisation rules of the
+volume, and does not always fold case. `mechanism_refs.plugin` keeps the
+original registration spelling. Kangal records lookup errors, and identities
+that are not in the enumerated bundle set, as `plugin_lookup` records and
+`bundle_lookup` issues. It does not treat them as missing bundles.
 
 ### `data.path`
 
@@ -204,10 +214,10 @@ Full path to the bundle. Also the record's `source_path`.
 
 True for the system directory; not signature verification.
 
-`true` for Apple's SIP-protected baseline
+`true` for the Apple SIP-protected baseline
 (`/System/Library/CoreServices/SecurityAgentPlugins/`), `false` for the
-root-writable `/Library/Security/SecurityAgentPlugins/`. Location-based, not
-signature-based — check `signing_status` for the signing classification.
+root-writable `/Library/Security/SecurityAgentPlugins/`. The value comes only
+from the location. Refer to `signing_status` for the signing classification.
 
 ### `data.entry_type`
 
@@ -216,11 +226,11 @@ signature-based — check `signing_status` for the signing classification.
 `bundle`, `directory`, `file`, or `symlink`; Kangal does not include this field when metadata is unavailable.
 
 `bundle`, `directory`, `file`, or `symlink`. Non-bundle entries in these
-directories are anomalous and always recorded, never skipped. Only `bundle`
-entries carry the signing fields. Plain files and directories carry
-`signing_not_checked` instead; symlinks carry their target text, integrity
-issue, and read error. They are not followed or inspected as bundles.
-Non-bundle entries do not carry an installed-plugin `join_state`.
+directories are anomalous. Kangal always records them and never skips them.
+Only `bundle` entries have the signing fields. Plain files and directories
+have `signing_not_checked`. Symlinks have their target text, integrity issue
+and read error. Kangal does not follow symlinks or inspect them as bundles.
+Non-bundle entries do not have an installed-plugin `join_state`.
 
 ### `data.file`
 
@@ -256,34 +266,41 @@ Kangal includes this field for non-bundle files and directories.
 
 Signing classification; only for real bundle directories.
 
-One of `signed-apple` (Apple platform signing leaf that satisfies the Apple
-anchor), `signed-third-party` (any other authority chain, e.g. Developer ID),
-`signed-invalid` (Apple platform signing leaf with a signature that was
-changed after signing), `adhoc`, `unsigned`, or `signing-check-failed`. Strict enum for filtering; a
-signal, not a verdict.
-`signed-apple` comes from one `codesign --verify -R=anchor apple` run.
-Kangal runs this check only when the
-leaf authority is `Apple Software Signing`, `macOS Software Signing` or
-`Software Signing` (exact match). `codesign --display` does not validate the
-chain, so a self-signed certificate can have one of these names. A bundle
-with such a name and a valid signature that does not satisfy the Apple anchor
-is `signed-third-party`. When `codesign` says that the code or the
-signature was changed after signing, or that a sealed resource is missing or
-not valid, the status is `signed-invalid`. This is a result of the check, not
-a failed check, so `signing_failed_count` does not count it. When
-`codesign` says that the bundle has no signature, the status is
-`unsigned`. Only when the Apple anchor check failed, for example on a timeout
-or on a bundle that changed during the check, is the status
-`signing-check-failed`. Then `signing_detail` has the
-error and the `codesign` output that Kangal read. This failure does not set
-`evidence_partial`. See [`data.apple_signature_status`](#dataapple_signature_status-dataapple_signature_diagnostic).
+The value is one of these. It is a strict enum for filtering, and a signal,
+not a verdict.
+
+- `signed-apple`: Apple platform signing leaf that satisfies the Apple anchor.
+- `signed-third-party`: any other authority chain, for example Developer ID.
+- `signed-invalid`: Apple platform signing leaf with a signature that was
+  changed after signing.
+- `adhoc`
+- `unsigned`
+- `signing-check-failed`
+
+`signed-apple` comes from one `codesign --verify -R=anchor apple` run. Kangal
+runs this check only when the leaf authority is `Apple Software Signing`,
+`macOS Software Signing` or `Software Signing` (exact match).
+`codesign --display` does not validate the chain, so a self-signed certificate
+can have one of these names. A bundle with such a name and a valid signature
+that does not satisfy the Apple anchor is `signed-third-party`.
+
+When `codesign` says that the code or the signature was changed after signing,
+or that a sealed resource is missing or not valid, the status is
+`signed-invalid`. This status is a result of the check, and the check did not
+fail. Thus, `signing_failed_count` does not count it. When `codesign` says
+that the bundle has no signature, the status is `unsigned`. The status is
+`signing-check-failed` only when the Apple anchor check failed, for example on
+a timeout or on a bundle that changed during the check. Then `signing_detail`
+has the error and the `codesign` output that Kangal read. This failure does not
+set `evidence_partial`. See [`data.apple_signature_status`](#dataapple_signature_status-dataapple_signature_diagnostic).
+
 The other statuses are **embedded signature metadata, not integrity
-verdicts**: `codesign --display` does not cryptographically verify the
-bundle, so a bundle modified after signing still reports the status it was
-signed with.
-`unsigned` is reported only when the codesign assessment itself said so; an
-error joined with a directory-integrity failure stays
-`signing-check-failed` with the full `signing_detail`.
+verdicts**. `codesign --display` does not cryptographically verify the bundle.
+Thus, a bundle that was changed after signing still reports the status that it
+had when it was signed.
+Kangal reports `unsigned` only when the codesign assessment itself said so. An
+error joined with a directory-integrity failure stays `signing-check-failed`
+with the full `signing_detail`.
 
 ### `data.signing_verified`
 
@@ -295,7 +312,15 @@ On every real bundle record. `true` only when Kangal ran the Apple anchor check 
 
 **Source:** `codesign --verify -R=anchor apple` through the shared code-signing service
 
-The result of the Apple anchor check. Kangal runs this check only for a bundle with an Apple platform leaf name. `apple_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or not valid), `unsigned` or `unknown` (the check failed). `apple_signature_diagnostic` is the `codesign` output. It is present only when `codesign` gave output. After a failed check, `signing_detail` has the error and the `codesign` output that Kangal read. Both keys are absent when Kangal did not run the check.
+The result of the Apple anchor check. Kangal runs this check only for a bundle with an Apple platform leaf name. `apple_signature_status` is one of these values:
+
+- `apple`: valid signature with the Apple anchor.
+- `non_apple`: valid signature without the Apple anchor.
+- `invalid`: the code or the signature was changed after signing, or a sealed resource is missing or not valid.
+- `unsigned`
+- `unknown`: the check failed.
+
+`apple_signature_diagnostic` is the `codesign` output. It is present only when `codesign` gave output. After a failed check, `signing_detail` has the error and the `codesign` output that Kangal read. Both keys are absent when Kangal did not run the check.
 
 ### `data.signing_source`
 
@@ -309,9 +334,9 @@ Command provenance, usually `codesign --display --verbose=4`. Kangal does not in
 
 Kangal includes this field only when the result is not empty.
 
-Present on `signing-check-failed` and on `unsigned` from `codesign --display`: why codesign could not
-conclude, or concluded unsigned, including any joined
-directory-integrity failure. After a failed Apple anchor check, it also has
+Present on `signing-check-failed`, and on `unsigned` from `codesign --display`.
+It gives the reason why codesign could not conclude, or concluded unsigned,
+including any joined directory-integrity failure. After a failed Apple anchor check, it also has
 the `codesign` output that Kangal read.
 
 ### `data.bundle_identifier`
@@ -320,7 +345,7 @@ the `codesign` output that Kangal read.
 
 Kangal includes this field only when the result is not empty.
 
-The bundle's signing identifier (e.g.
+The signing identifier of the bundle (for example
 `com.apple.securityAgentPlugins.CryptoTokenKit`).
 
 ### `data.team_id`
@@ -329,8 +354,8 @@ The bundle's signing identifier (e.g.
 
 Kangal includes this field only when the result is not empty.
 
-The Apple Developer Team ID. **Omitted entirely** when codesign reports
-`not set` — an empty value can never be spoofed by a literal string.
+The Apple Developer Team ID. **Omitted** when codesign reports `not set`.
+A literal string cannot imitate an absent value.
 
 ### `data.signing_authorities`
 
@@ -338,8 +363,8 @@ The Apple Developer Team ID. **Omitted entirely** when codesign reports
 
 Authority chain, when not empty.
 
-The full certificate chain, leaf first. Preserved raw so the
-`signing_status` classification stays auditable.
+The full certificate chain, leaf first. Kangal keeps it raw, so analysts can
+audit the `signing_status` classification.
 
 ### `data.referenced_by_rights`
 
@@ -348,13 +373,13 @@ The full certificate chain, leaf first. Preserved raw so the
 Sorted unique labels; Kangal includes this field on referenced bundles.
 
 (fallback)
-Sorted list of rights that invoke this plugin (e.g.
-`["system.login.console"]`). Despite the name, this includes
-evaluate-mechanisms rules such as `psso-screensaver-authenticate` in every
-coverage mode, because auth.db stores rights and rules in one `rules` table;
-a rule name means the plugin is invoked indirectly, through rights or rules
-that delegate to that rule. Present only when referenced; it is the quick
-filter over `mechanism_refs`, which carries the complete evidence.
+Sorted list of rights that invoke this plugin (for example
+`["system.login.console"]`). In each coverage mode, the list also includes
+evaluate-mechanisms rules such as `psso-screensaver-authenticate`, because
+auth.db stores rights and rules in one `rules` table. A rule name means that
+the plugin runs indirectly, through rights or rules that delegate to that rule.
+Present only when referenced. This field is the quick filter over
+`mechanism_refs`, which has the complete evidence.
 
 ### `data.mechanism_refs`
 
@@ -364,13 +389,12 @@ Registrations on referenced bundles; shape below.
 
 parsed mechanism strings (fallback)
 One entry per registration of this plugin: `right`, `plugin` (original
-registered spelling), `mechanism`, `privileged`, and, when the source
-carries them, `ord` (evaluation order
-within the right: auth.db `mechanisms_map.ord` or the zero-based CLI array
-position) and the right's `right_created` /
-`right_modified` timestamps (omitted when zero). Installed,
-referenced plugins carry the same mechanism detail as orphan records:
-right names alone are not enough to reconstruct what invokes the plugin.
+registered spelling), `mechanism` and `privileged`. When the source has them,
+the entry also has `ord` and the `right_created` / `right_modified` timestamps
+of the right (omitted when zero). `ord` is the evaluation order within the
+right: auth.db `mechanisms_map.ord` or the zero-based CLI array position.
+Installed, referenced plugins have the same mechanism detail as orphan records,
+because right names alone cannot show what invokes the plugin.
 
 ### `data.join_state`
 
@@ -379,14 +403,14 @@ right names alone are not enough to reconstruct what invokes the plugin.
 `referenced` or `dormant`, subject to the coverage limits below.
 
 `referenced` (at least one right or rule invokes it) or `dormant` (no
-checked right or rule does). Present only for real bundle directories. Absent when
-`coverage_mode` is `unavailable`; `dormant` is also withheld when bundle
-lookups are uncertain or when any security-CLI right or rule read failed
-(status `right_read_errors`). Under
-`coverage_mode: standard`, `dormant` covers only the default rights and rules
-listed in `rights_checked`; under `coverage_mode: partial`, only the successfully
-decoded registrations. Skipped corrupt rows, unresolved mappings, or an early
-iteration stop can hide additional references.
+checked right or rule invokes it). Present only for real bundle directories.
+Absent when `coverage_mode` is `unavailable`. Kangal also withholds `dormant`
+when bundle lookups are uncertain, or when a security-CLI right or rule read
+failed (status `right_read_errors`). Under `coverage_mode: standard`,
+`dormant` covers only the default rights and rules in `rights_checked`. Under
+`coverage_mode: partial`, it covers only the registrations that Kangal
+decoded. Skipped corrupt rows, unresolved mappings or an early iteration stop
+can hide more references.
 
 ### `data.plugin`
 
@@ -396,7 +420,7 @@ Provider label for an orphan registration.
 
 (fallback)
 The registered plugin label, mechanism name, and privileged flag. In fallback
-mode these are split from strings like `testAuthPlugin:login,privileged`.
+mode, Kangal splits these values from strings like `testAuthPlugin:login,privileged`.
 
 ### `data.mechanism`
 
@@ -406,7 +430,7 @@ Mechanism name for an orphan registration.
 
 (fallback)
 The registered plugin label, mechanism name, and privileged flag. In fallback
-mode these are split from strings like `testAuthPlugin:login,privileged`.
+mode, Kangal splits these values from strings like `testAuthPlugin:login,privileged`.
 
 ### `data.right`
 
@@ -414,8 +438,8 @@ mode these are split from strings like `testAuthPlugin:login,privileged`.
 
 Right or rule label for an orphan registration.
 
-The right or evaluate-mechanisms rule (e.g. `psso-screensaver-authenticate`)
-holding the dangling registration.
+The right or evaluate-mechanisms rule (for example
+`psso-screensaver-authenticate`) that holds the dangling registration.
 
 ### `data.basis`
 
@@ -423,7 +447,7 @@ holding the dangling registration.
 
 Basis for attribution of an orphan registration.
 
-Why this record was flagged as an orphan.
+The reason why Kangal flagged this record as an orphan.
 
 ### `data.privileged`
 
@@ -433,7 +457,7 @@ Orphan mechanism flag.
 
 (fallback)
 The registered plugin label, mechanism name, and privileged flag. In fallback
-mode these are split from strings like `testAuthPlugin:login,privileged`.
+mode, Kangal splits these values from strings like `testAuthPlugin:login,privileged`.
 
 ### `data.mechanism_ord`
 
@@ -442,8 +466,8 @@ mode these are split from strings like `testAuthPlugin:login,privileged`.
 Orphan order, when available.
 
 the CLI `mechanisms` array (fallback)
-Evaluation order of this mechanism within its right: which mechanism runs
-first. Present only when the source carries an order.
+Evaluation order of this mechanism within its right, which shows the
+mechanism that runs first. Present only when the source has an order.
 
 ### `data.raw_entry`
 
@@ -459,7 +483,7 @@ The same evidence occurs in installed-plugin `mechanism_refs` and status `unreso
 
 Diagnostic note for a malformed registration. It can also occur in root mode for an empty or unsafe plugin label.
 
-Labels with a path separator or NUL, or equal to `.` or `..`, are kept as evidence and never used for filesystem lookup.
+Kangal keeps labels with a path separator or NUL, or equal to `.` or `..`, as evidence. It never uses them for filesystem lookup.
 
 On the status record, `note` is the correlation and coverage explanation, for example a failed auth.db snapshot copy or a skipped orphan evaluation. Kangal does not include it when empty.
 
@@ -471,7 +495,7 @@ Right creation timestamp on an orphan record, when non-zero. CFAbsoluteTime uses
 
 Invalid values keep `parse_error` and have no `formatted` member. Finite out-of-range values stay numeric; NaN and infinity use a string `value` and `value_encoding: "non-finite-float"`.
 
-The same conversion rules are used for `right_modified` and timestamps in installed-plugin `mechanism_refs`; invalid timestamps do not remove records.
+Kangal uses the same conversion rules for `right_modified` and for the timestamps in installed-plugin `mechanism_refs`. Invalid timestamps do not remove records.
 
 ### `data.right_modified`
 
@@ -479,7 +503,7 @@ The same conversion rules are used for `right_modified` and timestamps in instal
 
 Right modification timestamp on an orphan record, when non-zero. It gives an approximate registration-change time.
 
-See the [timestamp conversion rules](#dataright_created). Invalid modification times use collection time for the orphan’s `event_time`, with an invalid-time explanation in `event_time_desc`.
+See the [timestamp conversion rules](#dataright_created). When the modification time is invalid, the `event_time` of the orphan is the collection time, and `event_time_desc` explains the invalid time.
 
 ### `data.directories`
 
@@ -831,66 +855,84 @@ On `partial_mapping_row`, `right`, `plugin` and `mechanism` are the decoded labe
 
 Kangal includes conditional fields only when the stated condition applies.
 
-A mechanism registration whose plugin bundle exists in neither
-SecurityAgentPlugins directory and is not a known builtin provider
-(`builtin`, whose mechanisms run inside authd). `loginwindow` mechanisms are
-served by `SecurityAgentPlugins/loginwindow.bundle`, so they correlate with
-that bundle and orphan when it is missing. Suggests a plugin was deleted after
-registration, or a provider this build does not recognize; `basis` states
-the reasoning so the record is auditable. Only a genuine, non-symlink
-`.bundle` directory counts as installed: a plain file or directory merely
-named like a plugin does not suppress the orphan signal. When a
-SecurityAgentPlugins directory cannot be fully enumerated (see `source_errors`,
-the `collection_error` records and the unreadable-entry records), or bundle lookups are uncertain (see
-`correlation_lookup_errors` and the `plugin_lookup` records), orphan evaluation is skipped
-and the reason is
-recorded in the status `note` — "presence unknown" must not
-become a false deletion signal. Malformed registrations with an empty plugin
-label are also emitted as `orphan_reference`; their `note` distinguishes them
-from a missing-bundle registration.
+An orphan is a mechanism registration whose plugin bundle is in neither
+SecurityAgentPlugins directory, and whose provider is not a known built-in
+provider (`builtin`, whose mechanisms run inside authd).
+`SecurityAgentPlugins/loginwindow.bundle` serves `loginwindow` mechanisms.
+Thus, they correlate with that bundle and become orphans when it is missing.
+An orphan suggests that a plugin was deleted after registration, or that this
+build does not recognise the provider. `basis` states the reasoning, so
+analysts can audit the record.
 
-The status record distinguishes bundles seen, bundles known to be missing, and bundles whose availability is unknown.
-`rights_checked` lists the successfully read rights and
-evaluate-mechanisms rules used for correlation. In `full` mode, it lists only those
-with at least one mechanism mapping in the snapshot, so a default entry with
-no mappings such as `system.login.done` is not listed.
-`non_bundle_provider_refs_count` counts decoded builtin provider
-mechanisms deliberately excluded from orphan flagging, independently
-of directory completeness.
-`plugins_count` counts only real non-symlink bundle directories, and
-`plugins_present` is `true` when at least one bundle was observed, `false`
-only when complete inspection found no bundles, and `null` (unknown) when
-no bundle was confirmed but enumeration, metadata reads, or bundle lookups
-were incomplete. `entries_emitted` counts all emitted
-entry evidence, including bundles, stray files, plain directories,
-symlinks, and unreadable entries. An anomaly-only directory therefore does
-not claim that plugins are installed. Unreadable entry records still
-increment `entries_emitted` and `entry_read_errors`; they never inflate the proven bundle
-count or turn unknown presence into a false absence claim.
+Only a real, non-symlink `.bundle` directory counts as installed. A plain file
+or directory with a plugin-like name does not stop the orphan signal.
 
-Each failed CLI read (right or rule) gives one `unreadable_right` record with `right` (the label), `read_error`, and a `raw_output` map.
-The map keeps all the command output as `base64` and its byte count as
+Kangal skips orphan evaluation in these cases, and records the reason in the
+status `note`:
+
+- Kangal cannot fully enumerate a SecurityAgentPlugins directory. Refer to
+  `source_errors`, the `collection_error` records and the unreadable-entry
+  records.
+- Bundle lookups are uncertain. Refer to `correlation_lookup_errors` and the
+  `plugin_lookup` records.
+
+Thus, "presence unknown" does not become a false deletion signal. Kangal also
+emits malformed registrations with an empty plugin label as
+`orphan_reference`. Their `note` makes them different from a missing-bundle
+registration.
+
+The status record separates bundles seen, bundles known to be missing, and
+bundles with unknown availability.
+
+`rights_checked` lists the rights and evaluate-mechanisms rules that Kangal
+read and used for correlation. In `full` mode, it lists only the entries with
+at least one mechanism mapping in the snapshot. Thus, a default entry with no
+mappings, such as `system.login.done`, is not in the list.
+
+`non_bundle_provider_refs_count` counts decoded built-in provider mechanisms
+that Kangal intentionally excludes from orphan flagging. This count does not
+depend on directory completeness.
+
+`plugins_count` counts only real non-symlink bundle directories.
+`plugins_present` has one of these values:
+
+- `true`: Kangal saw at least one bundle.
+- `false`: complete inspection found no bundles.
+- `null` (unknown): Kangal confirmed no bundle, but enumeration, metadata
+  reads or bundle lookups were incomplete.
+
+`entries_emitted` counts all emitted entry evidence: bundles, stray files,
+plain directories, symlinks and unreadable entries. Thus, a directory with
+only anomalies does not claim that plugins are installed. Unreadable entry
+records still increment `entries_emitted` and `entry_read_errors`. They never
+increase the proven bundle count or change unknown presence into a false
+absence claim.
+
+Each failed CLI read (right or rule) gives one `unreadable_right` record with `right` (the label), `read_error` and a `raw_output` map.
+The map keeps all the command output as `base64`, and its byte count as
 `length`. Kangal does not limit the output size. Empty, non-UTF-8,
 NUL-containing and malformed plist output stay in the record. `plugin_lookup`
 records keep the original `plugin`, lookup `path`, and `lookup_error`.
 
-`unreadable_mapping_row` records retain the source path
-and the underlying scan error. Both auth.db counters and these records
-remain present when the module subsequently uses the CLI fallback.
+`unreadable_mapping_row` records keep the source path and the scan error.
+These records and both auth.db counters stay when the module then uses the CLI
+fallback.
 
-`partial_mapping_row` records preserve damaged or dangling selected mappings without
-claiming that they are proven orphan registrations. Each record includes the
-source, available decoded fields, mapping IDs, original `raw_values` (including
-explicit NULLs), absent join sides in `missing`, and conversion diagnostics
-in `field_errors` when applicable. Binary originals use labeled base64/hex
-and byte length; non-finite numbers use an explicitly labeled string form.
+`partial_mapping_row` records keep damaged or dangling selected mappings. They
+do not claim that these mappings are proven orphan registrations. Each record
+includes the source, available decoded fields, mapping IDs and original
+`raw_values` (including explicit NULLs). When applicable, it also includes
+absent join sides in `missing` and conversion diagnostics in `field_errors`.
+Binary originals use labelled base64/hex and byte length. Non-finite numbers
+use an explicitly labelled string form.
 
 When directory enumeration or bundle lookup is incomplete,
 `unresolved_mechanisms_count` counts recovered non-provider references whose
-bundle attribution could not be established, and `unresolved_mechanism_refs`
-retains their full selected details. These are unknown-attribution references,
-not deletion evidence; `orphans_emitted` remains zero until absence is supported.
-Already-correlated references stay on their installed-plugin records.
+bundle attribution Kangal could not find. `unresolved_mechanism_refs` keeps
+their full selected details. These references have unknown attribution and are
+not deletion evidence. `orphans_emitted` stays zero until evidence supports
+absence. References that Kangal already correlated stay on their
+installed-plugin records.
 
 ### `data.right_created.value`
 
@@ -1050,15 +1092,15 @@ True for the system directory; this does not verify a signature.
 
 ## Retention period
 
-Not applicable to installed bundles (they persist until removed). The
-authorization database also keeps a `rules_history` audit table of right
-changes; this module does not read it yet.
+Not applicable to installed bundles (they stay until someone removes them).
+The authorization database also keeps a `rules_history` audit table of right
+changes. This module does not read it yet.
 
 ## Example output
 
-Plugin record from a root run (`coverage_mode: full`; collected under the
-supported run conditions, root with Full Disk Access). `ord` comes from the
-auth.db snapshot; `raw_entry` appears only in fallback mode. The
+Plugin record from a root run (`coverage_mode: full`), collected under the
+supported run conditions (root with Full Disk Access). `ord` comes from the
+auth.db snapshot. `raw_entry` occurs only in fallback mode. The
 `psso-screensaver-authenticate` entry is an evaluate-mechanisms rule, not a
 right. First-party bundle; hostname anonymised:
 
@@ -1176,9 +1218,9 @@ right. First-party bundle; hostname anonymised:
 ```
 
 Status record from the same run. `rights_checked` includes the default rules
-and the runtime-created `com.apple.familycontrols.loginwindow.override` right,
-and omits `system.login.done`, whose default entry has no mechanisms;
-`non_bundle_provider_refs_count` counts only `builtin` mechanisms:
+and the runtime-created `com.apple.familycontrols.loginwindow.override` right.
+It omits `system.login.done`, because the default entry of that right has no
+mechanisms. `non_bundle_provider_refs_count` counts only `builtin` mechanisms:
 
 ```json
 {

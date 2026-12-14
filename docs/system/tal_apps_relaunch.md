@@ -14,9 +14,9 @@ The ByHost login-window plist can list applications to reopen after logout or re
 
 ### What Kangal collects
 
-Kangal reads matching ByHost plists in discovered user homes and emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. A ByHost directory that Kangal cannot list is a failed source, not zero matches.[^source]
+Kangal reads matching ByHost plists in discovered user homes. It emits the source file and each list member. It keeps unknown source keys and malformed members. It does not read or execute the listed application paths. Kangal does not compare the filename suffix with the host UUID. When Kangal cannot list a ByHost directory, it reports a failed source. It does not report zero matches.[^source]
 
-User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails. The status record gives the other home-discovery issues.
+User homes come from [shared home discovery](../output/coverage.md#home-discovery). When a discovery source fails, Kangal continues with the available homes. The status record gives the other home-discovery issues.
 
 ## Record kinds
 
@@ -40,11 +40,11 @@ The record uses the collection time as `event_time`. It has the shape of the sha
 
 One record for each home without a `Library/Preferences/ByHost` directory. No evidence is missing. `data.path` gives the directory, and `data.reason` is `absent`. The record uses the collection time as `event_time`. Its `data` has only `record_kind`, `path` and `reason`.
 
-A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A home that macOS protects also gets an `excluded_entry` record. When the no-follow `lstat` of a home in home discovery gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. When Kangal runs as root with Full Disk Access, a home with no flag is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
 The record has `data.path` (the home), `data.read_error` (`lstat: <error>`) and `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a home does not set `partial`. It has no `home_unreadable` issue and no `source_errors` entry. In all other cases, EPERM on a home stays a `home_unreadable` issue and sets `partial`.
 
-A ByHost directory that macOS protects also gets an `excluded_entry` record. Kangal uses the same rules when the listing of the directory gives EPERM. `data.path` is the directory, and `data.read_error` is `list: <error>`. When Kangal cannot read the file flags of the directory and the home has the `UF_DATAVAULT` flag, `data.path` is the home. `username` is the account of the home. Such a directory does not set `partial`, and it has no `collection_error` record and no `source_errors` entry. In all other cases, EPERM on the directory stays a `collection_error` record and sets `partial`.
+A ByHost directory that macOS protects also gets an `excluded_entry` record. Kangal uses the same rules when the listing of the directory gives EPERM. `data.path` is the directory, and `data.read_error` is `list: <error>`. When Kangal cannot read the file flags of the directory and the home has the `UF_DATAVAULT` flag, `data.path` is the home. `username` is the account of the home. Such a directory does not set `partial`. It has no `collection_error` record and no `source_errors` entry. In all other cases, EPERM on the directory stays a `collection_error` record and sets `partial`.
 
 ### `collection_status`
 
@@ -59,7 +59,7 @@ The last record of the run. It uses the [standard status record](../output/statu
 - `plist_unparsed_count`: `file` records for a plist that does not decode, or whose `TALAppsToRelaunchAtLogin` value is not an array. The record keeps all bytes of the plist in `plist_raw_base64`, so this counter does not set `partial`.
 - `symlinks_excluded`: `file` records for a symbolic link. Kangal does not follow a symbolic link, by design. The `file` record has `plist_error`. This counter does not set `partial`.
 - `accounts_excluded` and `homes_excluded`: accounts and homes that home discovery left out by design.
-- `data_vaults_excluded` and `protected_by_macos_excluded`: homes and ByHost directories that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0, and they do not set `partial`.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: homes and ByHost directories that macOS protects. Each one is also an `excluded_entry` record. They are present also when they are 0. They do not set `partial`.
 
 In the field reference, "Always" means on every `file` and `entry` record.
 
@@ -70,7 +70,7 @@ In the field reference, "Always" means on every `file` and `entry` record.
 `data.entries_value` when the value is a dictionary.
 In `entry`, `entry_raw`, `other_top_level` and `entries_value`, bytes become
 base64 text. A date becomes its RFC 3339 text. A NaN or infinite real becomes
-its text. So the record always encodes as JSON. The `<field>_values` map has
+its text. Thus the record always encodes as JSON. The `<field>_values` map has
 the details of bytes, NaN or infinite reals and dates outside the years
 0–9999.[^source]
 
@@ -80,7 +80,7 @@ the details of bytes, NaN or infinite reals and dates outside the years
 
 **Source:** Source plist `Lstat` modification time
 
-Source plist modification time after successful `Lstat`. It is a file-change time, not a verified logout time. Failed `Lstat` emits `0001-01-01T00:00:00Z`. A `collection_error` or `excluded_entry` record uses the collection time.
+Source plist modification time after a successful `Lstat`. It is a file-change time. It is not a verified logout time. After a failed `Lstat`, the value is `0001-01-01T00:00:00Z`. A `collection_error` or `excluded_entry` record uses the collection time.
 
 ### `event_time_desc`
 
@@ -136,13 +136,13 @@ The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in 
 
 **Source:** ByHost plist filename suffix
 
-Filename suffix. Always, possibly empty. No host-UUID validation.
+Filename suffix. Always, possibly empty. Kangal does not validate the host UUID.
 
 ### `data.key_name`
 
 **Source:** ByHost login-window plist or its collection result
 
-`TALAppsToRelaunchAtLogin`. On file records only when the key exists, and always on entries.
+`TALAppsToRelaunchAtLogin`. On file records, only when the key exists. Always on entries.
 
 ### `data.file`
 
@@ -154,7 +154,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** `TALAppsToRelaunchAtLogin` array length
 
-Array member count. Always on file records. Zero also covers a missing key or a failure. Check `plist_error`.
+Array member count. Always on file records. Zero can also mean a missing key or a failure. Check `plist_error`.
 
 ### `data.plist_error`
 
@@ -166,7 +166,7 @@ Stat, integrity, read, decode, or array-type diagnostic. Only on failure.
 
 **Source:** ByHost login-window plist bytes
 
-All bytes of a plist that does not decode, or whose relaunch value is not an array, in base64. A `file` record with a decode error has this field. Then no evidence is missing. A read that stops after some bytes also has this field: it then holds these bytes, which Kangal does not decode.
+All bytes of a plist that does not decode, or whose relaunch value is not an array, in base64. A `file` record with a decode error has this field, so no evidence is missing. A read that stops after some bytes also has this field. The field then holds those bytes, and Kangal does not decode them.
 
 ### `data.plist_raw_prefix_sha1`, `data.plist_raw_original_length` and `data.plist_raw_truncated`
 
@@ -178,13 +178,22 @@ Only on a `file` record of a read that stops after some bytes. `plist_raw_prefix
 
 **Source:** Kangal derivation
 
-`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, or a failed read. A relaunch value that is not an array does not set it: the record keeps the value in `entries_value` and all bytes in `plist_raw_base64`. A decode error with `plist_raw_base64` does not set it, and a symbolic link does not set it. Only `file` records include this field.
+`true` when the `file` record lost evidence. The cause is a failed `Lstat`, a non-regular file, a file that changed between `Lstat` and open, or a failed read. A relaunch value that is not an array does not set it, because the record keeps the value in `entries_value` and all bytes in `plist_raw_base64`. A decode error with `plist_raw_base64` does not set it. A symbolic link does not set it. Only `file` records include this field.
 
 ### `data.integrity_issues`
 
 **Source:** ByHost login-window plist or its collection result
 
-`symbolic_link`, `non_regular_file` or `opened_file_mismatch`. Only when the integrity gate rejects the path. Kangal reads a plist as `btm_login_items` reads a store: it opens the file with `O_NOFOLLOW` and `O_NONBLOCK`, and checks the open file with `Fstat`. Before Kangal reads a byte, the path must still be the file of the first `Lstat`, so a prefix kept after a read error comes from that file. A replacement after the first `Lstat` gives `opened_file_mismatch`, because the `file` metadata is of the earlier file. A replacement is a plist that becomes a symbolic link or another file, or a symbolic link that another symbolic link replaces, also while Kangal reads the link target. Then the record keeps no bytes.
+`symbolic_link`, `non_regular_file` or `opened_file_mismatch`. Only when the integrity gate rejects the path.
+
+Kangal reads a plist in the same way that `btm_login_items` reads a store. It opens the file with `O_NOFOLLOW` and `O_NONBLOCK`, and checks the open file with `Fstat`. Before Kangal reads a byte, the path must still be the file of the first `Lstat`. Thus a prefix kept after a read error comes from that file.
+
+A replacement after the first `Lstat` gives `opened_file_mismatch`, because the `file` metadata is of the earlier file. These are replacements:
+
+- A plist that becomes a symbolic link or another file.
+- A symbolic link that another symbolic link replaces, also while Kangal reads the link target.
+
+After a replacement, the record keeps no bytes.
 
 ### `data.other_top_level`
 
@@ -214,19 +223,19 @@ A map from a JSON Pointer in `entries_value` to the details of a value that JSON
 
 **Source:** Source entry — `BundleID`
 
-Source `BundleID`. Only when a nonempty string.
+Source `BundleID`. Only when it is a nonempty string.
 
 ### `data.path`
 
 **Source:** Source entry — `Path`
 
-Source `Path`. Only when a nonempty string. Does not prove execution. On a `collection_error` record for `/Users` or a ByHost directory, the path of the failed source. On an `excluded_entry` record, the ByHost directory that does not exist, or the home or ByHost directory that macOS protects.
+Source `Path`. Only when it is a nonempty string. It does not prove execution. On a `collection_error` record for `/Users` or a ByHost directory, the path of the failed source. On an `excluded_entry` record, the ByHost directory that does not exist, or the home or ByHost directory that macOS protects.
 
 ### `data.reason`
 
 **Source:** Kangal derivation
 
-Why Kangal excluded the path. It is `absent` when the ByHost directory does not exist. Otherwise it is one of the two reasons of a home that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
+Why Kangal excluded the path. It is `absent` when the ByHost directory does not exist. Otherwise, it is one of the two reasons of a home that macOS protects (see [`excluded_entry`](#excluded_entry)). Included only on `excluded_entry` records.
 
 ### `data.read_error`
 
@@ -238,19 +247,19 @@ The EPERM error of a path that macOS protects, as `<stage>: <error>`. The stage 
 
 **Source:** Filesystem — file flags from the listing of the parent directory
 
-`true` when the protected path has the `UF_DATAVAULT` flag, `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records of a path that macOS protects.
+`true` when the protected path has the `UF_DATAVAULT` flag. `false` when it has no flag. `null` when Kangal could not read the file flags. Included only on `excluded_entry` records of a path that macOS protects.
 
 ### `data.uf_datavault_error`
 
 **Source:** Derived
 
-Why Kangal could not read the file flags of the path after EPERM. Included on the `excluded_entry` record of a protected path, and on a ByHost directory `collection_error` record after EPERM, only when the flags lookup failed.
+Why Kangal could not read the file flags of the path after EPERM. Included only when the flags lookup failed. It is on the `excluded_entry` record of a protected path, and on a ByHost directory `collection_error` record after EPERM.
 
 ### `data.hide`
 
 **Source:** Source entry — `Hide`
 
-Source `Hide`. Only when Boolean.
+Source `Hide`. Only when it is a Boolean.
 
 ### `data.hide_parse_error`
 
@@ -262,7 +271,7 @@ Non-Boolean `Hide` diagnostic. Only for that error. Kangal keeps the raw value i
 
 **Source:** Source entry — `BackgroundState`
 
-Integer-like source `BackgroundState`. Only when accepted. Raw state, not `LSBackgroundOnly`.
+Integer-like source `BackgroundState`. Only when Kangal accepts the value. This is the raw state. It is not `LSBackgroundOnly`.
 
 The following state labels come from historical inspection of
 `/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow` on
@@ -299,7 +308,7 @@ Source plist path. Always on entries.
 
 **Source:** Source relaunch-array member
 
-Full decoded member dictionary, with unknown keys. Only dictionary members.
+Full decoded member dictionary, with unknown keys. Only on dictionary members.
 
 ### `data.entry_values`
 
@@ -311,13 +320,13 @@ A map from a JSON Pointer in `entry` to the details of a value that JSON cannot 
 
 **Source:** ByHost login-window plist or its collection result
 
-Non-dictionary member diagnostic. Only malformed members.
+Non-dictionary member diagnostic. Only on malformed members.
 
 ### `data.entry_raw`
 
 **Source:** ByHost login-window plist or its collection result
 
-Decoded non-dictionary member, with the stand-ins above. Only malformed members.
+Decoded non-dictionary member, with the stand-ins above. Only on malformed members.
 
 ### `data.entry_raw_values`
 
@@ -334,9 +343,9 @@ Only for a plist path that is a symbolic link (`object_type` is `symlink`). `sym
 ## Retention period
 
 Usual logout processing can replace the relaunch list. Manual changes can also
-alter it. A collected plist records the disk contents at collection. It does
+change it. A collected plist records the disk contents at collection. It does
 not prove the time or contents of the last logout.[^1]
-On a live system, the disk file can lag the in-memory `cfprefsd` cache.
+On a live system, the disk file can be older than the in-memory `cfprefsd` cache.
 A disk image keeps the acquired file state.
 
 ## Example output

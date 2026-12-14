@@ -24,9 +24,11 @@ Kangal collects download rows, matching URL-chain and slice rows, and unmatched 
 | `downloads_url_chains` | `data.url_chains` | Integer `id` matches `downloads.id`; order by `chain_index` when available |
 | `downloads_slices` | `data.slices` | Integer `download_id` matches `downloads.id`; order by `offset` when available |
 
-Companion rows without a matching integer ID remain in `orphan_chain` or `orphan_slice` records when both association columns are available. A missing companion association column or unavailable primary `id` produces `unassociated_chain` or `unassociated_slice` records and a schema error. These records state the missing key and association uncertainty; they do not prove that a primary match is absent. Duplicate primary IDs retain all primary rows and are marked as ambiguous, even if the URL-chain table is missing or cannot be associated. Matching companions are repeated on these rows. Chain gaps or duplicate indices are marked as anomalies. Neither condition creates inferred URLs.
+When both association columns are available, companion rows without a matching integer ID stay in `orphan_chain` or `orphan_slice` records. A missing companion association column or an unavailable primary `id` produces `unassociated_chain` or `unassociated_slice` records and a schema error. These records state the missing key and the association uncertainty. They do not prove that a primary match is absent.
 
-If the primary download scan fails and the required association columns are available, all readable companion rows are retained in `recovery_chain` and `recovery_slice` records. These records state that association is uncertain. They can repeat companion rows attached to primary records before the failure. Keep recovery rows separate from true orphan counts and account for these possible repeats when counting evidence.
+When primary IDs are duplicated, Kangal keeps all primary rows and marks them as ambiguous, even if the URL-chain table is missing or cannot be associated. Matching companions are repeated on these rows. Kangal marks chain gaps or duplicate indices as anomalies. Neither condition creates inferred URLs.
+
+If the primary download scan fails and the required association columns are available, Kangal keeps all readable companion rows in `recovery_chain` and `recovery_slice` records. These records state that association is uncertain. They can repeat companion rows that Kangal attached to primary records before the failure. Keep recovery rows separate from true orphan counts. When you count evidence, account for these possible repeats.
 
 ## Record kinds
 
@@ -37,8 +39,8 @@ IDs keep every primary row; companions can occur on each matching record.
 
 ### `orphan_chain`
 
-One URL-chain row without a matching integer primary ID. This is written only
-when the required association columns are available.
+One URL-chain row without a matching integer primary ID. Kangal writes this
+record only when the required association columns are available.
 
 ### `orphan_slice`
 
@@ -47,18 +49,19 @@ conditions as `orphan_chain`.
 
 ### `recovery_chain`
 
-One readable URL-chain row after a primary scan failure. Association is uncertain;
-it can repeat a companion attached before that failure.
+One readable URL-chain row after a primary scan failure. Association is
+uncertain. The row can repeat a companion attached before that failure.
 
 ### `recovery_slice`
 
 One readable slice after a primary scan failure. It can repeat an earlier
-attachment and is counted separately from true orphans.
+attachment. Kangal counts it separately from true orphans.
 
 ### `unassociated_chain`
 
-One URL-chain row when a required association column is unavailable. Its missing
-key and table explain why association is uncertain; it is not proof of an orphan.
+One URL-chain row when a required association column is unavailable. Its
+missing key and table explain why association is uncertain. The record does not
+prove an orphan.
 
 ### `unassociated_slice`
 
@@ -67,27 +70,33 @@ One slice row with unavailable association keys, under the same conditions as
 
 ### `collection_error`
 
-One record for each whole source that failed. A failed source is a browser
-root or a profile directory that Kangal could not open or read. It can also be
-a History database that Kangal could not acquire, open or read. The record has the shape of the shared
+One record for each whole source that failed. A failed source is one of these:
+
+- A browser root or a profile directory that Kangal could not open or read.
+- A History database that Kangal could not acquire, open or read.
+
+The record has the shape of the shared
 [`collection_error` record](../../output/status-record.md).
 `data.source`, `data.path` and `source_path` are the path of the failed
-source, and `data.error` is `<stage>: <error text>`. The stage is
+source. `data.error` is `<stage>: <error text>`. The stage is
 `browser_discovery`, `profile_discovery`, `acquisition`, `sqlite_open` or
 `sqlite_integrity`. The status record has a `source_errors` entry under the
-same path. `username` is the account of the home. The record also has
-`data.chrome_profile`, and `data.refused_component_file` when a path component of
-the source is a symlink that Kangal did not follow, at any stage.
+same path. `username` is the account of the home.
+
+The record also has `data.chrome_profile`. At any stage, when a path component
+of the source is a symlink that Kangal did not follow, the record also has
+`data.refused_component_file`.
 
 ### `source_evidence`
 
 The evidence of a failed stage. Examples are the acquisition data of a History
 copy, the table of a failed query or the refused symlink component of a path.
-It follows the `collection_error` record of a whole source that failed. It
-also comes for a part of a History database that failed while other parts
-were read. Such a part is a missing table or column, a failed count or query,
-or an integrity check that found damage. These parts have a `source_errors` entry or a
-`source_issues` entry, but no `collection_error` record.
+The record follows the `collection_error` record of a whole source that failed.
+Kangal also writes it for a part of a History database that failed while Kangal
+read other parts. Such a part is a missing table or column, a failed count or
+query, or an integrity check that found damage. These parts have a
+`source_errors` entry or a `source_issues` entry, but no `collection_error`
+record.
 
 ### `symlink_not_followed`
 
@@ -98,22 +107,24 @@ path follows it.
 ### `excluded_entry`
 
 One record for each symlinked profile directory. The profile is out of scope by
-design: the record does not set `partial`, and it counts in
+design. The record does not set `partial`, and it counts in
 `profiles_excluded`. It has `data.path` and `data.reason`
 (`symlinked profile directory; Kangal does not follow profile symlinks`).
 
-There is also one record for each `History` path or `-wal`, `-shm` or
-`-journal` sidecar that is a stable symbolic link. Kangal does not follow it,
-by design, and does not read its target. The record does not set `partial`,
-and it counts in `symlinks_excluded`. It has `data.path`, `data.reason`
-(`symlink not followed`), `data.file` (the link, with its `symlink_target`),
-`data.post_read_file`, `data.target_followed` (`false`) and
-`data.chrome_profile`. A `History` link stops the read of that profile. Kangal
-does not copy a sidecar link, and reads the database without it. The
-acquisition entry of the link has `excluded_reason`. A link that changes while
-Kangal reads its target is not excluded: the acquisition fails.
+Kangal also writes one record for each `History` path or `-wal`, `-shm` or
+`-journal` sidecar that is a stable symbolic link. By design, Kangal does not
+follow the link and does not read its target. The record does not set
+`partial`, and it counts in `symlinks_excluded`. It has `data.path`,
+`data.reason` (`symlink not followed`), `data.file` (the link, with its
+`symlink_target`), `data.post_read_file`, `data.target_followed` (`false`) and
+`data.chrome_profile`.
 
-A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+A `History` link stops the read of that profile. Kangal does not copy a
+sidecar link, and reads the database without it. The acquisition entry of the
+link has `excluded_reason`. If a link changes while Kangal reads its target,
+Kangal does not exclude the link. Instead, the acquisition fails.
+
+A path that macOS protects also gets an `excluded_entry` record. After EPERM at these steps, Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects):
 
 - The open of a browser root, for example `~/Library/Application Support/Google/Chrome`. `data.read_error` is `browser_discovery: <error>`.
 
@@ -155,19 +166,19 @@ This module adds:
 - `acquisition_is_atomic`: always `false`. The copies are sequential.
 - `companion_counts_complete`: `false` when discovery, acquisition, SQLite
   open or integrity, schema, or a companion count prevents full source counts.
-  A symlinked profile directory is out of scope and does not change it.
-  The counts then describe only the readable sources.
+  The counts then describe only the readable sources. A symlinked profile
+  directory is out of scope and does not change the value.
 - `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
 
 ## Data formatting
 
-Source values remain under `download`, `url_chains`, `slices`, or the orphan, recovery, or unassociated `row`. Column names are preserved, including unknown and generated columns. NULL stays `null`. Binary values have `value`, uppercase `hex`, `base64`, and `length`. Use hex or base64 for exact bytes because a string cannot preserve invalid UTF-8.
+Source values stay under `download`, `url_chains`, `slices`, or the orphan, recovery, or unassociated `row`. Kangal keeps column names, including unknown and generated columns. NULL stays `null`. Binary values have `value`, uppercase `hex`, `base64`, and `length`. For exact bytes, use hex or base64, because a string cannot keep invalid UTF-8.
 
-Text in declared `DATE`, `DATETIME`, and `TIMESTAMP` columns keeps its original spelling and timezone text. The query uses SQLite's unary `+` expression to prevent driver date parsing. This expression preserves the runtime integer, real, text, binary, or NULL value; it does not cast an entire column to text.[^4]
+Text in declared `DATE`, `DATETIME`, and `TIMESTAMP` columns keeps its original spelling and timezone text. The query uses the SQLite unary `+` expression to stop the driver from parsing dates. This expression keeps the runtime integer, real, text, binary, or NULL value. It does not cast an entire column to text.[^4]
 
-Non-finite REAL values use a tagged object because JSON cannot encode them as numbers. `type` is `sqlite_real`, `value` is `+Inf`, `-Inf`, or `NaN`, and `ieee754_binary64` is the exact observed 64-bit value as 16 lowercase hexadecimal digits. Finite numbers stay numbers. Only received floating-point values are tagged; a SQLite NULL remains `null`.
+Non-finite REAL values use a tagged object, because JSON cannot encode them as numbers. `type` is `sqlite_real`, `value` is `+Inf`, `-Inf`, or `NaN`, and `ieee754_binary64` is the exact observed 64-bit value as 16 lowercase hexadecimal digits. Finite numbers stay numbers. Kangal tags only received floating-point values. A SQLite NULL stays `null`.
 
-Known timestamps have a separate `timestamps` object. Each entry retains `value` and adds `formatted` as RFC3339Nano UTC. Chrome uses microseconds since 1601-01-01.[^1] Zero, negative, wrong-type, or out-of-range timestamps have a null formatted value. A recognized legacy `full_path`/`url` schema is preserved without a guessed Chrome epoch conversion.
+Known timestamps have a separate `timestamps` object. Each entry keeps `value` and adds `formatted` as RFC3339Nano UTC. Chrome uses microseconds since 1601-01-01.[^1] Zero, negative, wrong-type, or out-of-range timestamps have a null formatted value. Kangal keeps a recognised legacy `full_path`/`url` schema and does not guess a Chrome epoch conversion for it.
 
 **download collection conditions**
 
@@ -193,9 +204,9 @@ Kangal could not observe the link.
 **collection_status collection conditions**
 
 The module writes the status record on completion, on a source failure and on
-cancellation. It does not write it after a callback failure. Zero data counts
-with `partial=false` and `companion_counts_complete=true` describe no rows in
-the processed scope.
+cancellation. It does not write the status record after a callback failure.
+Zero data counts with `partial=false` and `companion_counts_complete=true` mean
+that the processed scope has no rows.
 
 No current live-test field inventory or example receipt is available. This page
 uses source and tests for its inventory. No current record shows the examples’
@@ -267,7 +278,7 @@ Fields for the indicated record kind.
 
 **Source:** Derived — `downloads.start_time`
 
-A valid nonzero modern start time gives the browser download start time. If it is missing or invalid, the collection start time is used. This fallback is not a download timestamp.
+A valid nonzero modern start time gives the browser download start time. If the start time is missing or invalid, Kangal uses the collection start time. This fallback is not a download timestamp.
 
 ### `event_time_desc`
 
@@ -304,14 +315,15 @@ discovered source keys, including unknown keys. The source-column Type cells
 show the possible JSON types, rather than only SQLite declarations. Integer and
 finite REAL values are JSON numbers; text is a string; NULL is null. BLOBs and
 non-finite REAL values use the objects below. This also applies to malformed
-values in known columns. Source columns missing from a schema are not included.
+values in known columns. Kangal does not include source columns that are missing
+from a schema.
 
 `data.download`, `state_name`, `url_chains`, `slices`, `timestamps`, and
 `acquisition` exist on primary records. Companion records contain `row` and
-`acquisition`. Association diagnostics exist only on their corresponding error
-paths. Boolean anomaly and uncertainty keys are omitted when not set; their
-absence is not a new completeness guarantee. `timestamps` can be empty; each
-entry exists only when the corresponding source column exists.
+`acquisition`. Association diagnostics exist only on their error paths. Kangal
+omits boolean anomaly and uncertainty keys when they are not set. Their absence
+is not a new completeness guarantee. `timestamps` can be empty. Each entry
+exists only when its source column exists.
 
 - `id`: Browser download identifier
 - `guid`: Stored download GUID
@@ -336,7 +348,7 @@ entry exists only when the corresponding source column exists.
 
 Current Chromium source defines these columns.[^1] The module also keeps every other discovered column.
 
-Unknown numeric codes remain raw. They are not assigned a guessed meaning.
+Unknown numeric codes stay raw. Kangal does not guess their meaning.
 
 ### `data.state_name`
 
@@ -354,7 +366,9 @@ Stored download-state label; null for missing, NULL, non-integer, or unknown val
 | `3` | `legacy_bug_140687` | Legacy state code; Chromium migrates this value to interrupted[^1] |
 | `4` | `interrupted` | The browser recorded an interrupted download |
 
-An interrupted download can be resumed. It does not necessarily mean a permanent failure. Use the raw `interrupt_reason` for the recorded interruption code. The module does not decode that code. A stored `in_progress` value does not confirm that a transfer is active now. A stored `complete` value does not confirm that the target file still exists. These labels describe the acquired database only.
+An interrupted download can be resumed, so `interrupted` does not necessarily mean a permanent failure. For the recorded interruption code, use the raw `interrupt_reason`. The module does not decode that code.
+
+A stored `in_progress` value does not confirm that a transfer is active now. A stored `complete` value does not confirm that the target file still exists. These labels describe only the acquired database.
 
 ### `data.url_chains`
 
@@ -470,14 +484,14 @@ Chain indices have a gap, duplicate, or invalid type
 
 The `files.<name>` paths below are relative to `data.acquisition`.
 `<name>` is `History`, `History-wal`, `History-shm`, or `History-journal`.
-A file observation can contain only `present=false`; later fields depend on
-successful observation and copy. A failed acquisition can leave missing observations in the
-`files` map. Do not treat omitted fields as zero values.
+A file observation can contain only `present=false`. Later fields depend on
+successful observation and copy. A failed acquisition can leave missing
+observations in the `files` map. Do not treat omitted fields as zero values.
 
 
-Diagnostics after acquisition retain the acquisition map, even when no usable rows are read. Table diagnostics also identify the affected table.
+Diagnostics after acquisition keep the acquisition map, even when Kangal reads no usable rows. Table diagnostics also identify the affected table.
 
-Acquisition evidence can be partial when a source read fails. Missing fields are not proof of a zero-length source. SQLite can update the private copy during recovery; the SHA-1 identifies the source bytes acquired before that recovery.
+Acquisition evidence can be partial when a source read fails. Missing fields do not prove a zero-length source. SQLite can update the private copy during recovery. The SHA-1 identifies the source bytes that Kangal acquired before that recovery.
 
 Acquisition method and file observations; included after staging begins
 
@@ -509,7 +523,7 @@ Whether the source file existed
 
 **Source:** `fstatat` of the source file, before the copy
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file, with source `fstatat`. Kangal compares its device, inode, size, mode, UID, GID, modification time and change time with the `fstat` of the descriptor that it copies, and with an `fstatat` after the copy. For a symbolic link, `symlink_target` in the object is the recorded link text; Kangal did not read the target content `sha1` in the object is the same value as `data.acquisition.files.<name>.sha1`, only after a whole copy of the same file.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file, with source `fstatat`. Kangal compares its device, inode, size, mode, UID, GID, modification time and change time with the `fstat` of the descriptor that it copies, and with an `fstatat` after the copy. For a symbolic link, `symlink_target` in the object is the recorded link text. Kangal did not read the target content. `sha1` in the object has the same value as `data.acquisition.files.<name>.sha1` only after a whole copy of the same file.
 
 ### `data.acquisition.files.<name>.copied_bytes`
 
@@ -540,7 +554,7 @@ design. The same path has an `excluded_entry` record.
 
 **Source:** `fstatat` of the link after the link-text read
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link after the descriptor-relative target read, or null if unavailable. This stat does not read the link text again: `symlink_target` is `null` and `symlink_target_error` is `"not read"`; the link text is in `file`
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link after the descriptor-relative target read, or null if unavailable. This stat does not read the link text again: `symlink_target` is `null` and `symlink_target_error` is `"not read"`. The link text is in `file`.
 
 ### `data.acquisition.files.<name>.target_association_unknown`
 
@@ -581,15 +595,15 @@ Path of the symlinked profile directory
 A source or interpretation gap was detected. The status record counts these
 records in `evidence_partial_emitted` and has `partial: true`.
 
-The status record is the last record. A callback failure stops delivery, also of the status record. Source errors do not silently remove other profiles. A companion query error retains the readable primary download row and any companion rows read before the error. A profile-directory read error retains the returned entry prefix. An integrity failure is visible; readable rows from the private copy can still be recovered.
+The status record is the last record. A callback failure stops delivery, also of the status record. Source errors do not silently remove other profiles. A companion query error keeps the readable primary download row and any companion rows read before the error. A profile-directory read error keeps the returned entry prefix. An integrity failure is visible, and Kangal can still recover readable rows from the private copy.
 
-Profile-link file objects use the same shape as acquired-file objects. Target text is read through the directory descriptor used for enumeration. An ancestor replacement does not redirect that read to another directory. A failed or changed observation is explicit, and no link target content is read.
+Profile-link file objects use the same shape as acquired-file objects. Kangal reads the target text through the directory descriptor that it used for enumeration. An ancestor replacement does not redirect that read to another directory. A failed or changed observation is explicit, and Kangal reads no link target content.
 
 ### `data.target_followed`
 
 **Source:** Profile-link observation
 
-False; link target content was not read
+False; Kangal did not read the link target content
 
 ### `data.file`
 
@@ -631,7 +645,7 @@ Missing association key required to join the table; unassociated rows are visibl
 
 **Source:** `fstatat` of the refused link, on `collection_error` and `source_evidence`
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of the refused source-path component, with source `fstatat`. Its `path` is the link path at which the source open stopped. Its `symlink_target` is the recorded link text; when Kangal has no link text, `symlink_target` is `null` and `symlink_target_error` is `"not read"`. Kangal does not follow the link or read its target. It comes for every failed stage whose error is a refused symlink component
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of the refused source-path component, with source `fstatat`. Its `path` is the link path at which the source open stopped. Its `symlink_target` is the recorded link text; when Kangal has no link text, `symlink_target` is `null` and `symlink_target_error` is `"not read"`. Kangal does not follow the link or read its target. Kangal writes this field for every failed stage whose error is a refused symlink component.
 
 For every source BLOB container, `value`, `hex`, and `base64` are strings and
 `length` is an integer number. `value` is a JSON string conversion; `hex` and
@@ -699,13 +713,13 @@ This module does not show a fixed retention period. It reports rows in acquired 
 
 ## Example output
 
-This existing example has a stated historical local origin, but no current
-receipt verifies that provenance. It is illustrative here. User, path, URL, GUID,
-file identity, and hash values are anonymised. The `file` objects keep the
-device, inode, size, mode, owner and times of the original example; their
+This example has a stated historical local origin. No current receipt
+verifies that provenance, so the example is illustrative. User, path, URL,
+GUID, file identity, and hash values are anonymised. The `file` objects keep
+the device, inode, size, mode, owner and times of the original example. Their
 link count, flags, generation, access time, birth time and owner names are
-illustrative. The added `state_name` follows the
-stored state. The example has no transfer slices.
+illustrative. The added `state_name` follows the stored state. The example has
+no transfer slices.
 
 ```json
 {

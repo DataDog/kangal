@@ -10,7 +10,7 @@
 
 ### Evidence context
 
-Safari history contains URL and visit rows.[^parser] A joined row contains a URL and a visit, but unmatched rows are outside this collection.
+Safari history contains URL and visit rows.[^parser] A joined row contains a URL and a visit. Unmatched rows are outside this collection.
 
 ### What Kangal collects
 
@@ -34,9 +34,9 @@ One record for each artifact path that is a symbolic link: `~/Library/Safari/His
 - `record_kind`: `excluded_entry`.
 - `path`: the path of the link.
 - `reason`: `symlink not followed`.
-- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target. When Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
 
-The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`. It counts in `symlinks_excluded`.
 
 A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
 
@@ -44,7 +44,7 @@ A path that macOS protects also gets an `excluded_entry` record. Kangal uses the
 
 `data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
 
-`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+`data.uf_datavault` is `true` or `false`. When Kangal could not read the file flags, it is `null`, and `data.uf_datavault_error` gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
 
 Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags.
 
@@ -75,15 +75,24 @@ A `History.db` without the `history_items` or `history_visits` table gives an `u
 
 ## Data formatting
 
-Each inner-joined row produces one record. The join is `history_visits.history_item = history_items.id`. Unmatched visit rows and unmatched URL rows are missing. A stat failure other than an absent file, and a staging, open or query failure, give a `collection_error` record and a `source_errors` entry. A scan failure gives a `row_scan` issue. Empty output with `partial: false` does not prove missing browsing history.
+Kangal emits one record for each inner-joined row. The join is `history_visits.history_item = history_items.id`. Unmatched visit rows and unmatched URL rows are missing. These failures give a `collection_error` record and a `source_errors` entry: a stat failure other than an absent file, and a staging, open or query failure. A scan failure gives a `row_scan` issue. Empty output with `partial: false` does not prove that there is no browsing history.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. The result is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file.
 
-Every discovered visit column becomes `data.hv_<column>`; every item column becomes `data.hi_<column>`.[^parser] Columns missing from the schema have no output key. SQL NULL stays null except for a declared `BLOB`.
+Kangal excludes a symbolic link at the database path or at a sidecar by design, also when its target does not exist. The link gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it.
+
+Kangal does not exclude these cases:
+
+- A database or a sidecar that becomes a symbolic link or another file after the `Lstat`. The database gives a `stage` failure whose error text has `opened_file_mismatch`. The sidecar gives a `sidecar_copy` issue.
+- A symbolic link that changes after the `Lstat`, before Kangal reads its target. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue.
+
+A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+
+Each discovered visit column becomes `data.hv_<column>`. Each item column becomes `data.hi_<column>`.[^parser] Columns missing from the schema have no output key. SQL NULL stays null except for a declared `BLOB`.
 
 Declared `BLOB` columns use an object with `value`, `hex`, `base64` and `length`. For SQL NULL, the first three members are null and `length` is zero. Empty bytes use empty strings and zero length. Other byte values become strings unless the declared type is exactly `BLOB`.
 
-Only a nonzero `float64` visit time becomes `{value, formatted}`. Kangal adds seconds to 2001-01-01 UTC with nanosecond conversion. The same result supplies `event_time`. Zero, integer, null and other types keep their generic output form. These cases leave `event_time` at the Apple epoch. This fallback does not show a visit in 2001. The label stays `browser visit time`.
+Only a nonzero `float64` visit time becomes `{value, formatted}`. Kangal adds the seconds to 2001-01-01 UTC with nanosecond conversion. The same result supplies `event_time`. Zero, integer, null and other types keep their generic output form. In these cases, `event_time` stays at the Apple epoch. This fallback value does not show a visit in 2001. The label stays `browser visit time`.
 
 Only integer `hv_attributes` becomes `{value, hex, bits}`. Other types keep their generic output form. Kangal does not decode the meanings of the bits.
 
@@ -105,7 +114,7 @@ Kangal module name and `browser` category.
 
 **Source:** Kangal record construction
 
-Collection identifier; empty before collection assigns it.
+Collection identifier. Empty before collection assigns it.
 
 ### `hostname`
 
@@ -169,139 +178,139 @@ The source column meanings are not verified for every Safari version. Kangal sou
 
 **Source:** Kangal record construction
 
-`history_items.url`; source value. Artifact meaning needs source-version confirmation.
+`history_items.url`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_visit_count`
 
 **Source:** Kangal record construction
 
-`history_items.visit_count`; source value. Artifact meaning needs source-version confirmation.
+`history_items.visit_count`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_visit_count_score`
 
 **Source:** Kangal record construction
 
-`history_items.visit_count_score`; source value. Artifact meaning needs source-version confirmation.
+`history_items.visit_count_score`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_status_code`
 
 **Source:** Kangal record construction
 
-`history_items.status_code`; source value. Artifact meaning needs source-version confirmation.
+`history_items.status_code`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_id`
 
 **Source:** Kangal record construction
 
-`history_items.id`; source value. Artifact meaning needs source-version confirmation.
+`history_items.id`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_domain_expansion`
 
 **Source:** Kangal record construction
 
-`history_items.domain_expansion`; source value. Artifact meaning needs source-version confirmation.
+`history_items.domain_expansion`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_daily_visit_counts`
 
 **Source:** Kangal record construction
 
-`history_items.daily_visit_counts`; source value. Artifact meaning needs source-version confirmation.
+`history_items.daily_visit_counts`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_weekly_visit_counts`
 
 **Source:** Kangal record construction
 
-`history_items.weekly_visit_counts`; source value. Artifact meaning needs source-version confirmation.
+`history_items.weekly_visit_counts`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_autocomplete_triggers`
 
 **Source:** Kangal record construction
 
-`history_items.autocomplete_triggers`; source value. Artifact meaning needs source-version confirmation.
+`history_items.autocomplete_triggers`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_should_recompute_derived_visit_counts`
 
 **Source:** Kangal record construction
 
-`history_items.should_recompute_derived_visit_counts`; source value. Artifact meaning needs source-version confirmation.
+`history_items.should_recompute_derived_visit_counts`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_id`
 
 **Source:** Kangal record construction
 
-`history_visits.id`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.id`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_history_item`
 
 **Source:** Kangal record construction
 
-`history_visits.history_item`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.history_item`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_title`
 
 **Source:** Kangal record construction
 
-`history_visits.title`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.title`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_visit_time`
 
 **Source:** Kangal record construction
 
-`history_visits.visit_time`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.visit_time`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_http_non_get`
 
 **Source:** Kangal record construction
 
-`history_visits.http_non_get`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.http_non_get`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_synthesized`
 
 **Source:** Kangal record construction
 
-`history_visits.synthesized`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.synthesized`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_redirect_source`
 
 **Source:** Kangal record construction
 
-`history_visits.redirect_source`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.redirect_source`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_redirect_destination`
 
 **Source:** Kangal record construction
 
-`history_visits.redirect_destination`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.redirect_destination`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_origin`
 
 **Source:** Kangal record construction
 
-`history_visits.origin`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.origin`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_load_successful`
 
 **Source:** Kangal record construction
 
-`history_visits.load_successful`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.load_successful`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_generation`
 
 **Source:** Kangal record construction
 
-`history_visits.generation`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.generation`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_attributes`
 
 **Source:** Kangal record construction
 
-`history_visits.attributes`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.attributes`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hv_score`
 
 **Source:** Kangal record construction
 
-`history_visits.score`; source value. Artifact meaning needs source-version confirmation.
+`history_visits.score`. Source value. Artifact meaning needs source-version confirmation.
 
 ### `data.hi_<column>`
 
@@ -343,35 +352,35 @@ Source integer as hexadecimal.
 
 **Source:** Kangal record construction
 
-Zero-based set-bit positions; empty for zero.
+Zero-based set-bit positions. Empty for zero.
 
 ### `data.<BLOB column>.value`
 
 **Source:** Declared BLOB source column
 
-Raw bytes as text, hex and base64; null only for SQL NULL.
+Raw bytes as text, hex and base64. Null only for SQL NULL.
 
 ### `data.<BLOB column>.hex`
 
 **Source:** Declared BLOB source column
 
-Raw bytes as text, hex and base64; null only for SQL NULL.
+Raw bytes as text, hex and base64. Null only for SQL NULL.
 
 ### `data.<BLOB column>.base64`
 
 **Source:** Declared BLOB source column
 
-Raw bytes as text, hex and base64; null only for SQL NULL.
+Raw bytes as text, hex and base64. Null only for SQL NULL.
 
 ### `data.<BLOB column>.length`
 
 **Source:** Declared BLOB source column
 
-Byte count; zero for NULL or empty bytes.
+Byte count. Zero for NULL or empty bytes.
 
 ## Example output
 
-**Example provenance:** Existing examples for illustration. No live or fixture provenance is available. These examples are not collection results. Real examples from collection are not available.
+**Example provenance:** Existing examples for illustration. No live or fixture provenance is available. These examples are not collection results.
 
 ```json
 {

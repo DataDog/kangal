@@ -35,9 +35,11 @@ One `.git` candidate that could not be resolved. Its timestamp is a missing-time
 
 ### `excluded_entry`
 
-One `.git` candidate that work-tree deduplication left out by design. Its work tree is the same as the work tree of a repository that the module already collected. `data.path` and `source_path` are the path of the `.git` entry. `data.reason` tells why the module left it out. A directory that macOS protects also gets an `excluded_entry` record, counted in `data_vaults_excluded` or `protected_by_macos_excluded`. Its `data.path` is the protected directory. It has `data.uf_datavault`, `data.read_error` and `data.filesystem_observation`, the walker observation of the directory. It has `data.uf_datavault_error` only when the walker did not observe the file flags. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). The record uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial.
+One `.git` candidate that work-tree deduplication left out by design. Its work tree is the same as the work tree of a repository that the module already collected. `data.path` and `source_path` are the path of the `.git` entry. `data.reason` gives the reason why the module left it out.
 
-A `.git` symbolic link whose target does not exist also gets an `excluded_entry` record. It counts in `dangling_git_links_excluded`. The target, or a directory in the target path, gives ENOENT. For example, the work tree was deleted, or its volume is not mounted. The target was not on the host at collection time, so Kangal collects no repository for the link. `data.path` is the link. `data.reason` is "the target of the .git symbolic link does not exist". The record has these fields:
+A directory that macOS protects also gets an `excluded_entry` record, counted in `data_vaults_excluded` or `protected_by_macos_excluded`. Its `data.path` is the protected directory. It has `data.uf_datavault`, `data.read_error` and `data.filesystem_observation`, the walker observation of the directory. It has `data.uf_datavault_error` only when the walker did not observe the file flags. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). The record uses the status envelope and `collection_time (excluded entry)`. It does not make the status partial.
+
+A `.git` symbolic link whose target does not exist also gets an `excluded_entry` record. It counts in `dangling_git_links_excluded`. The target, or a directory in the target path, gives ENOENT. For example, someone deleted the work tree, or its volume is not mounted. The target was not on the host at collection time, so Kangal collects no repository for the link. `data.path` is the link. `data.reason` is "the target of the .git symbolic link does not exist". The record has these fields:
 
 - `data.repository_path`: the absolute work tree path, as on a `repo_resolve_error` record.
 - `data.symlink_target`: the link text.
@@ -51,7 +53,12 @@ Any other resolve failure of a `.git` link, for example a link loop or an I/O er
 
 ### `collection_error`
 
-One failed source. `data.source` is `filesystem` for a failed stage of the filesystem stream of this module. `data.error` then starts with the stage: `acquire:` or `consume:`. `data.source` is `xcode-select` when the collector cannot read `/var/db/xcode_select_link` as a symlink. A "not exist" result is not a failure. `data.error` then starts with `readlink:` and `data.path` is the link path. The same text is in `source_errors` of the status record, under the same source name.
+One failed source. The `data.source` value is one of these:
+
+- `filesystem`, for a failed stage of the filesystem stream of this module. `data.error` then starts with the stage: `acquire:` or `consume:`.
+- `xcode-select`, when the collector cannot read `/var/db/xcode_select_link` as a symlink. A "not exist" result is not a failure. `data.error` then starts with `readlink:` and `data.path` is the link path.
+
+The same text is in `source_errors` of the status record, under the same source name.
 
 A prepare or walk failure of the shared walker has no `collection_error` record. The shared walker owns that failure. The status record has it in `source_errors["filesystem"]`, with the `prepare:` or `walk:` prefix, and `partial` is `true`.
 
@@ -86,16 +93,28 @@ The `symlinks_excluded` counter does not make the status partial.
 
 - **Record schema**: The module emits `repository`, `hook`,
   `repo_resolve_error`, `excluded_entry`, `collection_error`, and `collection_status` record types. A resolved
-  repository has one **repository** record plus one **hook** record per
-  inventoried hook, including placeholder rows. Hook records correlate back to
-  their repository record through **`repository_path`** (plus
-  `repository_name`, `git_dir`, and `discovery_root`). The repository record's
-  **`hook_count`** is the exact number of hook records emitted for it.
-- **Timestamps**: A hook record's `event_time` is that hook's own logical time. It is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. The repository record's `event_time` is the aggregate: the latest hook logical time, else the `$GIT_DIR` or work tree mtime. The times in `data.file`, `data.entry_file` and `data.observed_file` use the format of the [file metadata object](../output/record-schema.md#file-metadata-object): UTC RFC 3339 with nanoseconds, plus the exact `<name>_time_raw` value.
-- **File metadata**: every stat fact is in a [file metadata object](../output/record-schema.md#file-metadata-object): `data.file` (the read hook file, or the stat of a non-regular entry), `data.entry_file` (the lstat of a symlinked hook entry or non-regular entry) and `data.observed_file` (the current `.git` identity of an integrity failure). `mode` is the full integer `st_mode`; `access_mask` is the permission and special bits.
-- **Hashes**: `sha1` is lowercase **hex** over the **entire** hook file. The module streams the full file once through the hash, with no size limit. Thus the digest is canonical and matches an external `sha1sum` / threat-intel IOC feed. SHA-1 gives speed and broad IOC-feed matchability. The digest is at the top level of the hook record (**`data.sha1`**) and also in `data.file.sha1`. It is present when the module read the file. It is absent only on `read_error`.
-- **Preview**: The module reads each hook file completely, in the same pass as the hash. For a text hook, `content_preview` is the **full hook body**, with no size limit. It is omitted when empty. `shebang` is omitted when absent. `is_binary` is set when the file contains a NUL byte or invalid UTF-8. The module does not keep the body of a binary hook. Then the record has no `content_preview` or `shebang`. It keeps the `sha1`, the file metadata and the other hook fields. The `sha1` is always the full-file digest. The output writer splits a record above 920 KiB into `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
-- **Errors**: The module inventories every regular file in a hook directory, regardless of the execute bit. This includes `*.sample` templates, marked `is_sample: true` and `active_by_git: false`. Non-executable rows carry `executable: false` and `active_by_git: false`. A hook file can fail to read after `stat`. Then its hook record includes `read_error` and omits `sha1`, `file` and the content-derived fields (`content_preview`, `shebang`, `is_binary`). Also, **`data.hooks_read_error_count`** on the repository record increases. If the module cannot stat an entry, the hook record also carries **`executable_unknown: true`** and uncertainty reasons. A whole hooks **directory** can be unreadable, fail `stat`, or be present but not a directory. Then the module emits a placeholder `hook` record and increments **`data.hooks_dir_read_error_count`**. The placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. During submodule hook discovery, a path under `$GIT_DIR/modules/` can fail the walk or the validation. Then the module emits a placeholder `hook` record and increments **`data.modules_walk_error_count`**. This placeholder carries `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory`. `hooks_executable_count` does not count placeholder kinds. Shared-walker coverage and pressure appear in the **`collection_status`** record. A repository whose `$GIT_DIR` could not be resolved is reported as a **placeholder record** (`data.record_kind` = `repo_resolve_error`). It carries `resolve_stage`, `resolve_error`, and the complete candidate observation. Git-owned parsing and validation failures are logged at **`Debug`**. Provider failures remain durable status evidence, but this module does not always log them.
+  repository has one repository record, and one hook record for each
+  inventoried hook, including placeholder rows. Hook records correlate to
+  their repository record through `repository_path` (and
+  `repository_name`, `git_dir` and `discovery_root`). The `hook_count` of the
+  repository record is the exact number of hook records emitted for it.
+- **Timestamps**: The `event_time` of a hook record is the logical time of that hook. It is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. The `event_time` of a repository record is the aggregate: the latest hook logical time, else the `$GIT_DIR` or work tree mtime. The times in `data.file`, `data.entry_file` and `data.observed_file` use the format of the [file metadata object](../output/record-schema.md#file-metadata-object): UTC RFC 3339 with nanoseconds, plus the exact `<name>_time_raw` value.
+- **File metadata**: each stat fact is in a [file metadata object](../output/record-schema.md#file-metadata-object):
+    - `data.file`: the read hook file, or the stat of a non-regular entry.
+    - `data.entry_file`: the lstat of a symlinked hook entry or non-regular entry.
+    - `data.observed_file`: the current `.git` identity of an integrity failure.
+
+    `mode` is the full integer `st_mode`. `access_mask` is the permission and special bits.
+- **Hashes**: `sha1` is lowercase hex over the **entire** hook file. The module streams the full file one time through the hash, with no size limit. Thus, the digest is canonical and matches an external `sha1sum` / threat-intel IOC feed. Kangal uses SHA-1 for speed and broad IOC-feed matching. The digest is at the top level of the hook record (`data.sha1`) and also in `data.file.sha1`. It is present when the module read the file. It is absent only on `read_error`.
+- **Preview**: The module reads each hook file completely, in the same pass as the hash. For a text hook, `content_preview` is the **full hook body**, with no size limit. It is omitted when empty. `shebang` is omitted when absent. Kangal sets `is_binary` when the file contains a NUL byte or invalid UTF-8. The module does not keep the body of a binary hook, so the record has no `content_preview` or `shebang`. It keeps the `sha1`, the file metadata and the other hook fields. The `sha1` is always the full-file digest. The output writer splits a record above 920 KiB into `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
+- **Errors**: The module inventories each regular file in a hook directory, also when the execute bit is not set. This includes `*.sample` templates, marked `is_sample: true` and `active_by_git: false`. Non-executable rows have `executable: false` and `active_by_git: false`. Kangal handles errors as follows:
+    - A hook file can fail to read after `stat`. Its hook record then includes `read_error` and omits `sha1`, `file` and the content-derived fields (`content_preview`, `shebang`, `is_binary`). `data.hooks_read_error_count` on the repository record increases.
+    - If the module cannot stat an entry, the hook record also has `executable_unknown: true` and uncertainty reasons.
+    - A whole hooks **directory** can be unreadable, fail `stat`, or be present but not a directory. The module then emits a placeholder `hook` record and increments `data.hooks_dir_read_error_count`. The placeholder has `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`.
+    - During submodule hook discovery, a path under `$GIT_DIR/modules/` can fail the walk or the validation. The module then emits a placeholder `hook` record and increments `data.modules_walk_error_count`. This placeholder has `hook_dir`, `hook_source`, `active_by_git`, and `walk_error` or `not_directory`.
+    - If Kangal could not resolve the `$GIT_DIR` of a repository, it reports a **placeholder record** (`data.record_kind` = `repo_resolve_error`). The record has `resolve_stage`, `resolve_error`, and the complete candidate observation.
+
+    `hooks_executable_count` does not count placeholder kinds. The `collection_status` record shows shared-walker coverage and pressure. Kangal logs Git-owned parsing and validation failures at `Debug`. Provider failures stay durable status evidence, but this module does not always log them.
 
 **Relative hook paths**
 
@@ -123,7 +142,7 @@ Always `execution`.
 
 **Source:** Derived — collection run
 
-Populated by the collector runtime when present; ties records from one `kangal collect` invocation.
+Set by the collector runtime when present. It links the records of one `kangal collect` invocation.
 
 ### `hostname`
 
@@ -135,7 +154,7 @@ Host where collection ran. Empty string if hostname lookup fails.
 
 **Source:** Derived — file/work-tree ownership
 
-On a **repository** record, the owner of the **working tree** root directory (resolved from its UID via the system user database). On a **hook** record, the owner of the **hook file** itself, falling back to the work-tree owner when the hook's owner cannot be determined. Used for attribution on multi-user systems.
+On a repository record, the owner of the working tree root directory (resolved from its UID through the system user database). On a hook record, the owner of the hook file. If Kangal cannot find the owner of the hook, it uses the work-tree owner. Use this field for attribution on multi-user systems.
 
 ### `collected`
 
@@ -147,25 +166,30 @@ UTC time when the record was built.
 
 **Source:** Derived — varies by `record_kind`
 
-UTC timestamp for timeline correlation. On a **hook** record it is that hook's **own** logical time. For a real hook, it is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. For placeholder rows, it is the best-effort time that **`event_time_desc`** describes, for example hook directory mtime or hook entry `lstat` time. On a **repository** record it is the **aggregate**. This is the latest hook logical time among the hook records of that repository. Else it is the `git_dir` stat mtime, then the work tree root mtime. `repo_resolve_error` records use the zero-time sentinel `0001-01-01T00:00:00Z`. Do not include this value in artifact timelines. A `collection_status` or `collection_error` record uses collection time.
+UTC timestamp for timeline correlation. The value depends on the record:
+
+- **Hook record**: the logical time of that hook. For a real hook, it is `max(mtime, birth_time)` when macOS birth time is available, otherwise mtime. For placeholder rows, it is the best-effort time that `event_time_desc` describes, for example hook directory mtime or hook entry `lstat` time.
+- **Repository record**: the aggregate. It is the latest hook logical time among the hook records of that repository. If there is none, it is the `git_dir` stat mtime, then the work tree root mtime.
+- `repo_resolve_error` records use the zero-time sentinel `0001-01-01T00:00:00Z`. Do not include this value in artifact timelines.
+- A `collection_status` or `collection_error` record uses collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived — varies by `record_kind` / row kind
 
-Human-readable description of how **`event_time`** was derived. On a **repository** record it is fixed: `"latest hook logical time (max of mtime and birth time), else git directory or work tree mtime"`. On a **hook** record it varies by row kind, taking exactly one of:
+Human-readable description of how Kangal derived `event_time`. On a repository record it is fixed: `"latest hook logical time (max of mtime and birth time), else git directory or work tree mtime"`. On a hook record, it depends on the row kind and is exactly one of these:
 
-- real hook — `"hook logical time (max of mtime and birth time)"`
-- directory-unreadable placeholder — `"hook directory mtime (hook directory unreadable; no per-file time available)"`
-- read-error entry placeholder — `"best-effort lstat time of hook entry (file unreadable)"`
-- non-regular entry — `"hook entry logical time (non-regular entry; max of mtime and birth time)"`
-- submodule walk-error placeholder — `"hook directory or entry mtime (submodule hook tree walk failed; no per-file time available)"`
+- real hook: `"hook logical time (max of mtime and birth time)"`
+- directory-unreadable placeholder: `"hook directory mtime (hook directory unreadable; no per-file time available)"`
+- read-error entry placeholder: `"best-effort lstat time of hook entry (file unreadable)"`
+- non-regular entry: `"hook entry logical time (non-regular entry; max of mtime and birth time)"`
+- submodule walk-error placeholder: `"hook directory or entry mtime (submodule hook tree walk failed; no per-file time available)"`
 
 ### `source_path`
 
 **Source:** Filesystem — record-specific path
 
-On a **repository** record, the absolute path to the checkout directory (the **working tree** root, parent of the `.git` entry). On a **hook** record, the path the hook is keyed on: **`hook_path`** for a real hook, or **`hook_dir`** for a directory/walk placeholder. A `collection_status` record has no artifact source path. A `collection_error` record has the failed path when one is known.
+On a repository record, the absolute path to the checkout directory (the working tree root, parent of the `.git` entry). On a hook record, the path that identifies the hook: `hook_path` for a real hook, or `hook_dir` for a directory/walk placeholder. A `collection_status` record has no artifact source path. A `collection_error` record has the failed path when Kangal knows it.
 
 ### `tool`
 
@@ -179,7 +203,7 @@ Always `kangal`.
 
 Kangal binary version string.
 
-The `data` fields below are grouped by record type. **Correlation fields** (**`repository_name`**, **`repository_path`**, **`git_dir`**, **`discovery_root`**) appear on **both** the repository record and every hook record. Thus a hook record joins back to its repository record on **`repository_path`**. These fields are documented one time, under the repository record.
+The `data` fields below are grouped by record type. The correlation fields (`repository_name`, `repository_path`, `git_dir`, `discovery_root`) occur on the repository record and on each hook record. Thus, a hook record joins to its repository record on `repository_path`. This page documents these fields one time, under the repository record.
 
 ### `data.record_kind`
 
@@ -205,15 +229,15 @@ Short label for the repo (directory name of the work tree). Also present on ever
 
 **Source:** Filesystem — work tree root
 
-Absolute, cleaned path to the working tree. Also present on every hook record, and is the **join key** between a hook record and its repository record. On the `excluded_entry` record of a `.git` link whose target does not exist, this field is the directory that holds the link, as on a `repo_resolve_error` record. No `repository` record has this path.
+Absolute, cleaned path to the working tree. Also present on each hook record, and the **join key** between a hook record and its repository record. On the `excluded_entry` record of a `.git` link whose target does not exist, this field is the directory that holds the link, as on a `repo_resolve_error` record. No `repository` record has this path.
 
 ### `data.hook_count`
 
 **Source:** Derived — count of emitted hook records
 
-Exact number of **`hook`** records emitted for this repository, **including** placeholder rows (read-error entries, directory placeholders, non-regular entries, and submodule walk-error placeholders). A consumer can use it to confirm it received every hook record for the repo. `0` when the repository has no hooks (only the repository record is emitted).
+Exact number of `hook` records emitted for this repository, including placeholder rows (read-error entries, directory placeholders, non-regular entries, and submodule walk-error placeholders). Use it to confirm that you received each hook record for the repository. `0` when the repository has no hooks (Kangal emits only the repository record).
 
-These counters live on the **repository** record and summarize the hook records emitted for that repository. Each is omitted when zero (except `hooks_executable_count`, which is always present).
+These counters are on the repository record and give a summary of the hook records emitted for that repository. Each counter is omitted when zero, except `hooks_executable_count`, which is always present.
 
 <span id="git-directory-resolution"></span>
 
@@ -221,47 +245,47 @@ These counters live on the **repository** record and summarize the hook records 
 
 **Source:** Filesystem — resolved Git directory
 
-Absolute path to `$GIT_DIR` after resolving a `.git` file pointer, with **`filepath.EvalSymlinks`** applied when possible so the value matches the canonical filesystem location. Linked worktrees pointing at `.git/worktrees/...` are normalized to the parent `.git` so submodule `modules/*/hooks` and main `hooks` align with a real Git layout. Also present on every hook record for correlation.
+Absolute path to `$GIT_DIR` after Kangal resolves a `.git` file pointer. When possible, Kangal applies `filepath.EvalSymlinks`, so the value matches the canonical filesystem location. Kangal normalises linked worktrees that point at `.git/worktrees/...` to the parent `.git`. Thus, submodule `modules/*/hooks` and main `hooks` align with a real Git layout. Also present on each hook record for correlation.
 
 ### `data.hooks_base_dir`
 
 **Source:** Filesystem — effective hook search root
 
-Directory used to resolve `hooks/` and `modules/` (after **`commondir`** when that layout points at a shared Git directory). May differ from `git_dir` when `commondir` redirects to `$GIT_COMMON_DIR`. Symlinks are resolved when possible for stable paths.
+Directory that Kangal uses to resolve `hooks/` and `modules/` (after `commondir`, when that layout points at a shared Git directory). Can differ from `git_dir` when `commondir` redirects to `$GIT_COMMON_DIR`. When possible, Kangal resolves symlinks to get stable paths.
 
 ### `data.commondir_error`
 
 **Source:** Derived — `commondir` resolution failure
 
-The collector writes this field when a **`commondir`** file exists but the collector cannot use its target. The collector then does **not** fall back to the local `.git` without a sign.
+The collector writes this field when a `commondir` file exists but the collector cannot use its target. The collector then does **not** silently use the local `.git`.
 There are two cases:
 
 - The `commondir` file is unreadable, empty, a symlink, a FIFO or another non-regular file. Then `hooks_base_dir` stays the local `git_dir`.
-- The collector cannot validate the expected layout (`hooks/`, `modules/` or `config`) of the target, for example because the common directory is unreadable (EACCES). Then `hooks_base_dir` is the target, and **`commondir_common_path`** names it.
+- The collector cannot validate the expected layout (`hooks/`, `modules/` or `config`) of the target, for example because the common directory is unreadable (EACCES). Then `hooks_base_dir` is the target, and `commondir_common_path` names it.
 
-The collector reads at most **`maxCommondirBytes`** (4 KiB) of the `commondir` file. A `commondir` file holds one path, and 4 KiB is much more than `PATH_MAX`.
+The collector reads at most `maxCommondirBytes` (4 KiB) of the `commondir` file. A `commondir` file holds one path, and 4 KiB is much more than `PATH_MAX`.
 An oversized `commondir` file gives this field, and `hooks_base_dir` stays the local `git_dir`. The collector does not use a truncated path.
 The value is the Go error text. The field is not present when `commondir` does not exist or its target is valid.
-The collector also writes a **`Debug`** log, because hooks under the common directory can be missing from the results.
+The collector also writes a `Debug` log, because hooks under the common directory can be missing from the results.
 
 ### `data.commondir_common_path`
 
 **Source:** Derived — parsed `commondir` target
 
-Present only with **`commondir_error`**, when the `commondir` file parsed to a target directory that the module could not validate. It is the **`filepath.EvalSymlinks`**-resolved path that the module used as **`hooks_base_dir`** anyway. The redirect was explicitly requested, so the module honours it and does not drop it. Omitted otherwise.
+Present only with `commondir_error`, when the `commondir` file gives a target directory that the module could not validate. It is the `filepath.EvalSymlinks`-resolved path that the module used as `hooks_base_dir`. The redirect was explicitly requested, so the module uses it and does not drop it. Omitted otherwise.
 
 ### `data.core_hooks_path_raw`
 
 **Source:** Filesystem — parsed config value
 
-The effective `hooksPath` assignment in `[core]` from the **winning** scope (see **`core_hooks_path_scope`** / **`core_hooks_path_config_origin`**) after the repo-local > global > system merge. The parser has decoded the value. The field is not present when no usable non-empty value wins.
+The effective `hooksPath` assignment in `[core]` from the **winning** scope after the repo-local > global > system merge (see `core_hooks_path_scope` / `core_hooks_path_config_origin`). The parser has decoded the value. The field is not present when no usable non-empty value wins.
 A lower-scope value can remain with an error flag from a higher scope.
 
 ### `data.core_hooks_path_resolved`
 
 **Source:** Derived — absolute hooks directory
 
-Absolute path after the collector resolves a relative `core.hooksPath` against the **work tree**. Then the collector applies **`filepath.EvalSymlinks`** when possible. Thus the path matches the canonical directory that **`default_hooks`** deduplication uses. A `hooksPath` symlink that points at `$GIT_DIR/hooks` does not emit duplicate hook rows. The path can name a missing, unreadable, or non-directory target. The module shows those explicit configured candidates as `core_hooks_path` placeholder rows. Not present when unset, empty, or disabled with `/dev/null`.
+Absolute path after the collector resolves a relative `core.hooksPath` against the work tree. The collector then applies `filepath.EvalSymlinks` when possible. Thus, the path matches the canonical directory that `default_hooks` deduplication uses, and a `hooksPath` symlink that points at `$GIT_DIR/hooks` does not emit duplicate hook rows. The path can name a missing, unreadable, or non-directory target. The module shows those explicit configured candidates as `core_hooks_path` placeholder rows. Not present when unset, empty, or disabled with `/dev/null`.
 
 ### `data.core_hooks_path_config_error`
 
@@ -299,9 +323,9 @@ The value can disable hooks with `/dev/null`. The collector treats an empty valu
 
 The value is the absolute path to the `config` file that supplied the winning `core.hooksPath` value.
 A repo-local value wins over a global value, and a global value wins over a system value.
-For **`repo_local`**, the path is `$GIT_DIR/config` or `$GIT_COMMON_DIR/config`.
-For **`global`**, the path is `<owner-home>/.config/git/config` or `<owner-home>/.gitconfig`.
-For **`system`**, the path is a system file of Apple Git, the default `git` on macOS.
+For `repo_local`, the path is `$GIT_DIR/config` or `$GIT_COMMON_DIR/config`.
+For `global`, the path is `<owner-home>/.config/git/config` or `<owner-home>/.gitconfig`.
+For `system`, the path is a system file of Apple Git, the default `git` on macOS.
 See [System config per Git installation](#system-config-per-git-installation).
 The field is not present when `core.hooksPath` is not defined in any consulted scope.
 Use the directory join described in [Shared global/system hook records](#shared-globalsystem-corehookspath-hook-records).
@@ -409,43 +433,45 @@ The field is not present when the config origin is not a symlink.
 
 **Source:** Derived — winning config scope
 
-The config scope whose `[core] hooksPath` value **won** the repo-local > global > system precedence merge: one of **`repo_local`**, **`global`**, or **`system`**. Emitted **only when `core.hooksPath` is defined** in at least one consulted scope. It is absent when no scope sets the key. The other `core_hooks_path_*` fields (**`core_hooks_path_raw`**, **`core_hooks_path_resolved`**, **`core_hooks_path_config_origin`**) reflect that winning scope. To know which scopes were *consulted* (vs. which one won), see **`core_hooks_path_scopes_searched`**. Use this field with the **`active_by_git_uncertain_reasons`** reason **`config_includes_env_not_evaluated`**. Together they show whether Git will definitely execute a reported hook path on that host. The module does not read environment, `include`/`includeIf`, and per-worktree config.
+The config scope whose `[core] hooksPath` value **won** the repo-local > global > system precedence merge: `repo_local`, `global`, or `system`. Emitted only when `core.hooksPath` is defined in at least one consulted scope. Absent when no scope sets the key. The other `core_hooks_path_*` fields (`core_hooks_path_raw`, `core_hooks_path_resolved`, `core_hooks_path_config_origin`) reflect that winning scope. For the scopes that Kangal *consulted* (and not only the one that won), see `core_hooks_path_scopes_searched`.
+
+Use this field with the `active_by_git_uncertain_reasons` reason `config_includes_env_not_evaluated`. Together they show whether Git will definitely run a reported hook path on that host. The module does not read environment, `include`/`includeIf`, and per-worktree config.
 
 ### `data.core_hooks_path_scopes_searched`
 
 **Source:** Derived — string array
 
-The config scopes the module consulted while it resolved the effective `core.hooksPath`, in precedence order (lowest to highest), for example `["system","global","repo_local"]`. **Always present** on repository records, whether or not `core.hooksPath` is defined. **`global`** is **omitted** when the module could not resolve the home directory of the work-tree owner. Then the array is `["system","repo_local"]`. The **`Debug`** log in [Git directory resolution](#git-directory-resolution) makes that gap auditable.
+The config scopes that the module consulted to resolve the effective `core.hooksPath`, in precedence order (lowest to highest), for example `["system","global","repo_local"]`. **Always present** on repository records, also when `core.hooksPath` is not defined. When the module could not resolve the home directory of the work-tree owner, it omits `global`, and the array is `["system","repo_local"]`. The `Debug` log in [Git directory resolution](#git-directory-resolution) makes that gap auditable.
 
 ### `data.hooks_disabled_by_core_hooks_path`
 
 **Source:** Derived — boolean
 
-`true` when the effective `core.hooksPath` is `/dev/null` (or the platform `os.DevNull`), meaning Git does not run hooks from the default `$GIT_DIR/hooks` path.
+`true` when the effective `core.hooksPath` is `/dev/null` (or the platform `os.DevNull`). Git then does not run hooks from the default `$GIT_DIR/hooks` path.
 
 ### `data.discovery_root`
 
 **Source:** Derived — walk configuration
 
-The search root directory whose walk produced this repository (useful when overlapping roots are scanned). Also present on every hook record for correlation.
+The search root directory whose walk found this repository (useful when Kangal scans overlapping roots). Also present on each hook record for correlation.
 
 ### `data.discovery_root_canonical`
 
 **Source:** Derived — `filepath.EvalSymlinks` on the scan root
 
-Present only when it differs from the absolute **`discovery_root`** string: the **`filepath.EvalSymlinks`**-resolved form of the scan root (e.g. the scan root was itself a symlink).
+Present only when it differs from the absolute `discovery_root` string: the `filepath.EvalSymlinks`-resolved form of the scan root (for example, when the scan root was itself a symlink).
 
 ### `data.filesystem_observation`
 
 **Source:** Shared Darwin filesystem provider — routed `.git` seed
 
-The complete immutable observation for the `.git` candidate that produced this
+The complete immutable observation for the `.git` candidate that gave this
 repository. It includes the discovery root, unresolved candidate path, name,
 entry type, matched interests, best-effort link text, and observation error.
 Its nested `metadata` is the [file metadata object](../output/record-schema.md#file-metadata-object). The same field is present on a
-`repo_resolve_error` record. It is not copied to derived hook records because
-their evidence is the hook path and their own `file` metadata, not the `.git`
-seed.
+`repo_resolve_error` record. Kangal does not copy it to derived hook records,
+because their evidence is the hook path and their own `file` metadata, not the
+`.git` seed.
 
 **repository record (`record_kind: repository`)**
 
@@ -521,13 +547,13 @@ e.g. `pre-commit`, `post-checkout`.
 
 **Source:** Filesystem — enumerated hook directory entry
 
-Absolute path to the hook directory entry before resolving the hook entry itself as a symlink. The parent Git directory path is still canonicalized consistently with `git_dir` / `hooks_base_dir`. Present on per-hook rows and non-regular/stat-error hook-entry placeholders; omitted on whole-directory placeholders that have only `hook_dir`.
+Absolute path to the hook directory entry, before Kangal resolves the hook entry itself as a symlink. Kangal still canonicalises the parent Git directory path in the same way as `git_dir` / `hooks_base_dir`. Present on per-hook rows and on non-regular/stat-error hook-entry placeholders. Omitted on whole-directory placeholders that have only `hook_dir`.
 
 ### `data.hook_path`
 
 **Source:** Filesystem — absolute path to the hook file
 
-Canonical path (`filepath.EvalSymlinks` when possible). For a symlinked hook, this is the resolved target path, while **`hook_entry_path`** keeps the symlink entry path Git dispatches on.
+Canonical path (`filepath.EvalSymlinks` when possible). For a symlinked hook, this is the resolved target path. `hook_entry_path` keeps the symlink entry path that Git uses to dispatch the hook.
 
 <span id="shared-globalsystem-corehookspath-hook-records"></span>
 
@@ -535,15 +561,21 @@ Canonical path (`filepath.EvalSymlinks` when possible). For a symlinked hook, th
 
 **Source:** Derived — enumeration bucket
 
-One of `default_hooks` (repository `hooks/` under **`hooks_base_dir`**), `core_hooks_path` (resolved **`core.hooksPath`** directory), or `submodule_hooks` (under `modules/**/hooks`).
+One of `default_hooks` (repository `hooks/` under `hooks_base_dir`), `core_hooks_path` (resolved `core.hooksPath` directory), or `submodule_hooks` (under `modules/**/hooks`).
 
-Each hook is emitted as its own top-level JSONL record. Real-hook records carry the fields and a nested **`file`** map. Placeholder records carry a subset of the fields. [Diagnostic and placeholder records](#diagnostic-and-placeholder-records) describes them. They are read-error entries, unreadable, missing or non-directory hook directories, non-regular entries, and unwalkable submodule hook trees. Hooks come from **`$GIT_DIR/hooks`** (or `$GIT_COMMON_DIR/hooks` after commondir), **`core.hooksPath`** when configured, and **`modules/**/hooks`**. The module inventories **every regular file** (or symlink to one), regardless of the execute bit. Thus a hooks directory of staged payloads is never silently empty. Each real-hook record carries **`executable`** (`true`/`false`). The module also inventories `*.sample` template files. It marks them **`is_sample: true`** / **`active_by_git: false`**, because Git never runs them. The repository record counts them in **`hooks_sample_count`**. Use **`active_by_git`** with **`hook_source`** to find persistence under a superseded default `hooks/` directory. Use **`executable`** to tell a runnable hook from an inert staged file. Most hook records also carry the correlation fields **`repository_name`**, **`repository_path`**, **`git_dir`**, and **`discovery_root`** (documented above). Thus they join back to a repository record on **`repository_path`**. The exception is a hook from a **shared global/system `core.hooksPath`** directory. Many repositories share that one directory. Thus those records **omit** `repository_path` / `repository_name` / `git_dir`. They carry **`core_hooks_path_scope`** and **`core_hooks_path_config_origin`** instead. Repositories join to them by resolved-path equality on **`core_hooks_path_resolved`**. See [Shared global/system `core.hooksPath` hook records](#shared-globalsystem-corehookspath-hook-records).
+Kangal emits each hook as its own top-level JSONL record. Real-hook records have the fields and a nested `file` map. Placeholder records have a subset of the fields. [Diagnostic and placeholder records](#diagnostic-and-placeholder-records) describes them. They are read-error entries, unreadable, missing or non-directory hook directories, non-regular entries, and unwalkable submodule hook trees.
 
-A `core.hooksPath` set in **global** or **system** config points at a directory that **every repository** of that scope shares. An example is a fleet-wide `/usr/local/dd/global_hooks`. Thus the module uses an **"inventory once, repositories reference it"** model. It does not scan and hash that directory again for each affected repository:
+Hooks come from `$GIT_DIR/hooks` (or `$GIT_COMMON_DIR/hooks` after commondir), from `core.hooksPath` when configured, and from `modules/**/hooks`. The module inventories **every regular file** (or symlink to one), also when the execute bit is not set. Thus, a hooks directory of staged payloads is never silently empty. Each real-hook record has `executable` (`true`/`false`). The module also inventories `*.sample` template files. It marks them `is_sample: true` / `active_by_git: false`, because Git never runs them. The repository record counts them in `hooks_sample_count`.
 
-- The shared directory is **scanned and inventoried exactly once per run**, deduplicated by resolved path. Its hooks are emitted as ordinary **`record_kind: "hook"`** records.
-- Each shared hook record carries these fields: **`hook_source: "core_hooks_path"`**, **`core_hooks_path_scope`** (`global` / `system`), **`core_hooks_path_config_origin`** (the config file that set the path) and **`discovery_root`**. It also carries the usual `hook_name` / `hook_path` / `sha1` / `executable` / `active_by_git` / `active_by_git_uncertain` (`["config_includes_env_not_evaluated"]`) fields, and the nested **`file`** map.
-- They **omit** the per-repository correlation fields **`repository_path`** / **`repository_name`** / **`git_dir`**, because one such record applies to many repositories. Their envelope **`source_path`** is the `hook_path`, **`event_time`** is that hook's own logical time, and **`username`** is the hook **file's** owner.
+Use `active_by_git` with `hook_source` to find persistence under a superseded default `hooks/` directory. Use `executable` to tell a runnable hook from an inert staged file.
+
+Most hook records also have the correlation fields `repository_name`, `repository_path`, `git_dir`, and `discovery_root` (documented above). Thus, they join to a repository record on `repository_path`. The exception is a hook from a **shared global/system `core.hooksPath`** directory. Many repositories share that one directory, so those records **omit** `repository_path` / `repository_name` / `git_dir`. They have `core_hooks_path_scope` and `core_hooks_path_config_origin`. Repositories join to them by resolved-path equality on `core_hooks_path_resolved`. See [Shared global/system `core.hooksPath` hook records](#shared-globalsystem-corehookspath-hook-records).
+
+A `core.hooksPath` set in global or system config points at a directory that **every repository** of that scope shares. An example is a fleet-wide `/usr/local/dd/global_hooks`. Thus, the module uses an "inventory once, repositories reference it" model. It does not scan and hash that directory again for each affected repository:
+
+- The module scans and inventories the shared directory **exactly one time per run**, deduplicated by resolved path. It emits the hooks as ordinary `record_kind: "hook"` records.
+- Each shared hook record has these fields: `hook_source: "core_hooks_path"`, `core_hooks_path_scope` (`global` / `system`), `core_hooks_path_config_origin` (the config file that set the path) and `discovery_root`. It also has the usual `hook_name` / `hook_path` / `sha1` / `executable` / `active_by_git` / `active_by_git_uncertain` (`["config_includes_env_not_evaluated"]`) fields, and the nested `file` map.
+- They **omit** the per-repository correlation fields `repository_path` / `repository_name` / `git_dir`, because one such record applies to many repositories. Their envelope `source_path` is the `hook_path`, `event_time` is the logical time of that hook, and `username` is the owner of the hook file.
 
 When no repo-local or global value wins, the collector lists the directory of each entry in `core_hooks_path_system_candidates`.
 So the system hooks directory of each Git installation gets shared hook records.
@@ -558,36 +590,38 @@ The shared record's scope and config origin identify the first inventory trigger
 They can be different from those of another repository that references the same canonical directory. Do not require scope or origin equality for this join.
 A repo-local `core.hooksPath` remains inventoried per repository with its repository fields.
 
-A shared hooksPath directory can be **missing, unreadable, or not a directory**. Then the module emits **one deduped placeholder `hook` record** for it and logs the failure at **`Debug`**. The placeholder carries `read_error` / `not_directory`, `hook_source: core_hooks_path`, `core_hooks_path_scope`, and `core_hooks_path_config_origin`. Thus the shared path is auditable when the module cannot read it. There is no placeholder for each referencing repository.
+A shared hooksPath directory can be missing, unreadable, or not a directory. The module then emits **one deduplicated placeholder `hook` record** for it and logs the failure at `Debug`. The placeholder has `read_error` / `not_directory`, `hook_source: core_hooks_path`, `core_hooks_path_scope`, and `core_hooks_path_config_origin`. Thus, analysts can audit the shared path when the module cannot read it. The module does not emit a placeholder for each referencing repository.
 
 ### `data.active_by_git`
 
 **Source:** Derived — Git effective-path model
 
-`true` when Git would execute a hook at this path under the **config model** of the module. That model merges system, global and repository-local `core.hooksPath` in Git precedence order: repo-local > global > system, last-wins. All of these conditions must hold:
+`true` when Git would run a hook at this path under the config model of the module. That model merges system, global and repository-local `core.hooksPath` in Git precedence order: repo-local > global > system, last-wins. All of these conditions must be true:
 
 - The file is **executable**.
-- The **directory** of the hook is active. Default `hooks/` files are inactive if the effective **`core.hooksPath`** (from any scope) redirects to another directory or to **`/dev/null`**. For triage, files under the resolved **`core.hooksPath`** directory and under **`modules/**/hooks`** are active. Submodule hook paths remain an execution surface per the Git layout.
+- The **directory** of the hook is active. Default `hooks/` files are inactive if the effective `core.hooksPath` (from any scope) redirects to another directory or to `/dev/null`. For triage, files under the resolved `core.hooksPath` directory and under `modules/**/hooks` are active. Submodule hook paths stay an execution surface under the Git layout.
 - The **basename of the hook is one of the defined Git hook names** ([githooks(5)](https://git-scm.com/docs/githooks)).
 
-An executable with a non-standard name (for example, `backdoor`) still has its own hook record with its `hook_source`. But `active_by_git` is `false`, because Git never invokes that name. Name matching is case-insensitive, to stay correct on case-insensitive APFS volumes. This field does **not** include worktree-specific config (`config.worktree`). It also does not include environment-provided config (`GIT_CONFIG_*`, `-c core.hooksPath=`) or `include` / `includeIf` config. The **`config_includes_env_not_evaluated`** uncertainty reason shows that residual gap. See **`core_hooks_path_scope`**, **`core_hooks_path_scopes_searched`**, and **`active_by_git_uncertain_reasons`**.
+An executable with a non-standard name (for example, `backdoor`) still has its own hook record with its `hook_source`. But `active_by_git` is `false`, because Git never invokes that name. Name matching is case-insensitive, so that it stays correct on case-insensitive APFS volumes.
+
+This field does **not** include worktree-specific config (`config.worktree`). It also does not include environment-provided config (`GIT_CONFIG_*`, `-c core.hooksPath=`) or `include` / `includeIf` config. The `config_includes_env_not_evaluated` uncertainty reason shows that remaining gap. See `core_hooks_path_scope`, `core_hooks_path_scopes_searched`, and `active_by_git_uncertain_reasons`.
 
 ### `data.active_by_git_uncertain`
 
 **Source:** Derived — boolean (execution-model caveat)
 
-The value is `true` when the **`active_by_git`** value is not certain. Use such rows with care.
-The collector computes **`active_by_git`** from on-disk config only. It cannot see environment overrides, `include`/`includeIf`, or a per-worktree `config.worktree` (reason `config_includes_env_not_evaluated`).
+The value is `true` when the `active_by_git` value is not certain. Use such rows with care.
+The collector computes `active_by_git` from on-disk config only. It cannot see environment overrides, `include`/`includeIf`, or a per-worktree `config.worktree` (reason `config_includes_env_not_evaluated`).
 The collector sets the flag for these rows:
 
 - Recognised executable rows.
 - Whole-directory placeholders. Their directory-active result has the same limit.
-- Recognised executable `default_hooks` and `core_hooks_path` rows when a scanned `config` had a config error (see **`core_hooks_path_config_error`**). A config error is a malformed `core.hooksPath` value, a non-regular or unreadable config file, or a failed check of a Git installation path.
+- Recognised executable `default_hooks` and `core_hooks_path` rows when a scanned `config` had a config error (see `core_hooks_path_config_error`). A config error is a malformed `core.hooksPath` value, a non-regular or unreadable config file, or a failed check of a Git installation path.
 - Recognised executable rows when the present Git installations have different system values, or the system file of an installation is invalid or unreadable (reason `system_config_differs_by_git_install`).
 - Recognised hook names that match only when the collector ignores letter case.
 - Recognised stat-failure placeholders, when the collector cannot get the execute bit.
 
-The parent repository's `core.hooksPath` errors do not change **`submodule_hooks`** rows. Recognised executable submodule rows still carry `config_includes_env_not_evaluated`, because the parent row does not parse the submodule's own config.
+The `core.hooksPath` errors of the parent repository do not change `submodule_hooks` rows. Recognised executable submodule rows still have `config_includes_env_not_evaluated`, because the parent row does not parse the own config of the submodule.
 The collector does not set the flag for files with names that are not hook names, or for files that are not executable.
 `active_by_git` stays a plain boolean, and this flag carries the uncertainty.
 
@@ -595,14 +629,14 @@ The collector does not set the flag for files with names that are not hook names
 
 **Source:** Derived — string array
 
-The field is present with **`active_by_git_uncertain`**. These are the known values:
+The field is present with `active_by_git_uncertain`. These are the known values:
 
-- **`config_includes_env_not_evaluated`**: the collector merged the on-disk system, global and repo-local config. It did not read environment overrides, `include`/`includeIf`, or a per-worktree `config.worktree`.
-- **`core_hooks_path_config_error`**
-- **`system_config_differs_by_git_install`**
-- **`hook_name_case_mismatch`**
-- **`hook_stat_failed`**
-- **`hook_executable_unknown`**
+- `config_includes_env_not_evaluated`: the collector merged the on-disk system, global and repo-local config. It did not read environment overrides, `include`/`includeIf`, or a per-worktree `config.worktree`.
+- `core_hooks_path_config_error`
+- `system_config_differs_by_git_install`
+- `hook_name_case_mismatch`
+- `hook_stat_failed`
+- `hook_executable_unknown`
 
 The reason `system_config_differs_by_git_install` means that the Git installations on the host have different system-scope `core.hooksPath` values.
 The collector computes `active_by_git` for the default Apple Git.
@@ -615,51 +649,51 @@ The reason applies only when no repo-local or global value wins.
 
 **Source:** Derived — SHA-1 over the **entire** hook file
 
-Lowercase hex (40 chars) from a streaming full-file hash with no size limit, so it is canonical and matches an external `sha1sum` / threat-intel IOC feed. The same value is in `data.file.sha1`. Always present for a successfully read hook; omitted only when `read_error` is set.
+Lowercase hex (40 chars) from a streaming full-file hash with no size limit. Thus, it is canonical and matches an external `sha1sum` / threat-intel IOC feed. The same value is in `data.file.sha1`. Always present for a hook that Kangal read. Omitted only when `read_error` is set.
 
 ### `data.executable`
 
 **Source:** Derived — permission bits
 
-`true` when the file has at least one execute bit in its resolved Unix permission bits, `false` otherwise. Non-executable files are still inventoried (a mode-0644 staged payload is evidence) but are reported `active_by_git: false` because Git will not run them. Only counted toward **`hooks_executable_count`** when `true`. `data.file.access_mask` has the permission bits.
+`true` when the file has at least one execute bit in its resolved Unix permission bits, `false` otherwise. Kangal still inventories non-executable files, because a mode-0644 staged payload is evidence. It reports them as `active_by_git: false`, because Git will not run them. `hooks_executable_count` counts the record only when the value is `true`. `data.file.access_mask` has the permission bits.
 
 ### `data.is_sample`
 
 **Source:** Derived — `*.sample` filename suffix
 
-Present and `true` when the name of the hook file ends in `.sample`, a Git hook *template*. The module fully inventories such records (hash, metadata, body preview). But they are always **`active_by_git: false`**, because Git never executes a `*.sample` file, regardless of name or exec bit. **`hooks_executable_count`** does not count them. The flag lets a consumer filter the ~13 stock `git init` templates. A `*.sample` whose body differs from stock still shows, and so does a planted non-standard `*.sample`. Omitted (absent) for non-sample hooks. See **`hooks_sample_count`**.
+Present and `true` when the name of the hook file ends in `.sample`, a Git hook *template*. The module fully inventories such records (hash, metadata, body preview). They are always `active_by_git: false`, because Git never runs a `*.sample` file, whatever its name or exec bit. `hooks_executable_count` does not count them. Use the flag to filter the approximately 13 stock `git init` templates. A `*.sample` whose body differs from stock still shows, and so does a planted non-standard `*.sample`. Absent for non-sample hooks. See `hooks_sample_count`.
 
 ### `data.read_error`
 
 **Source:** Derived — I/O failure
 
-Present when an inventoried hook file, executable or not, could not be fully processed (its stat, open, read, or hash step failed). Human-readable error string from Go.
+Present when Kangal could not fully process an inventoried hook file, executable or not (its stat, open, read, or hash step failed). Human-readable error string from Go.
 
-On a directory placeholder, the hooks directory could not be read or inspected. The record has no hook file content.
+On a directory placeholder, Kangal could not read or inspect the hooks directory. The record has no hook file content.
 
 ### `data.executable_unknown`
 
 **Source:** Derived — boolean
 
-Present and true when a hook entry could not be stat'd, so the collector could not determine execute bits. Such rows omit `executable`, carry `read_error`, and mark `active_by_git` uncertain for recognized hook names.
+Present and true when Kangal could not stat a hook entry, so the collector could not find the execute bits. Such rows omit `executable`, have `read_error`, and mark `active_by_git` as uncertain for recognised hook names.
 
 ### `data.non_regular_entry`
 
 **Source:** Derived — boolean
 
-Present and true when a non-`*.sample` hooks-directory entry exists but resolves to something other than a regular file. These rows carry `file` (the stat of the entry), `skip_reason: non_regular_hook_entry`, `hook_entry_path`, `hook_path`, `hook_source`, and `active_by_git: false`, and `entry_file` (the lstat of the link, with `symlink_target` or `symlink_target_error`) when the entry is a symlink; they omit `sha1` and the content fields.
+Present and true when a non-`*.sample` hooks-directory entry exists but resolves to something other than a regular file. These rows have `file` (the stat of the entry), `skip_reason: non_regular_hook_entry`, `hook_entry_path`, `hook_path`, `hook_source`, and `active_by_git: false`. When the entry is a symlink, they also have `entry_file` (the lstat of the link, with `symlink_target` or `symlink_target_error`). They omit `sha1` and the content fields.
 
 ### `data.skip_reason`
 
 **Source:** Derived — string
 
-Present on skipped placeholder rows. Known values are **`non_regular_hook_entry`**, **`hook_dir_not_directory`**, and **`symlinked_modules_intermediate_dir`**.
+Present on skipped placeholder rows. Known values are `non_regular_hook_entry`, `hook_dir_not_directory`, and `symlinked_modules_intermediate_dir`.
 
 ### `data.not_directory`
 
 **Source:** Derived — boolean
 
-Present and true on hook-directory placeholders when an expected hooks directory candidate exists but is not a directory. For symlinked intermediate entries under `$GIT_DIR/modules/`, the symlink target type is intentionally not validated, so `not_directory` is not emitted based on the target.
+Present and true on hook-directory placeholders when an expected hooks directory candidate exists but is not a directory. For symlinked intermediate entries under `$GIT_DIR/modules/`, Kangal intentionally does not validate the symlink target type. Thus, Kangal does not emit `not_directory` from the target.
 
 ### `data.not_descended`
 
@@ -677,13 +711,13 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Filesystem — `lstat` of the hook directory entry
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook directory entry at `hook_entry_path` (source `lstat`). Present only when the entry is a symbolic link (a read hook or a non-regular entry), also when the module could not read the link text (then `symlink_target` is `null` and `symlink_target_error` has the Go error). A symlinked hook is thus never reported as a plain file.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the hook directory entry at `hook_entry_path` (source `lstat`). Present only when the entry is a symbolic link (a read hook or a non-regular entry). It is also present when the module could not read the link text. Then `symlink_target` is `null` and `symlink_target_error` has the Go error. Thus, Kangal never reports a symlinked hook as a plain file.
 
 ### `data.logical_max_time`, `data.logical_max_time_raw`
 
 **Source:** Derived — `fstat` of the read hook descriptor
 
-The birth time of the hook file when it is later than its modification time: a creation time after the last change, such as a file that a tool copied with its old modification time. The value is the later of the two times in `data.file`, in the same form as the times of the [file metadata object](../output/record-schema.md#file-metadata-object): `logical_max_time` is RFC 3339 UTC and `logical_max_time_raw` is `"<sec>.<nsec, 9 digits>"`. A time outside the years 0–9999 has `logical_max_time: null` and `logical_max_time_error: "out of range"`. It is beside the object because it is derived and is not a stat fact. Present only on a read hook whose birth time is later than its modification time.
+The birth time of the hook file, when it is later than its modification time. This is a creation time after the last change, for example a file that a tool copied with its old modification time. The value is the later of the two times in `data.file`, in the same form as the times of the [file metadata object](../output/record-schema.md#file-metadata-object): `logical_max_time` is RFC 3339 UTC and `logical_max_time_raw` is `"<sec>.<nsec, 9 digits>"`. A time outside the years 0–9999 has `logical_max_time: null` and `logical_max_time_error: "out of range"`. Kangal puts the value next to the object, because it is derived and is not a stat fact. Present only on a read hook whose birth time is later than its modification time.
 
 ### `data.content_preview`
 
@@ -695,7 +729,7 @@ The full hook body, with no size limit. Omitted when the hook is binary or the b
 
 **Source:** Derived — first line
 
-Present when the first line starts with `#!` (always evaluated; omitted when the hook is binary or has no shebang line).
+Present when the first line starts with `#!`. Kangal always checks for it. Omitted when the hook is binary or has no shebang line.
 
 ### `data.is_binary`
 
@@ -719,33 +753,33 @@ These fields occur only on the `excluded_entry` record of a `.git` link whose ta
 
 **Source:** Derived — count of successfully read **executable** hook records
 
-Number of **hook** records for this repository that were read successfully **and** carry an execute bit (**`executable: true`**). Thus it excludes these records:
+Number of hook records for this repository that Kangal read **and** that have an execute bit (`executable: true`). Thus, it excludes these records:
 
 - records with a `read_error` (per-file read failure);
 - per-directory `read_error` placeholders;
 - submodule `walk_error` placeholders;
-- successfully read but **non-executable** records (mode-0644 staged payloads); and
-- **`is_sample`** records (a `*.sample` is inert even when its exec bit is set).
+- records that Kangal read but that are **non-executable** (mode-0644 staged payloads); and
+- `is_sample` records (a `*.sample` is inert even when its exec bit is set).
 
-It is usually **less than** **`hook_count`** when non-executable, sample, or placeholder records are present.
+It is usually less than `hook_count` when non-executable, sample, or placeholder records are present.
 
 ### `data.hooks_sample_count`
 
 **Source:** Derived — scan counters
 
-Exact count of `*.sample` template files inventoried in hook directories (each also emitted as a hook record with **`is_sample: true`**). Omitted when zero.
+Exact count of `*.sample` template files that Kangal inventoried in hook directories. Kangal also emits each one as a hook record with `is_sample: true`. Omitted when zero.
 
 ### `data.hooks_read_error_count`
 
 **Source:** Derived — scan counters
 
-Number of inventoried hook records, executable or not, whose stat, open, read, or hash failed (each carries a `read_error` field). Per-directory read errors are counted separately by `hooks_dir_read_error_count`. Omitted when zero.
+Number of inventoried hook records, executable or not, whose stat, open, read, or hash failed (each has a `read_error` field). `hooks_dir_read_error_count` counts per-directory read errors separately. Omitted when zero.
 
 ### `data.hooks_dir_read_error_count`
 
 **Source:** Derived — scan counters
 
-Number of hooks **directory candidates** that could not be read, could not be stat'd, or were present but not directories. This includes explicit `core.hooksPath` targets and present-but-broken default hooks paths. Each one gives one placeholder **`hook`** record. It carries `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. Thus the hooks of that directory do not silently disappear. Excluded from **`hooks_executable_count`**. Omitted when zero. Logged at **`Debug`** for read/stat failures and not-directory candidates.
+Number of hooks directory candidates that Kangal could not read or stat, or that were present but not directories. This includes explicit `core.hooksPath` targets and present-but-broken default hooks paths. Each one gives one placeholder `hook` record. The record has `hook_dir`, `hook_source`, `active_by_git`, and either `read_error` or `not_directory`. Thus, the hooks of that directory do not silently disappear. Excluded from `hooks_executable_count`. Omitted when zero. Kangal logs read/stat failures and not-directory candidates at `Debug`.
 
 ### `data.modules_walk_error_count`
 
@@ -759,7 +793,7 @@ Number of paths under `$GIT_DIR/modules/` that the module could not walk or vali
 - a non-directory `modules` path; or
 - a failing mount.
 
-Each one gives one placeholder **`hook`** record. It carries `hook_dir`, `hook_source` (`submodule_hooks`), `active_by_git` (`false`), and `walk_error` or `not_directory`. Thus a submodule hook behind an unreadable or unwalked directory does not silently disappear. Symlinked intermediate entries always carry **`skip_reason: symlinked_modules_intermediate_dir`**, **`not_descended: true`** and best-effort **`symlink_target`**. They also carry an unresolved absolute **`hook_dir`** for the symlink entry itself. The module does not validate the target type. Excluded from **`hooks_executable_count`**. Omitted when zero. Logged at **`Debug`**.
+Each one gives one placeholder `hook` record. The record has `hook_dir`, `hook_source` (`submodule_hooks`), `active_by_git` (`false`), and `walk_error` or `not_directory`. Thus, a submodule hook behind an unreadable or unwalked directory does not silently disappear. Symlinked intermediate entries always have `skip_reason: symlinked_modules_intermediate_dir`, `not_descended: true` and best-effort `symlink_target`. They also have an unresolved absolute `hook_dir` for the symlink entry itself. The module does not validate the target type. Excluded from `hooks_executable_count`. Omitted when zero. Logged at `Debug`.
 
 ### `data.git_entry_path`
 
@@ -801,24 +835,25 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Module output
 
-A `repo_resolve_error` record is emitted instead of dropping a repository when a `.git` entry was found but the repository could not be fully resolved. `source_path` is the best-effort work tree path.
+Kangal can find a `.git` entry but fail to fully resolve the repository. Kangal then emits a `repo_resolve_error` record and does not drop the repository. `source_path` is the best-effort work tree path.
 
-- **`data.repository_path`** — best-effort absolute work tree path (what was known at the failure point).
-- **`data.git_entry_path`** — the `.git` entry (directory or pointer file) that triggered resolution.
-- **`data.discovery_root`** — the search root whose walk produced this entry.
-- **`data.filesystem_observation`** — complete shared-walker observation for the
+- `data.repository_path`: best-effort absolute work tree path (what was known at the failure point).
+- `data.git_entry_path`: the `.git` entry (directory or pointer file) that triggered resolution.
+- `data.discovery_root`: the search root whose walk produced this entry.
+- `data.filesystem_observation`: complete shared-walker observation for the
   `.git` seed, including unavailable metadata as `null`.
-- **`data.resolve_stage`** — where resolution failed: one of `abs_work_tree`,
+- `data.resolve_stage`: where resolution failed: one of `abs_work_tree`,
   `git_entry_integrity`, `git_entry_unreadable`, `git_dir`, `looks_like_repo`,
   or `build_record`.
-- **`data.resolve_error`** — the Go error string.
-- **`data.integrity_error`** — `true` when the queued seed was missing a stable
+- `data.resolve_error`: the Go error string.
+- `data.integrity_error`: `true` when the queued seed was missing a stable
   identity or changed before or during parsing.
-- **`data.integrity_issues`** — stable identity issue names for an integrity
+- `data.integrity_issues`: stable identity issue names for an integrity
   failure.
-- **`data.observed_file`** — the file metadata object of the current entry for
-  an integrity failure. It is omitted when the current entry could not be observed. The expected
-  values and their availability remain in `filesystem_observation.metadata`.
+- `data.observed_file`: the file metadata object of the current entry for
+  an integrity failure. It is omitted when Kangal could not observe the current
+  entry. The expected values and their availability stay in
+  `filesystem_observation.metadata`.
 
 These records use `event_time: "0001-01-01T00:00:00Z"` and `event_time_desc: "git_hooks: repository resolution failed; no event time available"`.
 This value marks a missing timestamp. Do not include it in artifact timelines. The failure is also logged at `Debug`.
@@ -829,31 +864,35 @@ This value marks a missing timestamp. Do not include it in artifact timelines. T
 
 **Source:** Hook-directory discovery
 
-Hook directory path on a directory or walk placeholder. Symlinked intermediate entries use the unresolved entry path; other placeholders use the canonical directory path.
+Hook directory path on a directory or walk placeholder. Symlinked intermediate entries use the unresolved entry path. Other placeholders use the canonical directory path.
 
-A hooks directory candidate can fail read or `stat`, or exist but not be a directory. Then the placeholder **`hook`** record has **`hook_dir`** (canonical directory path) and **`hook_source`**. It also has **`active_by_git`** (whether Git would use that directory) and **`read_error`** or **`not_directory`**. It has no `hook_name` / `hook_path` / `sha1` / `file`. A dangling symlink placeholder can also carry **`symlink_target`**. Its `source_path` is the `hook_dir` and its `event_time` is the directory mtime (see **`event_time_desc`**). See **`hooks_dir_read_error_count`**.
+A hooks directory candidate can fail read or `stat`, or exist but not be a directory. The placeholder `hook` record then has `hook_dir` (canonical directory path) and `hook_source`. It also has `active_by_git` (whether Git would use that directory) and `read_error` or `not_directory`. It has no `hook_name` / `hook_path` / `sha1` / `file`. A dangling symlink placeholder can also have `symlink_target`. Its `source_path` is the `hook_dir`, and its `event_time` is the directory mtime (see `event_time_desc`). See `hooks_dir_read_error_count`.
 
-A path under `modules/` can fail the walk or the validation. Then the placeholder **`hook`** record has **`hook_dir`**, **`hook_source`** (`submodule_hooks`), **`active_by_git`** (`false`), and **`walk_error`** or **`not_directory`**. `hook_dir` is the canonical directory path. A symlinked intermediate entry uses the unresolved absolute symlink entry path instead. The record has no `hook_name` / `hook_path` / `sha1` / `file`. The unwalkable path can be a `hooks` entry that is a **symlink**, for example a dangling or unreadable-target `modules/<sub>/hooks` link. It can also be a symlinked intermediate entry under `modules/`. Then the placeholder also carries an optional **`symlink_target`** field with the raw link target (best-effort `os.Readlink`). Thus the analyst can see where the dropped hooks directory pointed. Symlinked intermediate entries use **`skip_reason: symlinked_modules_intermediate_dir`** and **`not_descended: true`**. The module intentionally does not stat or classify their target type. Thus target-derived **`symlinked_directory`** and **`not_directory`** fields are not emitted. Ordinary present-but-not-directory hook candidates use **`skip_reason: hook_dir_not_directory`**. See **`modules_walk_error_count`**.
+A path under `modules/` can fail the walk or the validation. The placeholder `hook` record then has `hook_dir`, `hook_source` (`submodule_hooks`), `active_by_git` (`false`), and `walk_error` or `not_directory`. `hook_dir` is the canonical directory path. A symlinked intermediate entry uses the unresolved absolute symlink entry path. The record has no `hook_name` / `hook_path` / `sha1` / `file`.
 
-To uphold **no silent evidence loss**, the module can emit records that are not
-normal repository inventories. They share the standard envelope fields and are
-distinguished by **`data.record_kind`**. `collection_status` has no artifact
+The unwalkable path can be a `hooks` entry that is a **symlink**, for example a dangling or unreadable-target `modules/<sub>/hooks` link. It can also be a symlinked intermediate entry under `modules/`. The placeholder then also has an optional `symlink_target` field with the raw link target (best-effort `os.Readlink`). Thus, the analyst can see where the dropped hooks directory pointed.
+
+Symlinked intermediate entries use `skip_reason: symlinked_modules_intermediate_dir` and `not_descended: true`. The module intentionally does not stat or classify their target type. Thus, Kangal does not emit the target-derived `symlinked_directory` and `not_directory` fields. Ordinary present-but-not-directory hook candidates use `skip_reason: hook_dir_not_directory`. See `modules_walk_error_count`.
+
+To prevent **silent evidence loss**, the module can emit records that are not
+normal repository inventories. They share the standard envelope fields, and
+`data.record_kind` identifies each kind. `collection_status` has no artifact
 `source_path`.
 
-Per-hook read and validation issues appear as their own **`hook`** records,
-not as array elements:
+Kangal reports per-hook read and validation issues as their own `hook`
+records, not as array elements:
 
-- a hook file that could not be read carries `read_error`;
+- a hook file that Kangal could not read has `read_error`;
 - an unreadable, missing, or non-directory hook directory becomes a placeholder
   `hook` record;
-- a non-regular entry carries `non_regular_entry: true`; and
+- a non-regular entry has `non_regular_entry: true`; and
 - an unwalkable submodule hook tree becomes a submodule walk-error placeholder.
 
 The records below cover source-level status and repository resolution.
 
 ## Retention period
 
-Git hook scripts remain on disk until a user or tool removes or replaces them. macOS does not apply a separate OS-level retention policy to `.git/hooks`. Historical versions are not collected unless still present as files.
+Git hook scripts stay on disk until a user or tool removes or replaces them. macOS does not apply a separate OS-level retention policy to `.git/hooks`. Kangal collects historical versions only when they are still present as files.
 
 ## Example output
 

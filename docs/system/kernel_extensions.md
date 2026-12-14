@@ -10,11 +10,11 @@
 
 ### Evidence context
 
-Kernel extensions add code to the kernel. Installed bundles, reported load state, and approval policy are different evidence. None alone proves who installed a bundle or that its code ran. Policy values are not a user-action log.[^approval]
+Kernel extensions add code to the kernel. Installed bundles, reported load state, and approval policy are separate types of evidence. None alone proves who installed a bundle or that its code ran. Policy values are not a user-action log.[^approval]
 
 ### What Kangal collects
 
-Kangal reads the listed extension directories, full plists, `kmutil` load output, and both KextPolicy tables. It adds executable hashes and signing or assessment results. The collection uses canonical bundle targets; path and assessment checks do not prove benign code.[^source]
+Kangal reads the listed extension directories, full plists, `kmutil` load output, and both KextPolicy tables. It adds executable hashes and signing or assessment results. Kangal uses canonical bundle targets. Path and assessment checks do not prove that the code is benign.[^source]
 
 The last record is a status record. A failed source (`kmutil`, a scan directory or the KextPolicy database) gives a `collection_error` record and sets `partial`. A bundle path that resolves to a bundle that Kangal already collected gives an `excluded_entry` record. A loaded kext with no matching bundle record gives a `loaded_kext` record. Malformed load lines give no load record, but the status keeps the full `kmutil` output. Empty output does not prove that no extensions exist.
 
@@ -22,7 +22,7 @@ The last record is a status record. A failed source (`kmutil`, a scan directory 
 
 The module reads every column from `kext_policy` and `kext_policy_mdm` in
 `/var/db/SystemPolicyConfiguration/KextPolicy`. It groups rows by `bundle_id`.
-These are implementation details, not a public Apple schema.[^source]
+These tables are implementation details. Apple does not publish their schema.[^source]
 
 ## Record kinds
 
@@ -34,11 +34,11 @@ One extension bundle with file, plist, load, policy, and assessment evidence.
 
 ### Stat-failure placeholder
 
-One bundle whose metadata could not be read. The record keeps the failure and null source fields, a `not_observed` file object in `data.file`, and has `evidence_partial: true`.
+One bundle whose metadata Kangal could not read. The record keeps the failure and null source fields, and a `not_observed` file object in `data.file`. It has `evidence_partial: true`.
 
 ### Policy anomaly record
 
-One policy row with a scan error or unusable bundle identifier. Its data contains policy evidence instead of bundle data.
+One policy row with a scan error or an unusable bundle identifier. Its data contains policy evidence instead of bundle data.
 
 ### `collection_error`
 
@@ -56,11 +56,11 @@ The `kmutil` record also keeps the full combined output (stdout and stderr) of t
 
 ### `loaded_kext`
 
-One kext that `kmutil showloaded` reports as loaded, with no bundle record that has its identifier. Examples are a kext in a nested `PlugIns` directory, a kext in a kernel collection, or a kext whose bundle was removed after the load. A bundle whose `Info.plist` does not decode has no identifier, so its loaded kext also gets this record. `kmutil` gives no bundle path, so Kangal cannot match by path. Do not read it as malicious without other evidence.
+One kext that `kmutil showloaded` reports as loaded, with no bundle record that has its identifier. Examples are a kext in a nested `PlugIns` directory, a kext in a kernel collection, or a kext whose bundle was removed after the load. A bundle whose `Info.plist` does not decode has no identifier, so its loaded kext also gets this record. `kmutil` gives no bundle path, so Kangal cannot match by path. Do not treat this record as malicious without other evidence.
 
 - `data.bundle_id`: the identifier from the `kmutil` row.
 - `data.load_status`: always `loaded`.
-- `data.bundle_record_matched`: always `false`. No bundle record has this identifier. This does not prove that the bundle is absent from disk.
+- `data.bundle_record_matched`: always `false`. No bundle record has this identifier. This value does not prove that the bundle is absent from disk.
 - `data.kmutil`: the parsed load record. See Load record.
 
 `source_path` is `/usr/bin/kmutil`. `hostname` and `collected` are the same as on the status record. `event_time` is the time at which `kmutil showloaded` ran, because macOS exposes no load time. `event_time_desc` is `kmutil_run_time (loaded kext without bundle)`. The records are in `kmutil` index order.
@@ -95,7 +95,7 @@ does not show which epoch applies.[^source]
 
 Load state, policy rows, path tags, and assessment results are separate evidence.
 Apple describes approval requirements in TN2459. That document does not define
-all columns collected from KextPolicy.[^approval]
+all columns that Kangal collects from KextPolicy.[^approval]
 
 - An empty policy array means no match in the collected table results. Those results can be partial.
 - A policy value such as `allowed: 0` does not show that a user clicked Deny.
@@ -107,7 +107,7 @@ or malicious intent. Use other evidence to investigate it.
 
 Kangal reads only regular plist files and follows symlinks that point to regular files.
 It reads each plist whole, at any size.
-Devices and FIFOs cause a read error without a content read.
+For a device or a FIFO, Kangal records a read error and does not read the content.
 
 A read that stops after some bytes keeps these bytes as a prefix, with `evidence_partial`.
 A failed parse keeps all bytes of the file. Then no evidence is missing, so the record has no `evidence_partial`.
@@ -120,7 +120,7 @@ The output writer splits a large record into [linked chunk events](../guide/outp
 
 **Source:** Bundle-path metadata
 
-Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses its own metadata. This is not a verified install time. Stat placeholders and policy anomalies have the run collection time, the same time as the status record. A `loaded_kext` record has the `kmutil` run time.
+From the `Lstat` of the bundle path: the birth time, or else the modification time, in UTC. A symlink uses its own metadata. This time is not a verified install time. Stat placeholders and policy anomalies have the run collection time, the same time as the status record. A `loaded_kext` record has the `kmutil` run time.
 
 ### `event_time_desc`
 
@@ -141,7 +141,7 @@ Bundle path `Lstat`: birth time, else modification time, in UTC. A symlink uses 
 
 **Source:** Info.plist — `CFBundleIdentifier`, or policy anomaly classification
 
-Bundle identifier; empty if unavailable. Policy anomaly records use `<kext-policy-anomaly>`.
+Bundle identifier. Empty if unavailable. Policy anomaly records use `<kext-policy-anomaly>`.
 
 ### `data.bundle_name`
 
@@ -165,7 +165,7 @@ Discovered bundle path.
 
 **Source:** Derived — bundle path and identifier
 
-These rules are applicable in this order.
+Kangal applies these rules in this order.
 
 | Value | Condition |
 |---|---|
@@ -220,25 +220,25 @@ Parsed load record when matched. Otherwise `null`. See Load record.
 
 **Source:** KextPolicy — `kext_policy`
 
-Each `data.user_approval[]` item is a source row. Collected source policy rows. Known columns include `team_id`, `bundle_id`, `allowed`, `developer_name`, `flags`, and `modified_time`. Unknown columns and source nulls are kept; byte values become base64. `allowed` is policy evidence, not a user-action log. Null means the table was unavailable; an empty list means no collected match, but table results can be partial.
+Each `data.user_approval[]` item is a collected source policy row. Known columns include `team_id`, `bundle_id`, `allowed`, `developer_name`, `flags`, and `modified_time`. Kangal keeps unknown columns and source nulls. Byte values become base64. `allowed` is policy evidence, not a user-action log. Null means that the table was not available. An empty list means no collected match, but table results can be partial.
 
 ### `data.mdm_approval`
 
 **Source:** KextPolicy — `kext_policy_mdm`
 
-Each `data.mdm_approval[]` item is a source row. Collected source policy rows. Known columns include `team_id`, `bundle_id`, `allowed`, `developer_name`, `flags`, and `modified_time`. Unknown columns and source nulls are kept; byte values become base64. `allowed` is policy evidence, not a user-action log. Null means the table was unavailable; an empty list means no collected match, but table results can be partial.
+Each `data.mdm_approval[]` item is a collected source policy row. Known columns include `team_id`, `bundle_id`, `allowed`, `developer_name`, `flags`, and `modified_time`. Kangal keeps unknown columns and source nulls. Byte values become base64. `allowed` is policy evidence, not a user-action log. Null means that the table was not available. An empty list means no collected match, but table results can be partial.
 
 ### `data.binary`
 
 **Source:** Validated `CFBundleExecutable`
 
-Inner executable data. `null` if `CFBundleExecutable` is missing, empty, or rejected for a separator or `..`.
+Inner executable data. `null` if `CFBundleExecutable` is missing or empty, or if Kangal rejects it because it contains a separator or `..`.
 
 ### `data.binary_file`
 
 **Source:** Validated `CFBundleExecutable`, `fstat` of the descriptor that the shared SHA-1 service opened
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the inner executable. `sha1` in the object is the SHA-1 of the executable, only after a successful digest. When the observation fails, the object has `source: not_observed` and `data.binary.stat_error` has the error. `null` when `data.binary` is `null`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the inner executable. `sha1` in the object is the SHA-1 of the executable. It is present only after a successful digest. When the observation fails, the object has `source: not_observed` and `data.binary.stat_error` has the error. `null` when `data.binary` is `null`.
 
 ### `data.plist`
 
@@ -274,13 +274,13 @@ Only on a bundle stat failure placeholder. An access change or deletion can caus
 
 **Source:** Code-signing display; not signature verification
 
-Whether the signing tool reported certificate authorities. Always except bundle stat placeholders. `false` alone does not distinguish unsigned from ad hoc.
+Whether the signing tool reported certificate authorities. Present except on bundle stat placeholders. `false` alone does not distinguish unsigned from ad hoc.
 
 ### `data.signing.authorities`
 
 **Source:** Code-signing display; not signature verification
 
-Reported authority chain. Only when nonempty.
+Reported authority chain. Included only when non-empty.
 
 ### `data.signing.identifier`
 
@@ -310,13 +310,13 @@ Signing diagnostic. Included only when non-empty.
 
 **Source:** Code-signing display; not signature verification
 
-Whether the signing tool reported certificate authorities. Always except bundle stat placeholders. `false` alone does not distinguish unsigned from ad hoc.
+Whether the signing tool reported certificate authorities. Present except on bundle stat placeholders. `false` alone does not distinguish unsigned from ad hoc.
 
 ### `data.binary.signing.authorities`
 
 **Source:** Code-signing display; not signature verification
 
-Reported authority chain. Only when nonempty.
+Reported authority chain. Included only when non-empty.
 
 ### `data.binary.signing.identifier`
 
@@ -346,7 +346,7 @@ Signing diagnostic. Included only when non-empty.
 
 **Source:** Bundle kext assessment
 
-Legacy assessment Boolean. Always except stat placeholders. It stays `false` on assessment errors.
+Legacy assessment Boolean. Present except on stat placeholders. It stays `false` on assessment errors.
 
 ### `data.notarization.assessment_status`
 
@@ -361,7 +361,7 @@ The assessment result. The key is absent on stat placeholders and when the bundl
 | `apple_platform` | Apple platform signature. `spctl` gave `origin=macOS Software Signing` with no `source=` line (exit 3), and `codesign --verify -R=anchor apple` confirmed the Apple anchor. When the anchor check does not confirm it, the status is `assessment_error`. |
 | `unsigned` | No signature: `spctl` gave `source=no usable signature`, or the code-signing display gave it. |
 | `indeterminate` | `spctl` accepted the kext without a notarized source. Read `output`. |
-| `assessment_error` | Other output, for example a rejection with no source (an ad hoc signature), or a failed run. `spctl` can give only the Apple origin name, and the anchor check can fail to confirm it. Then `error` has any earlier assessment error first, then the anchor check status and the `codesign` output, if any. Read `error`. |
+| `assessment_error` | Other output, for example a rejection with no source (an ad hoc signature), or a failed run. When `spctl` gives only the Apple origin name and the anchor check does not confirm it, `error` has any earlier assessment error first. After it come the anchor check status and the `codesign` output, if any. Read `error`. |
 
 ### `data.notarization.source`
 
@@ -403,13 +403,13 @@ Executable digest error, when non-empty.
 
 **Source:** Validated `CFBundleExecutable` and shared executable services
 
-Signing fields above. Always. No `binary.notarization` is emitted.
+The signing fields above. Always present. Kangal does not emit `binary.notarization`.
 
 ### `data.kmutil.index`
 
 **Source:** `kmutil showloaded` output
 
-Parsed load index. This is not a durable identity.
+Parsed load index. The index is not a durable identity.
 
 ### `data.kmutil.refs`
 
@@ -469,13 +469,13 @@ Resolved dependency IDs, or unresolved index strings. Can be empty.
 
 **Source:** KextPolicy — `modified_time`
 
-Source value kept instead of the modified-time column. Included when the column exists.
+The source value, kept in place of the modified-time column. Included when the column exists.
 
 ### `data.user_approval[].modified_time_unix`
 
 **Source:** Derived — KextPolicy `modified_time`
 
-UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented; compare with other evidence.
+UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented. Compare with other evidence.
 
 ### `data.user_approval[].modified_time_cocoa`
 
@@ -487,13 +487,13 @@ UTC RFC3339Nano interpretation as Cocoa seconds. Null unless the source value is
 
 **Source:** KextPolicy — `modified_time`
 
-Source value kept instead of the modified-time column. Included when the column exists.
+The source value, kept in place of the modified-time column. Included when the column exists.
 
 ### `data.mdm_approval[].modified_time_unix`
 
 **Source:** Derived — KextPolicy `modified_time`
 
-UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented; compare with other evidence.
+UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented. Compare with other evidence.
 
 ### `data.mdm_approval[].modified_time_cocoa`
 
@@ -505,13 +505,13 @@ UTC RFC3339Nano interpretation as Cocoa seconds. Null unless the source value is
 
 **Source:** KextPolicy — `modified_time`
 
-Source value kept instead of the modified-time column. Included when the column exists.
+The source value, kept in place of the modified-time column. Included when the column exists.
 
 ### `data.row.modified_time_unix`
 
 **Source:** Derived — KextPolicy `modified_time`
 
-UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented; compare with other evidence.
+UTC RFC3339Nano interpretation as Unix seconds. Null unless the source value is an integer. The epoch is not documented. Compare with other evidence.
 
 ### `data.row.modified_time_cocoa`
 
@@ -523,7 +523,7 @@ UTC RFC3339Nano interpretation as Cocoa seconds. Null unless the source value is
 
 **Source:** Policy row scan
 
-Scan diagnostic. The partial row has only non-null values already read, without the usual column transformations.
+Scan diagnostic. The partial row has only the non-null values that Kangal read before the error, without the usual column transformations.
 
 ### `data.row.parse_error`
 
@@ -535,13 +535,13 @@ Scan diagnostic. The partial row has only non-null values already read, without 
 
 **Source:** Policy anomaly classification
 
-`user` or `mdm`, naming the source table group.
+`user` or `mdm`: the source table group.
 
 ### `data.sentinel_key`
 
 **Source:** Policy anomaly classification
 
-`<scan_error>`, `<empty_bundle_id>`, or `<empty_bundle_id>:<teamID>`. Source IDs that start with `<` can also reach this shape.
+`<scan_error>`, `<empty_bundle_id>`, or `<empty_bundle_id>:<teamID>`. Source IDs that start with `<` can also have this shape.
 
 ### `data.row`
 
@@ -572,7 +572,7 @@ SHA-1 of the prefix that Kangal kept. This is not a hash of the full file.
 
 **Source:** `Fstat` for a partial read, or the full byte count for a finished read
 
-File size in bytes. A concurrent change can make the initial `Fstat` size stale.
+File size in bytes. If the file changes during the read, the initial `Fstat` size can be stale.
 
 ### `data.plist_raw_truncated`
 
@@ -584,7 +584,7 @@ File size in bytes. A concurrent change can make the initial `Fstat` size stale.
 
 **Source:** Plist read or parse error, or bundle-path `Lstat`
 
-`true` when Kangal cannot read the full plist (the read stops after some bytes or keeps no bytes), and on a stat-failure placeholder. A plist that does not decode but whose bytes `plist_raw_base64` keeps whole does not set this field.
+`true` when Kangal cannot read the full plist (the read stops after some bytes or keeps no bytes). Also `true` on a stat-failure placeholder. A plist that does not decode does not set this field when `plist_raw_base64` keeps all of its bytes.
 An `Info.plist` that does not exist does not set this field: see `data.bundle_incomplete`.
 Splitting a full record into chunks does not set this field.
 
@@ -592,13 +592,13 @@ Splitting a full record into chunks does not set this field.
 
 **Source:** Plist file open and bundle `Lstat`
 
-`true` when the bundle has no `Info.plist` on disk. Some built-in kexts, for example `iPodDriver.kext`, have no `Info.plist`. A missing file is an observed fact, not lost evidence, so the record keeps `plist_error` and `load_status: "unknown"` without `evidence_partial`. Absent when the bundle has an `Info.plist`.
+`true` when the bundle has no `Info.plist` on disk. Some built-in kexts, for example `iPodDriver.kext`, have no `Info.plist`. A missing file is an observed fact. No evidence is lost, so the record keeps `plist_error` and `load_status: "unknown"` without `evidence_partial`. Absent when the bundle has an `Info.plist`.
 
 Source: [`plist.go`](https://github.com/DataDog/kangal/blob/main/internal/modules/system/plist.go).
 
 ## Example output
 
-These are illustrative selected-field excerpts. No collection evidence is available for these examples.
+These excerpts are illustrative and show selected fields. No collection evidence is available for them.
 The excerpts do not show all fields, such as `collection_id`.
 
 ### Loaded bundle

@@ -26,16 +26,17 @@ A group is a named set of modules for an investigation task:
 A category is the set of modules from one top-level source directory, for
 example `browser` or `system`. The categories are `activity`, `ai`, `apps`,
 `browser`, `cloud`, `communication`, `edr`, `execution`, `filesystem`,
-`identity`, `logs`, `network`, `packages` and `system`. A category can have
-subcategories, such as `apps/ide`, `browser/chrome` and `browser/safari`. A
-subcategory is the set of modules from one subdirectory. `kangal list` shows
-each subcategory under its category. You can use a category and a
-subcategory with `-m`. The record field `category` always has the top-level
-value, for example `browser` for a `browser/chrome` module.
+`identity`, `logs`, `network`, `packages` and `system`.
+
+A category can have subcategories, such as `apps/ide`, `browser/chrome` and
+`browser/safari`. A subcategory is the set of modules from one subdirectory.
+`kangal list` shows each subcategory under its category. `-m` accepts
+categories and subcategories. The record field `category` always has the
+top-level value, for example `browser` for a `browser/chrome` module.
 
 ## Short names
 
-For a group or a category with a `/` in its name, you can also use the last
+For a group or a category with a `/` in its name, `-m` also accepts the last
 part of the name. For example, `-m chrome` is the same as
 `-m browser/chrome`, and `-m persistence` is the same as
 `-m forensic/persistence`.
@@ -121,6 +122,6 @@ million records. The next largest modules wrote 0.45 million records
 
 !!! warning "The `all` group includes the filesystem timeline"
     `filesystem_timeline` scans the live startup-disk namespace and emits one
-    metadata record per observed path. A host can produce millions of records
-    and tens of GB of output. Use an output target with enough free
-    space, and use root plus Full Disk Access when complete coverage matters.
+    metadata record for each observed path. A host can produce millions of
+    records and tens of GB of output. Use an output target with enough free
+    space. When complete coverage matters, run as root with Full Disk Access.

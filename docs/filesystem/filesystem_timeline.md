@@ -21,9 +21,9 @@
     3 minutes 52 seconds. It wrote
     16,777,918,172 bytes (about 15.6 GiB) for 11,479,150 entry records, 76
     coverage-error records, and one status record. Sampled resident memory was
-    about 33 MiB. This measurement is one host result, not a size, time, or
-    memory limit. It does not measure the current parallel walker, which still
-    needs a privileged full-disk performance run.
+    about 33 MiB. This measurement is the result from one host. It is not a
+    size, time, or memory limit. It does not measure the current parallel
+    walker, which still needs a privileged full-disk performance run.
 
     The final status was partial and kept all 76 coverage gaps: 74 walk
     failures and two stat failures. Its capacity-64 queue recorded 32,839
@@ -38,7 +38,7 @@ Filesystem metadata can connect paths with identity, ownership, size and timesta
 
 ### What Kangal collects
 
-Kangal collects metadata from the mounted startup-disk namespace without reading file content. It reports coverage gaps. The scan is non-atomic and can produce millions of records, so sufficient output storage is necessary.
+Kangal collects metadata from the mounted startup-disk namespace. It does not read file content. It reports coverage gaps. The scan is not atomic and can give millions of records, so the output target must have sufficient storage.
 
 ## Collection scope
 
@@ -63,8 +63,8 @@ The route follows these rules:
 - If the mount snapshot fails, it records the failure, records `/`, and does
   not start an uncontrolled walk into mounted filesystems.
 - If a firmlink mapping cannot be read or validated, it records the failure and
-  does not suppress that Data-side path. This can cause duplicate path evidence,
-  but it avoids silent loss of a unique path.
+  does not suppress that Data-side path. This can give duplicate path evidence.
+  It prevents silent loss of a unique path.
 - A firmlink mapping can be missing on this Mac. One side does not exist,
   and the other side is a directory or also does not exist. Examples are
   `/AppleInternal`, where both sides do not exist, and the logical side of
@@ -74,26 +74,26 @@ The route follows these rules:
   error on a side is a coverage error.
 - macOS does not let Kangal open some directories. Only its Apple service can
   read a data vault. Root with Full Disk Access also cannot read some other
-  directories. Such
-  a directory keeps its `filesystem_entry` record and gets an
-  `excluded_entry` record. The walk does not enter it. See
+  directories. Such a directory keeps its `filesystem_entry` record and gets
+  an `excluded_entry` record. The walk does not enter it. See
   [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects).
 - The timeline has no records for the content of such a directory. Do not
   use the absence of records below it as proof that it is empty. Check the
   `excluded_entry` records before you make a conclusion about a path.
 
-Directory symlinks are not followed. The entry record keeps the symlink's own
-metadata and best-effort link text. Apple specifies that
+The walker does not follow directory symlinks. The entry record keeps the
+metadata of the symlink itself and best-effort link text. Apple specifies that
 `getattrlistbulk(2)` returns metadata for the link and not its target.[^getattrlistbulk]
 The target can still appear through a separate normal path.
 
-When other modules add home or npm scan roots, the provider requests each
-root's stored path spelling with `getattrlist(2)` before it registers the
-partitions. This keeps case aliases on case-insensitive filesystems from
-bypassing mount exclusions. It does not lowercase paths or follow a final
-symlink.[^getattrlist] The query runs only for selected roots, not for every entry or excluded
-mount. If it fails, the provider emits a timeline coverage error and omits that
-partition from the timeline route; other modules retain their existing scope.
+When other modules add home or npm scan roots, the provider uses
+`getattrlist(2)` to request the stored path spelling of each root. It does this
+before it registers the partitions. This prevents case aliases on
+case-insensitive filesystems from bypassing mount exclusions. It does not
+lowercase paths or follow a final symlink.[^getattrlist] The query runs only
+for selected roots, not for every entry or excluded mount. If the query fails,
+the provider emits a timeline coverage error and omits that partition from the
+timeline route. Other modules keep their existing scope.
 
 ## Collection and record flow
 
@@ -112,21 +112,22 @@ not the target. Native bulk flags select one extra, parent-relative no-follow
 excluded by every active interest do not cause this target query. The walker
 checks the opened target against this saved
 target device/inode. It keeps the original bulk metadata in the record.
-Failed target reads or changed targets produce coverage errors. Like other
+Failed target reads or changed targets give coverage errors. Like other
 filesystem calls, this target query can delay cancellation if the filesystem
 does not return.
+
 Normal file metadata comes from `getattrlistbulk(2)`, without per-file `fstat`.
-The root observation also comes from its descriptor because the bulk call
-returns children, not the root itself. For a child whose bulk result has no
+The root observation comes from its descriptor, because the bulk call
+returns children and not the root itself. For a child whose bulk result has no
 usable object type, the walker can use one parent-relative, non-following
 `fstatat` call to decide if it is a directory. The status record counts these
 fallback observations.
 
 The walker retains at most 16 parent directory handles and uses at most 25
-directory descriptors. Its result queues are bounded, but its pending-directory
-list is not: a wide tree can increase memory use. There is no depth, entry-count,
-or execution-time limit. Cancellation stops new work and joins the readers;
-a filesystem call blocked in the kernel can still delay their return.
+directory descriptors. Its result queues are bounded. Its pending-directory
+list is not bounded, so a wide tree can increase memory use. There is no depth,
+entry-count, or execution-time limit. Cancellation stops new work and joins the
+readers. A filesystem call blocked in the kernel can still delay their return.
 
 ## Record kinds
 
@@ -146,7 +147,7 @@ One directory that macOS protects: a data vault, or a directory that root with F
 
 ### `collection_error`
 
-One failed stage of the shared filesystem source that has no `coverage_error` record. `data.source` is `filesystem`. `data.error` starts with the stage: `acquire:` when the module cannot get its filesystem stream, or `consume:` when the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
+One failed stage of the shared filesystem source that has no `coverage_error` record. `data.source` is `filesystem`. `data.error` starts with the stage. The stage is `acquire:` when the module cannot get its filesystem stream. It is `consume:` when the stream stops with an unexpected error. The same text is in `source_errors["filesystem"]` of the status record.
 
 ### `collection_status`
 
@@ -156,7 +157,7 @@ This module adds:
 
 - The shared walker fields: `source_roots`, `source_entries`, `source_directories`, `routed_candidates`, `pruned_directories`, `symlinks_excluded`, `mount_boundaries_not_descended`, `firmlink_duplicates_not_descended`, `queue_capacity`, `backpressure_events` and `backpressure_duration_ms`. The source counters describe the one shared walk. The route counters describe this module.
 - `entries_emitted`: `filesystem_entry` records written.
-- `coverage_errors`: `coverage_error` records written. Expected symlink non-traversal, paths that macOS protects and `firmlink_not_present` issues are not in this count.
+- `coverage_errors`: `coverage_error` records written. This count excludes expected symlink non-traversal, paths that macOS protects and `firmlink_not_present` issues.
 - `data_vaults_excluded`: `excluded_entry` records for data vaults. Each path counts one time.
 - `protected_by_macos_excluded`: `excluded_entry` records for other directories that macOS protects. Each path counts one time.
 - `observation_errors`: entry records whose observation contains an error.
@@ -170,7 +171,7 @@ This module adds:
 ## Data formatting
 
 - Every supported metadata key is present on a `filesystem_entry` record.
-  `null` means that the source did not return that value. Numeric zero remains
+  `null` means that the source did not return that value. Numeric zero stays
   a valid returned value.
 - Each available timestamp is a pair: `<name>_time` (UTC RFC 3339 with
   nanoseconds) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). See the
@@ -281,7 +282,7 @@ Exact source used for `event_time`: `filesystem modification time`, `collection 
 
 **Source:** Live namespace
 
-The observed or affected absolute path. A terminal provider failure can have no path. `collection_status` has no artifact path. The JSON key is omitted when the path is empty.
+The observed or affected absolute path. A terminal provider failure can have no path. `collection_status` has no artifact path. Kangal omits the JSON key when the path is empty.
 
 ### `data.record_kind`
 
@@ -295,11 +296,13 @@ Expected symlink non-traversal does not create this record.
 
 **collection_status conditions**
 
-A cancelled run still writes the status record. An output failure stops collection without a status record. Without that record, an analyst cannot know if coverage is full. Previously emitted records
-contain evidence. An entry metadata problem can produce two records. The `filesystem_entry`
-preserves the partial metadata that was available. The related
-`coverage_error` preserves the failure. These records describe different facts
-and are not duplicate findings.
+A cancelled run still writes the status record. An output failure stops collection without a status record. Without that record, an analyst cannot know if coverage is full. Records emitted before the failure
+contain evidence.
+
+An entry metadata problem can give two records. The `filesystem_entry`
+keeps the partial metadata that was available. The related
+`coverage_error` keeps the failure. These records describe different facts.
+They are not duplicate findings.
 
 ### `data.filesystem_observation.root`
 
@@ -353,7 +356,7 @@ Combined entry-observation problem, or `null`. The related failure also appears 
 
 **Source:** Shared walker
 
-The walker mechanism that observed the metadata: normally `fstat` for the root record and `getattrlistbulk` for child records. A rare object-type fallback gives `getattrlistbulk+fstatat`. `null` when the walker has no metadata.
+The walker mechanism that observed the metadata: usually `fstat` for the root record and `getattrlistbulk` for child records. A rare object-type fallback gives `getattrlistbulk+fstatat`. `null` when the walker has no metadata.
 
 ### `data.filesystem_observation.metadata`
 
@@ -364,10 +367,10 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 Notes for walker values:
 
 - Bulk child records request `FSOPT_RETURN_REALDEV`, so `device` identifies the physical backing volume. A root `fstat` record or a later `stat` command can show the logical APFS volume-group device. Check `metadata_source` before you treat this difference as an identity change.[^getattrlist]
-- `stat_generation` is normally `null` for a bulk child entry.
+- `stat_generation` is usually `null` for a bulk child entry.
 - `write_generation` is the Darwin write generation. Zero is not valid and becomes `null`.[^getattrlist]
 - `object_type` comes from the Darwin vnode type. A no-follow `fstatat` can recover an unavailable type.
-- `mode` is `null` when the walker lacks the object type or the permission bits. `access_mask` can still have a value then. Every key of the object is always present (see the [shared rule](../output/record-schema.md#file-metadata-object)).
+- `mode` is `null` when the walker does not have the object type or the permission bits. `access_mask` can still have a value then. Every key of the object is always present (see the [shared rule](../output/record-schema.md#file-metadata-object)).
 - `link_count` is the source-native count. APFS directory bulk counts exclude `.` and `..`, so do not compare them directly with `stat.st_nlink`.[^attr-header]
 - `changed_time` is the metadata-change time, not a creation time.
 
@@ -375,22 +378,21 @@ Notes for walker values:
 
 Useful pivots include:
 
-- `source_path` for path and directory grouping;
-- `device` plus `inode` for possible hard-link or alias correlation;
-- `uid`, `gid`, `mode`, and `flags` for ownership and access context;
-- all four timestamps for sequence and anomaly review. And
-- `coverage_error` plus the final status before a conclusion about absence.
+- `source_path` for path and directory grouping.
+- `device` and `inode` for possible hard-link or alias correlation.
+- `uid`, `gid`, `mode`, and `flags` for ownership and access context.
+- All four timestamps for sequence and anomaly review.
+- `coverage_error` and the final status, before a conclusion about absence.
 
 Do not treat an absent path as proof that the path did not exist. Check
-`partial`, coverage records, source issue counts, and permissions. Also remember
-that the output describes different observation times during one walk, not one
+`partial`, coverage records, source issue counts, and permissions. The output
+describes different observation times during one walk. It does not describe one
 atomic host state.
 
 ## Example output
 
-This example shows the output structure. No live provenance record is available for this example.
-A live `collection_status` record from the same run is not available.
-The status example is missing.
+This example shows the output structure. No live provenance record is available for it.
+No live `collection_status` record from the same run is available, so this page has no status example.
 
 ```json
 {

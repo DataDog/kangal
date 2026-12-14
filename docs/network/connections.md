@@ -14,7 +14,7 @@ The live TCP and UDP socket table links network endpoints to processes. A listen
 
 ### What Kangal collects
 
-Kangal reads socket and process fields from `lsof`, then reads text mappings for the reported processes. It keeps raw fields and parse errors. This passive collection does not send network probes or capture packets. A failed process-path lookup does not remove socket records.
+Kangal reads socket and process fields from `lsof`, then reads text mappings for the reported processes. It keeps raw fields and parse errors. This passive collection sends no network probes and captures no packets. A failed process-path lookup does not remove socket records.
 
 ## Record kinds
 
@@ -43,15 +43,17 @@ The last record of the run uses the standard fields of the [status record](../ou
 - `process_paths_cached_count`: the number of processes with a cached executable path.
 - `lsof_stderr`, `process_path_stderr`: the full stderr of the socket command and of the process-path command, with no cap. The key is absent when the command printed no stderr. Stderr that is not valid UTF-8 goes to the key with the `_base64` suffix, as standard base64.
 
-The `source_errors` key of the socket command is `lsof`. The text starts with `run: `. The process-path lookup is enrichment. When it fails, Kangal writes a `source_issues` entry of kind `enrichment`, with the command string as its `path` and an error text that starts with `run: `. That issue does not set `partial`. Command stderr also gives a `source_issues` entry of kind `stderr`, with the command string as its `path`. Its `error` text points to the stderr key, for example `12 bytes of stderr are in the status key lsof_stderr`. The issue does not hold a copy of the stderr. The stderr keys keep the full text, byte for byte.
+The `source_errors` key of the socket command is `lsof`. The text starts with `run: `. The process-path lookup is enrichment. When it fails, Kangal writes a `source_issues` entry of kind `enrichment`, with the command string as its `path` and an error text that starts with `run: `. That issue does not set `partial`.
+
+Command stderr also gives a `source_issues` entry of kind `stderr`, with the command string as its `path`. Its `error` text points to the stderr key, for example `12 bytes of stderr are in the status key lsof_stderr`. The issue does not hold a copy of the stderr. The stderr keys keep the full text, byte for byte.
 
 ## Data formatting
 
-- **Process sets:** `lsof` `p`, `c`, `u`, and `L` fields populate process ID, process name, UID, and login name. When data is available, the targeted `lsof -d txt` enrichment pass adds `process_executable_path` and `process_text_paths`. Each malformed enrichment fragment becomes a `malformed_process_path` record with its raw fields.
-- **File sets:** `f`, `a`, `t`, `P`, `n`, and `T*` fields populate file descriptor, descriptor access mode, address family, transport protocol, endpoint, and TCP/TPI metadata.
-- **Raw preservation:** every selected `lsof` field is preserved in `data.raw_fields`, including unknown `T*` keys.
+- **Process sets:** the `lsof` `p`, `c`, `u`, and `L` fields give the process ID, process name, UID, and login name. When data is available, the targeted `lsof -d txt` enrichment pass adds `process_executable_path` and `process_text_paths`. Each malformed enrichment fragment becomes a `malformed_process_path` record with its raw fields.
+- **File sets:** the `f`, `a`, `t`, `P`, `n`, and `T*` fields give the file descriptor, descriptor access mode, address family, transport protocol, endpoint, and TCP/TPI metadata.
+- **Raw preservation:** Kangal keeps every selected `lsof` field in `data.raw_fields`, including unknown `T*` keys.
 - **Malformed records:** if a process or socket file set is present but incomplete, the module still emits it with `parse_error` and `raw_fields`.
-- **Timestamp semantics:** sockets are live state with no per-socket timestamp; `event_time` is collection time.
+- **Timestamp semantics:** sockets are live state, with no timestamp for each socket. `event_time` is the collection time.
 
 ## Field reference
 
@@ -61,13 +63,13 @@ Kangal does not include optional fields when their source or conversion conditio
 
 **Source:** Module clock
 
-Collection start time, not socket creation time.
+Collection start time. It is not the socket creation time.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-Socket and malformed process path: `collection_time (live system state)`; error: `collection_time (source error)`; status: `collection_time (status record)`.
+Socket and malformed process path records: `collection_time (live system state)`. Error records: `collection_time (source error)`. Status record: `collection_time (status record)`.
 
 ### `data.record_kind`
 
@@ -79,31 +81,31 @@ socket, malformed_process_path, collection_error, or collection_status.
 
 **Source:** Derived
 
-`lsof` on socket and error records; the command string on malformed process path and status records.
+`lsof` on socket and error records. The command string on malformed process path and status records.
 
 ### `data.process_id`
 
 **Source:** `lsof` field `p`
 
-Parsed PID; Kangal does not include this field on conversion failure.
+Parsed PID. Kangal does not include this field when the conversion fails.
 
 ### `data.process_id_raw`
 
 **Source:** `lsof` field `p`
 
-Original PID text when supplied.
+Original PID text, when present.
 
 ### `data.process_uid`
 
 **Source:** `lsof` field `u`
 
-Parsed UID; Kangal does not include this field on conversion failure.
+Parsed UID. Kangal does not include this field when the conversion fails.
 
 ### `data.process_uid_raw`
 
 **Source:** `lsof` field `u`
 
-Original UID text when supplied.
+Original UID text, when present.
 
 ### `data.process_name`
 
@@ -151,7 +153,7 @@ Original endpoint string.
 
 **Source:** `lsof` — txt n
 
-First text mapping; not proof of a verified executable.
+First text mapping. It does not prove a verified executable.
 
 ### `data.process_executable_path_source`
 
@@ -209,13 +211,13 @@ Parsed address, when non-empty.
 
 **Source:** `lsof` field `n`
 
-Parsed integer port; Kangal does not include this field for a wildcard or failed conversion.
+Parsed integer port. Kangal does not include this field for a wildcard or a failed conversion.
 
 ### `data.remote_port`
 
 **Source:** `lsof` field `n`
 
-Parsed integer port; Kangal does not include this field for a wildcard or failed conversion.
+Parsed integer port. Kangal does not include this field for a wildcard or a failed conversion.
 
 ### `data.local_port_raw`
 
@@ -245,7 +247,7 @@ Unparsed endpoint side after whitespace removal.
 
 **Source:** Derived from n
 
-Whether the endpoint has an arrow; requires a parsed local side.
+Whether the endpoint has an arrow. Requires a parsed local side.
 
 ### `data.open_port`
 
@@ -263,7 +265,7 @@ Original port text with open_port.
 
 **Source:** Derived
 
-True only for tcp_listen with a numeric local port; otherwise Kangal does not include this field.
+True only for `tcp_listen` with a numeric local port. Otherwise, Kangal does not include this field.
 
 ### `data.local_port_role`
 
@@ -275,7 +277,7 @@ Included only with a numeric local port. The values are `listening`, `bound`, `c
 
 **Source:** `lsof` — TST
 
-TCP state when ST has one non-empty string value.
+TCP state, when ST has one non-empty string value.
 
 ### `data.read_queue_bytes`
 
@@ -315,13 +317,13 @@ Contains process and file objects.
 
 **Source:** `lsof` — field identifiers
 
-Dynamic identifier keys; values are strings or arrays of strings for repeated fields.
+Dynamic identifier keys. Values are strings, or arrays of strings for repeated fields.
 
 ### `data.raw_fields.file`
 
 **Source:** `lsof` — field identifiers
 
-Dynamic identifier keys; values are strings or arrays of strings for repeated fields.
+Dynamic identifier keys. Values are strings, or arrays of strings for repeated fields.
 
 ### `data.parse_error`
 

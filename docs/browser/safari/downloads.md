@@ -14,7 +14,7 @@ Safari download records can help find download artifacts. They do not prove that
 
 ### What Kangal collects
 
-Kangal reads entries from `Downloads.plist`.[^parser] Some source shapes and read failures produce file metadata only.
+Kangal reads entries from `Downloads.plist`.[^parser] For some source shapes and read failures, Kangal emits file metadata only.
 
 ## Artifacts used
 
@@ -37,9 +37,9 @@ One record for each artifact path that is a symbolic link: `~/Library/Safari/Dow
 - `record_kind`: `excluded_entry`.
 - `path`: the path of the link.
 - `reason`: `symlink not followed`.
-- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target. When Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
 
-The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
+The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`. It counts in `symlinks_excluded`.
 
 A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
 
@@ -47,7 +47,7 @@ A path that macOS protects also gets an `excluded_entry` record. Kangal uses the
 
 `data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
 
-`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+`data.uf_datavault` is `true` or `false`. When Kangal could not read the file flags, it is `null`, and `data.uf_datavault_error` gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
 
 Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags.
 
@@ -78,19 +78,30 @@ A root that is not an array or a dictionary, and a container key whose value is 
 
 ## Data formatting
 
-Top-level arrays produce one record per item. For dictionaries, Kangal checks `DownloadHistory`, `History`, then `Root`. The first present key stops the search. An array produces one record per item. A dictionary without these keys produces one flattened aggregate record. When the value of the first present key is not an array, Kangal also produces one flattened aggregate record and an `unsupported_schema` issue.
+For a top-level array, Kangal emits one record for each item. For a dictionary, Kangal checks `DownloadHistory`, `History`, then `Root`. The first present key stops the search. When the value of that key is an array, Kangal emits one record for each item. When the value is not an array, Kangal emits one flattened aggregate record and an `unsupported_schema` issue. A dictionary without these keys gives one flattened aggregate record.
 
-An open or read failure after a successful `Stat` produces a `collection_error` record and a file metadata record. A decode failure produces a file metadata record that keeps the file bytes. An unsupported scalar root produces file metadata and an `unsupported_schema` issue. A failed `Stat` produces a `collection_error` record, except for an absent file. Empty output with `partial: false` does not prove that no downloads exist.
+Failures give these records:
 
-Kangal does not follow a symbolic link at `Downloads.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. It is not an absent file, and it does not set `partial`. Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded: it gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
+- An open or read failure after a successful `Stat`: a `collection_error` record and a file metadata record.
+- A decode failure: a file metadata record that keeps the file bytes.
+- An unsupported scalar root: file metadata and an `unsupported_schema` issue.
+- A failed `Stat`: a `collection_error` record, except for an absent file.
 
-Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
+Empty output with `partial: false` does not prove that no downloads exist.
+
+Kangal does not follow a symbolic link at `Downloads.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. Kangal does not count the link as an absent file, and the link does not set `partial`.
+
+Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`.
+
+A symbolic link can change after the `Lstat`, before Kangal reads its target. Kangal does not exclude such a link. It gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
+
+Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings. Byte arrays become base64 strings.
 
 Other leaves keep their JSON type: string, number, boolean or null. Empty containers have no leaf keys. Source keys can replace `plist_index` or `container`, including their types.
 
 Dots in source keys can collide with generated paths. These fields do not guarantee a unique source location.
 
-Finished plist dates take priority over added dates. An error-key suffix plus a finished date selects `download interrupted time`. The error code need not be nonzero. Without that key, the finished date selects `download finished time`. An added date selects `download added time`. These labels do not prove completion or cancellation.
+Finished plist dates take priority over added dates. An error-key suffix and a finished date select `download interrupted time`. The error code can be zero. Without that key, the finished date selects `download finished time`. An added date selects `download added time`. These labels do not prove completion or cancellation.
 
 The parser tests date-key substrings in this order: `dateadded`, `start`, `added`, `lastupdated`, `timestamp`, `time`, `date`. It selects a plist date from the first matching group. Selection within a group is unspecified because Go map order is unspecified. If no key matches, it selects any plist date before the fallback.
 
@@ -114,7 +125,7 @@ Kangal module name and `browser` category.
 
 **Source:** Kangal record construction
 
-Collection identifier; empty before collection assigns it.
+Collection identifier. Empty before collection assigns it.
 
 ### `hostname`
 
@@ -178,31 +189,31 @@ These names occur in the existing page. The meanings below need verification aga
 
 **Source:** Kangal record construction
 
-Zero-based source array index; missing from aggregate records.
+Zero-based source array index. Missing from aggregate records.
 
 ### `data.container`
 
 **Source:** Kangal record construction
 
-Source array key; missing from top-level arrays and aggregate records.
+Source array key. Missing from top-level arrays and aggregate records.
 
 ### `data.<dot path>`
 
 **Source:** Kangal record construction
 
-Any plist leaf; see Data formatting. No source leaf has a fixed type enforced by Kangal.
+Any plist leaf. See Data formatting. Kangal does not enforce a fixed type on any source leaf.
 
 ### `data.path`
 
 **Source:** Kangal record construction
 
-Artifact path; metadata-only records.
+Artifact path. On metadata-only records.
 
 ### `data.file`
 
 **Source:** `lstat` of the plist
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of `Downloads.plist`, from the `lstat` that Kangal runs before the read; metadata-only records. Its `modified_time` is the `event_time`.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of `Downloads.plist`, from the `lstat` that Kangal runs before the read. On metadata-only records. Its `modified_time` is the `event_time`.
 
 ### `data.plist_base64`
 
@@ -226,101 +237,101 @@ The number of file bytes that Kangal read. It is on the same records as `plist_b
 
 **Source:** Plist decoder
 
-The decode error text. It is on the metadata record after a decode failure only.
+The decode error text. It is only on the metadata record after a decode failure.
 
 ### `data.DownloadEntryURL`
 
 **Source:** Kangal record construction
 
-Request URL from the same-named plist leaf. Source types are not enforced.
+Request URL from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryPath`
 
 **Source:** Kangal record construction
 
-Download path from the same-named plist leaf. Source types are not enforced.
+Download path from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryIdentifier`
 
 **Source:** Kangal record construction
 
-Download identifier from the same-named plist leaf. Source types are not enforced.
+Download identifier from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryDateAddedKey`
 
 **Source:** Kangal record construction
 
-Added date from the same-named plist leaf. Source types are not enforced.
+Added date from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryDateFinishedKey`
 
 **Source:** Kangal record construction
 
-Finished date from the same-named plist leaf. Source types are not enforced.
+Finished date from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryProgressBytesSoFar`
 
 **Source:** Kangal record construction
 
-Transferred byte count from the same-named plist leaf. Source types are not enforced.
+Transferred byte count from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryProgressTotalToLoad`
 
 **Source:** Kangal record construction
 
-Expected byte count from the same-named plist leaf. Source types are not enforced.
+Expected byte count from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryRemoveWhenDoneKey`
 
 **Source:** Kangal record construction
 
-List-removal flag from the same-named plist leaf. Source types are not enforced.
+List-removal flag from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryProfileUUIDStringKey`
 
 **Source:** Kangal record construction
 
-Profile identifier from the same-named plist leaf. Source types are not enforced.
+Profile identifier from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntrySandboxIdentifier`
 
 **Source:** Kangal record construction
 
-Sandbox identifier from the same-named plist leaf. Source types are not enforced.
+Sandbox identifier from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryShouldUseRequestURLAsOriginURLIfNecessaryKey`
 
 **Source:** Kangal record construction
 
-Origin-URL flag from the same-named plist leaf. Source types are not enforced.
+Origin-URL flag from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryBookmarkBlob`
 
 **Source:** Kangal record construction
 
-Bookmark bytes from the same-named plist leaf. Source types are not enforced.
+Bookmark bytes from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryErrorDomainDictionaryKey`
 
 **Source:** Kangal record construction
 
-Error domain from the same-named plist leaf. Source types are not enforced.
+Error domain from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryErrorCodeDictionaryKey`
 
 **Source:** Kangal record construction
 
-Error code from the same-named plist leaf. Source types are not enforced.
+Error code from the same-named plist leaf. Kangal does not enforce source types.
 
 ### `data.DownloadEntryWK2ResumeInformation`
 
 **Source:** Kangal record construction
 
-Resume bytes from the same-named plist leaf. Source types are not enforced.
+Resume bytes from the same-named plist leaf. Kangal does not enforce source types.
 
 ## Example output
 
-**Example provenance:** Existing examples for illustration. No live or fixture provenance is available. These examples are not collection results. Real examples from collection are not available.
+**Example provenance:** Existing examples for illustration. No live or fixture provenance is available. These examples are not collection results.
 
 Bookmark and resume fields contain synthetic bytes, not macOS bookmark or resume data.
 

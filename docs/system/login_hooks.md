@@ -10,7 +10,7 @@
 
 ### Evidence context
 
-Login and logout hooks, managed scripts and profile payloads can configure login automation.[^1][^3] Their source files do not prove execution. Classic hooks use the root preference domain.
+Login and logout hooks, managed scripts and profile payloads can configure login automation.[^1][^3] A configured hook or script does not prove that it ran. Classic hooks use the root preference domain.
 
 ### What Kangal collects
 
@@ -18,13 +18,13 @@ Kangal reads preference plists, managed script payloads and configuration-profil
 
 User homes come from [shared home discovery](../output/coverage.md#home-discovery). Kangal continues with available homes when a discovery source fails.
 
-Kangal can read absolute hook targets through safe, no-follow reads. It never executes scripts. Output can contain credentials and script content.
+When a hook value is an absolute path, Kangal reads the target file with a safe, no-follow read. Kangal never runs scripts. Output can contain credentials and script content.
 
 ## Record kinds
 
 ### `file`
 
-One existing preference or managed plist, including read/decode failures. An absent path has no record and increases `paths_excluded`.
+One existing preference or managed plist, also when Kangal cannot read or decode it. An absent path has no record and increases `paths_excluded`.
 
 When `Lstat` fails for a different reason, Kangal emits a placeholder `file` record and increases `path_errors`. Its `data` has `source_type`, `record_kind`, `scope`, `source_path`, `stat_error` and `evidence_partial`. It also has `shortname` when the home has an account name. It has no `file` map, and its `event_time` is the collection time.
 
@@ -42,7 +42,7 @@ One selected `com.apple.loginwindow` or `com.apple.mcxloginscripts` payload from
 
 ### `profiles_output`
 
-One record per run with the `profiles` command result: `profiles_command_attempted`, `profiles_command_invocation`, `profiles_command_error`, `profiles_command_stderr`, `profiles_output_raw` and `profiles_output_plist_error`. Kangal writes it after the preference and payload records. An error or a cancellation before that point stops the record.
+One record per run with the `profiles` command result: `profiles_command_attempted`, `profiles_command_invocation`, `profiles_command_error`, `profiles_command_stderr`, `profiles_output_raw` and `profiles_output_plist_error`. Kangal writes it after the preference and payload records. If an error or a cancellation occurs before that point, Kangal does not write the record.
 
 ### `collection_error`
 
@@ -52,15 +52,19 @@ A failed `profiles` command that printed plist output is not a failed source. Ka
 
 ### `excluded_entry`
 
-A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects) after EPERM in these steps:
+Kangal also writes an `excluded_entry` record for a path that macOS protects. After EPERM in these steps, Kangal applies the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects):
 
 - The no-follow `lstat` of a home in home discovery. `data.path` is the home, and `data.read_error` is `lstat: <error>`.
 - The `lstat` of the `com.apple.loginwindow.plist` file in the `Library/Preferences` directory of a home. `data.path` is the plist, and `data.read_error` is `lstat: <error>`. Kangal writes no placeholder `file` record for it.
 - The open of that plist. `data.path` is the plist, and `data.read_error` is `read: <error>`. The record also has `data.file`, the file object of the plist `lstat`. Kangal writes no `file` record for it. When Kangal cannot read the file flags of the path and the home has the `UF_DATAVAULT` flag, `data.path` is the home.
 
-A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. When Kangal runs as root with Full Disk Access, a path with no flag is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
-The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue. In all other cases, EPERM stays a failure and sets `partial`. When Kangal could not read the file flags, the failure record then has `data.uf_datavault_error`.
+The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the home, when the directory service gives one.
+
+A protected path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue.
+
+In all other cases, EPERM stays a failure and sets `partial`. When Kangal could not read the file flags, the failure record then has `data.uf_datavault_error`.
 
 ### `collection_status`
 
@@ -92,24 +96,24 @@ This module adds:
 - **File metadata** (`data.file`, `data.target_file`): each is a [file metadata object](../output/record-schema.md#file-metadata-object).
 - **Binary blobs:** `plist_raw`, `filedata` and `target_content` keep all bytes as base64, with the size and the SHA-1 of all bytes.
   The `profiles` stdout and stderr on the `profiles_output` record are complete.
-- **Managed / profile script `filedata`**: in `extracted` or `payload`, embedded as `{ "filedata_base64", "filedata_size", "filedata_sha1" }` rather than raw bytes on the record.
+- **Managed / profile script `filedata`**: in `extracted` or `payload`, Kangal embeds it as `{ "filedata_base64", "filedata_size", "filedata_sha1" }` in place of raw bytes on the record.
 - **Plist decode:** Kangal reads the whole preference plist. A decode failure keeps all of the bytes in `plist_raw_base64`.
   Successful reads include `data.plist`, with other top-level source keys unchanged. Dictionary entries in `loginscripts` and `logoutscripts` keep selected keys only.
   See the source-container rules below.
 
-Apple’s archived documentation and [LoginWindowScripts](https://developer.apple.com/documentation/devicemanagement/loginwindowscripts) place **effective** classic hooks in the **root** preference domain (`/var/root/Library/Preferences/com.apple.loginwindow.plist`, often reached via `/private/var/root/...`). `sudo defaults write com.apple.loginwindow LoginHook …` updates that domain. MITRE T1037.002[^4][^5][^6] also cites **`/Library/Preferences/com.apple.loginwindow.plist`**. The collector reads root, system-global, per-user and managed paths. Per-user `~/Library/Preferences/...` plists do **not** control hook execution. They can keep old values that are useful for a timeline.
+Apple’s archived documentation and [LoginWindowScripts](https://developer.apple.com/documentation/devicemanagement/loginwindowscripts) place effective classic hooks in the root preference domain (`/var/root/Library/Preferences/com.apple.loginwindow.plist`, often reached through `/private/var/root/...`). `sudo defaults write com.apple.loginwindow LoginHook …` updates that domain. MITRE T1037.002[^4][^5][^6] also cites `/Library/Preferences/com.apple.loginwindow.plist`.
 
-Login hooks are **deprecated** (Apple TN2228[^11]; MITRE notes LaunchAgents/Daemons as the modern approach). For broader persistence collection, use group **`forensic/persistence`** with [Launch Items](launch_items.md), `cron_jobs`, and `at_jobs`.
+The collector reads root, system-global, per-user and managed paths. Per-user `~/Library/Preferences/...` plists do **not** control hook execution. They can keep old values that are useful for a timeline.
 
-**MDM:** Supported Login Window payload identifiers[^3] are `com.apple.loginwindow`[^7][^8] (login window UI/behavior managed prefs) and `com.apple.mcxloginscripts` (login/logout scripts). MCX script payloads are ignored unless **`EnableMCXLoginScripts`** is true in the root `com.apple.loginwindow.plist` ([^2]). Apple defines **`skipLoginHook`** and **`skipLogoutHook`** at payload level, outside individual script dictionaries.[^12]
-A true payload flag prevents execution of the related login or logout scripts.
-Kangal can also copy identically named script-item keys. Their execution meaning is not known.
+Login hooks are deprecated (Apple TN2228[^11]; MITRE notes LaunchAgents/Daemons as the modern approach). For broader persistence collection, use the `forensic/persistence` group with [Launch Items](launch_items.md), `cron_jobs`, and `at_jobs`.
 
+**MDM:** Supported Login Window payload identifiers[^3] are `com.apple.loginwindow`[^7][^8] (login window UI/behavior managed prefs) and `com.apple.mcxloginscripts` (login/logout scripts). macOS ignores MCX script payloads unless `EnableMCXLoginScripts` is true in the root `com.apple.loginwindow.plist` ([^2]). Apple defines `skipLoginHook` and `skipLogoutHook` at payload level, outside individual script dictionaries.[^12]
+When a payload flag is true, macOS does not run the related login or logout scripts.
+Kangal also copies script-item keys with the same names, when they exist. Their effect on execution is not known.
 
-
-- **Disk vs. cfprefsd:** This module reads on-disk plist layers (root, system-global, managed, per-user). These are the persisted artifacts, and they are authoritative on disk images. The merged value from `cfprefsd` can differ for a short time after a `defaults write`. For forensic collection after the event, this delay is not important. To compare with the live merged state, use `sudo defaults read com.apple.loginwindow`. This command causes `cfprefsd` to load and cache the domain, which is a small footprint.
-- **ByHost loginwindow plist (`TALAppsToRelaunchAtLogin`):** This module does **not** collect `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist`, which holds the per-user "reopen windows at login" array (MITRE [T1547.007](https://attack.mitre.org/techniques/T1547/007/)). That technique is distinct from classic LoginHook/LogoutHook execution. Use the [`tal_apps_relaunch`](tal_apps_relaunch.md) module to collect those ByHost plists.
-- **`profiles` scope:** Device-level configuration profiles require **root** (or `sudo kangal`). When `euid` is 0, the collector runs `profiles show -type configuration -output stdout-xml -all` per profiles(1)[^10]. Non-root runs query the profiles of the current user only. Kangal does not parse plain-text stdout, which is common when the user is not in the local directory service. Use the `file` records of `/Library/Managed Preferences/` instead. Non-zero exit with valid plist XML stdout still allows payload parsing. The subprocess times out after **5 seconds** (`hooksCmdTimeout`). For profile inventory only, `profiles list -output stdout-xml` is an alternative CLI (this module uses `show` for full payload content).
+- **Disk vs. cfprefsd:** This module reads on-disk plist layers (root, system-global, managed, per-user). These are the persisted artifacts, and they are authoritative on disk images. The merged value from `cfprefsd` can differ for a short time after a `defaults write`. For forensic collection after the event, this delay is not important. To compare with the live merged state, use `sudo defaults read com.apple.loginwindow`. This command makes `cfprefsd` load and cache the domain. This change to the live system is small.
+- **ByHost loginwindow plist (`TALAppsToRelaunchAtLogin`):** This module does not collect `~/Library/Preferences/ByHost/com.apple.loginwindow.<UUID>.plist`, which holds the per-user "reopen windows at login" array (MITRE [T1547.007](https://attack.mitre.org/techniques/T1547/007/)). That technique is distinct from classic LoginHook/LogoutHook execution. Use the [`tal_apps_relaunch`](tal_apps_relaunch.md) module to collect those ByHost plists.
+- **`profiles` scope:** Device-level configuration profiles require root (or `sudo kangal`). When `euid` is 0, the collector runs `profiles show -type configuration -output stdout-xml -all` per profiles(1)[^10]. Non-root runs query the profiles of the current user only. Kangal does not parse plain-text stdout, which is common when the user is not in the local directory service. Use the `file` records of `/Library/Managed Preferences/` instead. When `profiles` exits non-zero but writes valid plist XML to stdout, Kangal still parses the payloads. The subprocess times out after 5 seconds (`hooksCmdTimeout`). For a profile inventory only, `profiles list -output stdout-xml` is an alternative command. This module uses `show` to get the full payload content.
 - **Counter semantics:** `files_count` counts deduplicated paths that exist on disk. `files_parsed_count` counts successful plist decodes.
 
 ## Field reference
@@ -118,7 +122,7 @@ Kangal can also copy identically named script-item keys. Their execution meaning
 
 **Source:** Derived — preference plist file timestamps, or collection time for other records
 
-For **file**, **hook**, and **managed_script** records: file birth time when available, otherwise modification time (RFC3339Nano UTC). A placeholder `file` record has the collection timestamp. For **profiles_output**, **collection_error**, **collection_status** and **profile_payload** records: collection timestamp.
+For `file`, `hook` and `managed_script` records: the file birth time when available, otherwise the modification time (RFC3339Nano UTC). A placeholder `file` record has the collection timestamp. For `profiles_output`, `collection_error`, `collection_status` and `profile_payload` records: the collection timestamp.
 
 ### `event_time_desc`
 
@@ -144,7 +148,7 @@ Zero hook records alone does not prove there are no hooks. Check the status `par
 
 **hook conditions**
 
-This is stored configuration, not proof of execution.
+A hook record shows stored configuration. It does not prove execution.
 
 **managed_script conditions**
 
@@ -187,13 +191,17 @@ The path `/Users` or `/usr/bin/profiles`. Included on `collection_error` records
 
 **Source:** Directory service, or file ownership for a file outside a home
 
-For **file**, **hook**, and **managed_script** records from a per-user path: the directory-service account name of the home. It is empty for a home that only the file system gives.
+For `file`, `hook` and `managed_script` records from a per-user path: the directory-service account name of the home. It is empty for a home that only the file system gives.
 
 One exception is the home of the user that runs Kangal. That home keeps the account name from the
 account database (`user.Current`), also when `dscl` failed or Kangal cannot list `/Users`. When the
 `/Users` listing gives the same home without a name, the named fallback entry gives the name.
 
-For a `root_user` path: the account name that home discovery gives the `/var/root` home, or empty when discovery gives no name. If discovery did not find `/var/root`, Kangal uses the file owner. For a `system_global` or `managed_global` path: the file owner (`data.file.owner_user`). A placeholder `file` record has no file owner, so its `username` is empty for these paths. For an **excluded_entry** record: the account of the home, when the directory service gives one. For **profiles_output**, **collection_error**, **collection_status** and **profile_payload** records: empty string (collection is host-wide, not tied to a single preference file owner).
+For a `root_user` path: the account name that home discovery gives the `/var/root` home, or empty when discovery gives no name. If discovery did not find `/var/root`, Kangal uses the file owner.
+
+For a `system_global` or `managed_global` path: the file owner (`data.file.owner_user`). A placeholder `file` record has no file owner, so its `username` is empty for these paths.
+
+For an `excluded_entry` record: the account of the home, when the directory service gives one. For `profiles_output`, `collection_error`, `collection_status` and `profile_payload` records: an empty string. These records cover the full host and have no single preference file owner.
 
 ---
 
@@ -207,13 +215,13 @@ Included on every `profiles_output` record. True when Kangal invoked the `profil
 
 **Source:** Derived
 
-Command line, e.g. `/usr/bin/profiles show -type configuration -output stdout-xml` (non-root) or the same with **`-all`** when kangal runs as root.
+The command line, for example `/usr/bin/profiles show -type configuration -output stdout-xml` (non-root). When Kangal runs as root, the command line also has `-all`.
 
 ### `data.profiles_command_error`
 
 **Source:** Derived
 
-Error string when `profiles` exits non-zero (stdout may still be present). The status `source_errors["profiles"]` has the same text after `run: `.
+The error text when `profiles` exits non-zero. Stdout can still be present. The status `source_errors["profiles"]` has the same text after `run: `.
 
 ### `data.profiles_command_stderr`, `data.profiles_command_stderr_base64`
 
@@ -225,7 +233,7 @@ All of the `profiles` stderr. `profiles_command_stderr` holds valid UTF-8 text, 
 
 **Source:** Derived
 
-All of the XML or text stdout, on the **`profiles_output` record only** (not duplicated on payload records). `profiles_output_raw` holds valid UTF-8 text, with leading and trailing white space removed. `profiles_output_raw_base64` holds the exact bytes in base64 when they are not valid UTF-8.
+All of the XML or text stdout, on the `profiles_output` record only. Payload records do not repeat it. `profiles_output_raw` holds valid UTF-8 text, with leading and trailing white space removed. `profiles_output_raw_base64` holds the exact bytes in base64 when they are not valid UTF-8.
 
 ### `data.profiles_output_plist_error`
 
@@ -281,7 +289,11 @@ A map from a JSON Pointer in `plist` (for example `/loginscripts/0/Weight`) to t
 
 **Source:** Plist — selected keys
 
-Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal changes `filedata` to its size, SHA-1 and base64, not raw bytes. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text. **`MCXScriptTrust`** is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
+Kangal copies these source keys when they exist: `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, `logoutscripts`. In script arrays, Kangal replaces the raw `filedata` bytes with their size, SHA-1 and base64.
+
+Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
+
+`MCXScriptTrust` is a trust or policy flag for MCX script execution. Its meaning can change between macOS versions, so treat it as an observation only.
 
 Populated from the selected payload keys when they exist.
 
@@ -295,7 +307,7 @@ Decode error message when `plist` is absent. Mutually exclusive with `read_error
 
 **Source:** Plist file bytes
 
-Decode-failure evidence for non-empty input bytes. Kangal includes this field on parse failure with a non-empty read. It holds all of the bytes. `plist_raw_size` and `plist_raw_sha1` describe the same bytes. When the read fails after some bytes, it holds those bytes, with `read_error`.
+Decode-failure evidence. Kangal includes this field when a non-empty read does not decode. It holds all of the bytes. `plist_raw_size` and `plist_raw_sha1` describe the same bytes. When the read fails after some bytes, it holds those bytes, with `read_error`.
 
 ### `data.plist_raw_prefix_sha1`, `data.plist_raw_original_length`, `data.plist_raw_truncated`
 
@@ -307,9 +319,9 @@ Included only when the read fails after some bytes. `plist_raw_base64` holds the
 
 **Source:** Derived
 
-e.g. symlink or open/stat mismatch signals during read.
+Signals from the read, for example a symlink or an open/stat mismatch.
 
-Includes `symbolic_link` when the hook target is a symlink, and Kangal does not read its content. Includes `opened_file_*` values when `lstat` and the `fstat` after open do not agree. The values compare device, inode, uid, gid and size.
+Includes `symbolic_link` when the hook target is a symlink. Kangal then does not read its content. Includes `opened_file_*` values when `lstat` and the `fstat` after open do not agree. The values compare device, inode, uid, gid and size.
 
 ---
 
@@ -343,7 +355,7 @@ Included on every `hook` record. `LoginHook` or `LogoutHook`: the source key for
 
 **Source:** Plist — hook path string
 
-Included on every `hook` record. Path or command stored in preferences (not executed).
+Included on every `hook` record. The path or command stored in preferences. Kangal does not run it.
 
 ### `data.hook_path_is_absolute`
 
@@ -373,7 +385,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Hook target file
 
-All bytes of a readable regular file; uses `O_NOFOLLOW`. When the read fails after some bytes, it holds those bytes, with `target_read_error`.
+All bytes of a readable regular file. Kangal opens it with `O_NOFOLLOW`. When the read fails after some bytes, it holds those bytes, with `target_read_error`.
 
 ### `data.target_content_prefix_sha1`, `data.target_content_original_length`, `data.target_content_truncated`
 
@@ -421,19 +433,19 @@ Zero-based index in the scripts array. Kangal does not include this field when t
 
 **Source:** Plist — payload metadata
 
-Kangal copies these fields when they exist in the script dictionary.
+Kangal copies this field when it exists in the script dictionary.
 
 ### `data.PayloadUUID`
 
 **Source:** Plist — payload metadata
 
-Kangal copies these fields when they exist in the script dictionary.
+Kangal copies this field when it exists in the script dictionary.
 
 ### `data.PayloadDisplayName`
 
 **Source:** Plist — payload metadata
 
-Kangal copies these fields when they exist in the script dictionary.
+Kangal copies this field when it exists in the script dictionary.
 
 ### `data.PayloadType`
 
@@ -453,13 +465,13 @@ Source filename for this managed script.
 
 **Source:** Plist — observed script-item keys
 
-Kangal copies these source values when their keys exist. Their execution meaning is not known. Apple defines these flags at payload level, outside script dictionaries.[^12]
+Kangal copies this source value when the key exists. Its effect on execution is not known. Apple defines these flags at payload level, outside script dictionaries.[^12]
 
 ### `data.skipLogoutHook`
 
 **Source:** Plist — observed script-item keys
 
-Kangal copies these source values when their keys exist. Their execution meaning is not known. Apple defines these flags at payload level, outside script dictionaries.[^12]
+Kangal copies this source value when the key exists. Its effect on execution is not known. Apple defines these flags at payload level, outside script dictionaries.[^12]
 
 ### `data.filedata_base64`
 
@@ -489,13 +501,15 @@ Unexpected type for `filedata` in the plist.
 
 **Source:** Plist — script item
 
-Every key of the script item that the record does not promote, with its value. The promoted keys are `filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, `PayloadType` and the `filedata_*` fields. A non-byte `filedata` value is here too. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text. Absent when the item has no other key.
+Every key of the script item that the record does not promote, with its value. The promoted keys are `filename`, `skipLoginHook`, `skipLogoutHook`, `PayloadIdentifier`, `PayloadUUID`, `PayloadDisplayName`, `PayloadType` and the `filedata_*` fields. A non-byte `filedata` value is here too.
+
+Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text. Absent when the item has no other key.
 
 ### `data.malformed`
 
 **Source:** Derived
 
-`true` when the scripts array or item could not be parsed as expected dictionaries.
+`true` when Kangal could not parse the scripts array or item as the expected dictionaries.
 
 ### `data.scripts_parse_error`
 
@@ -507,13 +521,13 @@ Parse error detail for malformed records.
 
 **Source:** Plist — cross-reference
 
-Value of `EnableMCXLoginScripts` from a related `com.apple.loginwindow.plist` seen during the same run (observation only, not an active/inactive verdict).
+Value of `EnableMCXLoginScripts` from a related `com.apple.loginwindow.plist` seen during the same run. This value is an observation only. It does not show if the scripts are active.
 
 ### `data.EnableMCXLoginScripts_source_path`
 
 **Source:** Filesystem
 
-Which loginwindow plist supplied the observed value.
+The loginwindow plist that supplied the observed value.
 
 ---
 
@@ -521,7 +535,7 @@ Which loginwindow plist supplied the observed value.
 
 **Source:** Profile payload — copy of selected keys
 
-Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Full `profiles` stdout remains on the `profiles_output` record only. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
+Included on every `profile_payload` record. Subset of payload keys (`LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, script arrays with sanitized `filedata`, etc.). Only the `profiles_output` record has the full `profiles` stdout. Values that JSON cannot carry become text. Bytes become base64. A NaN or infinite real becomes its text, for example `NaN`. A date outside the years 0–9999 becomes its RFC 3339 text.
 
 `data.extracted` copies only `LoginHook`, `LogoutHook`, `EnableMCXLoginScripts`, `MCXScriptTrust`, `skipLoginHook`, `skipLogoutHook`, `loginscripts`, and `logoutscripts`.
 Values can be string, number, boolean, null, array, or object. Kangal includes these keys only when they exist in the source.
@@ -649,14 +663,12 @@ Optional error and source-value fields occur only under their stated conditions.
 
 ## Retention period
 
-LoginHook/LogoutHook preferences and managed MCX script plists persist until removed by an administrator, MDM, or user action. Configuration profiles remain until revoked. The collector does not infer expiry; use file timestamps and profile identifiers for timeline analysis.
+LoginHook/LogoutHook preferences and managed MCX script plists stay until an administrator, MDM, or a user action removes them. Configuration profiles stay until someone revokes them. The collector does not infer expiry. Use file timestamps and profile identifiers for timeline analysis.
 
 ## Example output
 
-The file and hook excerpts have no live or fixture provenance record. The `profiles_output` and status excerpts come from one live run. All excerpts omit `collection_id`.
+The `profiles_output` and status excerpts come from one live run. The file and hook excerpts are not from that run, and they have no live or fixture provenance record. All excerpts omit `collection_id`.
 The hook excerpt also omits the required target result: `target_file`, `target_read_error`, or both.
-The file and hook excerpts are not from that run.
-
 
 **File excerpt:** a captured plist with no classic hooks.
 

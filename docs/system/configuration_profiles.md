@@ -2,7 +2,7 @@
 
 **Category**: System<br>
 **Evidence type**: `profiles show -all -output stdout-xml` CLI output (XML plist)<br>
-**Default paths**: N/A — data is read from the `profiles` CLI, not directly from disk<br>
+**Default paths**: N/A. Kangal reads the data from the `profiles` CLI, not directly from disk<br>
 **Source code**: `internal/modules/system/configuration_profiles.go`<br>
 **Last updated**: 2026-11-27
 
@@ -10,7 +10,7 @@
 
 ### Evidence context
 
-Configuration profiles contain device or user policies, including security and persistence settings.[^1][^2] Profile data can help explain managed changes, but does not identify who used a configured capability.
+Configuration profiles contain device or user policies, including security and persistence settings.[^1][^2] Profile data can help explain managed changes. It does not identify who used a configured capability.
 
 ### What Kangal collects
 
@@ -28,7 +28,7 @@ The command failed and printed no output that decodes. The record has the standa
 
 ### `unparsed_output`
 
-The command output does not decode as a plist. The record keeps all the output: in `raw_output` when it is valid UTF-8, else in `raw_output_base64`. It also has `raw_output_bytes`, `raw_output_sha1` and `decode_error`. When the command succeeded, this record does not set `partial`; when the command failed, the record comes after a `collection_error` record.
+The command output does not decode as a plist. The record keeps all the output. When the output is valid UTF-8, it is in `raw_output`. Otherwise, it is in `raw_output_base64`. The record also has `raw_output_bytes`, `raw_output_sha1` and `decode_error`. When the command succeeded, this record does not set `partial`. When the command failed, the record comes after a `collection_error` record.
 
 ### `collection_status`
 
@@ -50,22 +50,22 @@ A source scope value is not an array. The record keeps the value in `raw_value`,
 
 ### `malformed_profile_entry`
 
-A source array member is not a profile dictionary. Its index identifies the entry, and the record keeps the value in `raw_value`, so it does not set `partial`.
+A source array member is not a profile dictionary. Its index identifies the entry. The record keeps the value in `raw_value`, so it does not set `partial`.
 
 ## Data formatting
 
-- **Plist:** decoded with `howett.net/plist` from the XML output of `profiles show -all -output stdout-xml`. Profile string fields use source strings, or empty strings when missing or of another type. See the derived fields below.
-- **Timestamps:** macOS emits `ProfileInstallDate` as a string in the format `"2006-01-02 15:04:05 -0700"` where the offset reflects the host's local timezone (not RFC3339). The collector parses this format first, with RFC3339 as a fallback, and normalises to UTC. The result is used directly as `event_time`.
-- **Payloads:** `payload_items` keeps each payload dictionary. Kangal changes nine standard envelope keys to snake_case.
+- Plist: Kangal decodes the XML output of `profiles show -all -output stdout-xml` with `howett.net/plist`. Profile string fields use source strings. When a source string is missing or of another type, the field is an empty string. See the derived fields below.
+- Timestamps: macOS emits `ProfileInstallDate` as a string in the format `"2006-01-02 15:04:05 -0700"`. The offset is the local timezone of the host. The format is not RFC3339. The collector parses this format first, with RFC3339 as a fallback, and normalises the value to UTC. Kangal uses the result directly as `event_time`.
+- Payloads: `payload_items` keeps each payload dictionary. Kangal changes nine standard envelope keys to snake_case.
   Other envelope keys and keys below `payload_content` keep their source names. Each type occurs only once in `payload_types`.
 
 Forensic considerations:
 
-- The source artifact is the `profiles` CLI output, not files on disk. macOS does not document a stable location for profile storage files. The `profiles` tool is the supported interface, and its output is the authoritative source.
-- `ProfileInstallDate` is used as `event_time` when present and parseable. Where this field is missing or unparseable, the record uses collection time as `event_time` and sets `install_date_known: false`.
-- `payload_items` contains the full payload dictionaries from `ProfileItems`, including nested `PayloadContent`. Any plist `<data>` value is base64-encoded recursively, and a NaN or infinite real or a date outside the years 0-9999 is kept as text, so the record remains JSON serializable. Kangal keeps all payloads, also large payloads. The output writer splits a large record into chunks with no loss.
-- `notable_payload_types` is a pre-filtered subset of `payload_types` limited to payloads directly relevant to persistence, MDM control, and privilege escalation investigations. It is a convenience field; `payload_types` always contains the complete list of payloads that expose a `PayloadType` string.
-- Per-user profiles (profiles targeting a specific user account) are collected alongside device profiles. The `scope` field distinguishes them: `"device"` for `_computerlevel` profiles, or the username string for user-scoped profiles. The `username` field on the record is set to the username for user-scoped profiles and is empty for device-scoped profiles.
+- The source artifact is the `profiles` CLI output. Kangal does not read files on disk. macOS does not document a stable location for profile storage files. The `profiles` tool is the supported interface, and its output is the authoritative source.
+- When `ProfileInstallDate` is present and parseable, Kangal uses it as `event_time`. When this field is missing or unparseable, the record uses collection time as `event_time` and sets `install_date_known: false`.
+- `payload_items` contains the full payload dictionaries from `ProfileItems`, including nested `PayloadContent`. Kangal base64-encodes each plist `<data>` value recursively. It keeps a NaN or infinite real, or a date outside the years 0-9999, as text. Thus the record stays JSON serialisable. Kangal keeps all payloads, also large payloads. The output writer splits a large record into chunks with no loss.
+- `notable_payload_types` is a pre-filtered subset of `payload_types`. It contains only payloads directly related to persistence, MDM control, and privilege escalation investigations. It is a convenience field. `payload_types` always contains the complete list of payloads that expose a `PayloadType` string.
+- Kangal collects per-user profiles (profiles for a specific user account) together with device profiles. The `scope` field tells them apart: `"device"` for `_computerlevel` profiles, or the username string for user-scoped profiles. For user-scoped profiles, the `username` field on the record is the username. For device-scoped profiles, it is empty.
 
 ## Field reference
 
@@ -73,13 +73,21 @@ Forensic considerations:
 
 **Source:** profiles command output or Kangal derivation
 
-Parsed `ProfileInstallDate`, in UTC RFC3339. Otherwise collection time, including `collection_error`, `unparsed_output`, status, and malformed records.
+Parsed `ProfileInstallDate`, in UTC RFC3339. Otherwise, collection time, including `collection_error`, `unparsed_output`, status, and malformed records.
 
 ### `event_time_desc`
 
 **Source:** profiles command output or Kangal derivation
 
-`profile_install_date` for a known install date. `collection_time (install date unknown)` for an unknown profile date. `collection_error`: `collection_time (source error)`. `unparsed_output`: `collection_time (unparsed profiles output)`. Status: `collection_time (status record)`. Malformed scope: `configuration_profiles malformed scope at collection time`. Malformed entry: `configuration_profiles malformed profile entry at collection time`.
+The value depends on the record:
+
+- Known install date: `profile_install_date`.
+- Unknown profile date: `collection_time (install date unknown)`.
+- `collection_error`: `collection_time (source error)`.
+- `unparsed_output`: `collection_time (unparsed profiles output)`.
+- Status: `collection_time (status record)`.
+- Malformed scope: `configuration_profiles malformed scope at collection time`.
+- Malformed entry: `configuration_profiles malformed profile entry at collection time`.
 
 ### `data.record_kind`
 
@@ -93,11 +101,11 @@ See the status counters.
 
 **collection_status conditions**
 
-Zero `profiles_emitted` alone does not mean no profiles are installed. Check `partial`, `source_errors`, `source_issues`, the `unparsed_output` record and the counters before you interpret the result.
+Zero `profiles_emitted` alone does not mean that no profiles are installed. Check `partial`, `source_errors`, `source_issues`, the `unparsed_output` record and the counters before you interpret the result.
 
 **malformed_scope conditions**
 
-Other scopes can produce records.
+Other scopes can give records.
 
 ### `data.profile_identifier`
 
@@ -151,7 +159,7 @@ Other scopes can produce records.
 
 **Source:** profiles command output or Kangal derivation
 
-Inverse of Boolean `ProfileRemovalDisallowed`. For strings, only `true` gives false. Missing/other types give true. This field does not describe automatic removal.
+Inverse of Boolean `ProfileRemovalDisallowed`. For strings, only `true` gives false. Missing values and other types give true. This field does not describe automatic removal.
 
 ### `data.install_date_known`
 
@@ -181,13 +189,13 @@ Non-duplicate non-empty string `ProfileItems[*].PayloadType` values, in source o
 
 **Source:** profiles command output or Kangal derivation
 
-Normalised dictionaries from `ProfileItems`. Null for missing/wrong-shape `ProfileItems`. An array can give an empty array. Kangal removes this field only on size omission.
+Normalised dictionaries from `ProfileItems`. Null when `ProfileItems` is missing or has the wrong shape. An array can give an empty array. Kangal removes this field only on size omission.
 
 ### `data.notable_payload_types`
 
 **Source:** profiles command output or Kangal derivation
 
-Selected types from `payload_types`. Null when none match. This does not prove the profile is safe.
+Selected types from `payload_types`. Null when none match. This field does not prove that the profile is safe.
 
 | Payload type | Subject |
 |---|---|
@@ -203,7 +211,7 @@ Selected types from `payload_types`. Null when none match. This does not prove t
 
 **Source:** Kangal derivation
 
-`true` on a `configuration_profile` record when a payload entry is not in `payload_items`. This occurs when the `ProfileItems` value is not an array, or when a payload member is not a dictionary. Otherwise Kangal does not include this field.
+`true` on a `configuration_profile` record when a payload entry is not in `payload_items`. This occurs when the `ProfileItems` value is not an array, or when a payload member is not a dictionary. Otherwise, Kangal does not include this field.
 
 ### `data.error`
 
@@ -317,7 +325,7 @@ Payload dictionaries without a non-empty string `PayloadType`. Kangal keeps them
 
 **Source:** profiles command output
 
-Count parsed from the CLI count comment. Kangal does not include this field when unavailable.
+Count parsed from the CLI count comment. Kangal does not include this field when the count is not available.
 When it differs from `profiles_emitted + malformed_entries_emitted`, the status has a `count_mismatch` issue.
 
 ### `data`
@@ -347,8 +355,8 @@ The command string and six counters are always included on a status record.
 `payload_entries_skipped` counts each wrong-shape `ProfileItems` and each non-dictionary payload member. These entries are not in `payload_items`.
 `payload_types_unparsed_count` counts each dictionary without a non-empty string `PayloadType`. Kangal keeps it in `payload_items`, but it does not enter `payload_types`. A missing `ProfileItems` does not increase either counter.
 
-With zero profiles, check `partial`, `source_errors`, `source_issues` and the counters. A command failure means profile data is unavailable. A decode failure keeps the output in an `unparsed_output` record.
-A `_skipped` count above zero means some source data is not in the records, and sets `partial`.
+With zero profiles, check `partial`, `source_errors`, `source_issues` and the counters. A command failure means that profile data is not available. A decode failure keeps the output in an `unparsed_output` record.
+A `_skipped` count above zero means that some source data is not in the records. It sets `partial`.
 
 ### `data.payload_items[].payload_type`
 
@@ -406,8 +414,8 @@ A `_skipped` count above zero means some source data is not in the records, and 
 
 ## Retention period
 
-A profile can stay installed until removal. However, macOS profiles can specify automatic removal through `DurationUntilRemoval` or `RemovalDate`.
-When both exist, the earlier removal time applies. `PayloadExpirationDate` instead defines when the profile is no longer valid and an update button appears.
+A profile can stay installed until removal. A macOS profile can also specify automatic removal through `DurationUntilRemoval` or `RemovalDate`.
+When both exist, the earlier removal time applies. `PayloadExpirationDate` defines when the profile is no longer valid and an update button appears.
 Expiration and removal are different conditions.[^5]
 
 ## Example output

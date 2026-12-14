@@ -2,7 +2,7 @@
 
 **Category**: AI<br>
 **Evidence type**: Claude Code CLI session transcripts (newline-delimited JSON)<br>
-**Default paths**: `~/.claude/projects/<encoded-dir>/` — session transcripts, subagent transcripts, and large tool outputs written to separate files<br>
+**Default paths**: `~/.claude/projects/<encoded-dir>/` (session transcripts, subagent transcripts, and large tool outputs written to separate files)<br>
 **Source code**: `internal/modules/ai/claude/transcripts.go`<br>
 **Last updated**: 2026-11-27
 
@@ -14,11 +14,11 @@ Claude Code transcripts contain prompts, responses, tool inputs and tool results
 
 ### What Kangal collects
 
-Kangal reads the fixed `.claude/projects` tree, including nested subagent transcripts, metadata and tool-result files. It keeps source fields and reports unreadable or unsupported paths. Storage moved with `CLAUDE_CONFIG_DIR` is outside this search.[^1]
+Kangal reads the fixed `.claude/projects` tree, including nested subagent transcripts, metadata and tool-result files. It keeps source fields and reports unreadable or unsupported paths. Kangal does not search storage that `CLAUDE_CONFIG_DIR` moves to another location.[^1]
 
 ## Record kinds
 
-Kangal adds `data.record_kind`. A source-key collision moves this Kangal value to a prefixed key, as described below.
+Kangal adds `data.record_kind`. If a source key has the same name, Kangal moves its own value to a prefixed key (see [Data formatting](#data-formatting)).
 
 ### `transcript_entry`
 
@@ -26,7 +26,7 @@ One transcript line with all its source fields. A line that does not parse as a 
 
 ### `subagent_metadata`
 
-One metadata object for a subagent transcript. A decode failure keeps the raw content and an error.
+One metadata object for a subagent transcript. If the decode fails, the record keeps the raw content and an error.
 
 ### `tool_result_file`
 
@@ -34,7 +34,7 @@ One file that contains large tool output from Claude Code. Kangal keeps the file
 
 ### `not_collected_entry`
 
-One path that exists but that Kangal did not collect. The path can be unreadable, a symbolic link, or outside the documented layouts. `data.reason` gives the cause. The record keeps the path metadata in `data.file` and the position in the session tree. Kangal writes it before the standard record for the same path.
+One path that exists but that Kangal did not collect. The path can be unreadable, a symbolic link, or outside the documented layouts. `data.reason` gives the cause. The record keeps the path metadata in `data.file` and the position in the session tree. Kangal writes this record before the standard record for the same path.
 
 ### `excluded_entry`
 
@@ -53,7 +53,7 @@ The `excluded_entry` record has these fields:
 
 - `reason`: `protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it`, or `protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it`.
 - `read_error`: `<reason>: <error>`, for example `directory_unreadable: operation not permitted`.
-- `uf_datavault`: `true` for a data vault, `false` for a path with no flag. It is `null` when Kangal could not read the file flags. Then `uf_datavault_error` gives the cause.
+- `uf_datavault`: `true` for a data vault, `false` for a path with no flag. It is `null` when Kangal could not read the file flags. In that case, `uf_datavault_error` gives the cause.
 - `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the path, when Kangal could stat it.
 
 The path is the home when the home has the `UF_DATAVAULT` flag and Kangal could not read the flags of the denied path. The record does not set `partial`, and the status record does not give the Full Disk Access instruction. The path is not in `source_read_errors` or `directory_errors`.
@@ -70,30 +70,28 @@ The last record of the run. The [status record](../../output/status-record.md) s
 
 ## Data formatting
 
-- **Passthrough fields**: Every field in a transcript entry is copied into `data` under its original (camelCase) name. The field set varies by entry `type` and by Claude Code version; the collector imposes no schema.
+- **Passthrough fields**: Kangal copies every field in a transcript entry into `data` under its original (camelCase) name. The field set varies by entry `type` and by Claude Code version. The collector applies no schema.
 - **Kangal envelope keys** use `snake_case`. Source keys can use the same names. If a source entry uses one, **the source value wins**. Kangal then moves its own value to a `kangal_`-prefixed key, and repeats the prefix if necessary. The run counts the collision in `envelope_key_collisions_count`.
-- **Large integers** are decoded with `json.Number`, so token counts and identifiers are never rounded by floating-point coercion.
-- **Nested structures** — `message.content` blocks (`text`, `thinking`, `tool_use`, `tool_result`, `image`), `toolUseResult` (which may be an object, a list, or a string) — are preserved with their full structure.
-- **Non-UTF-8 tool-output files** also carry `content_b64` plus a `content_encoding_note`, because JSON encoding would otherwise replace invalid bytes with the replacement character.
+- **Large integers**: Kangal decodes them with `json.Number`, so floating-point conversion never rounds token counts or identifiers.
+- **Nested structures**: Kangal keeps the full structure of nested values. Examples are `message.content` blocks (`text`, `thinking`, `tool_use`, `tool_result`, `image`) and `toolUseResult`, which can be an object, a list, or a string.
+- **Non-UTF-8 tool-output files**: the record also has `content_b64` and a `content_encoding_note`. Without them, JSON encoding would replace invalid bytes with the replacement character.
 
 **Interpretation limits**
 
 **Cannot establish:**
 
-- **That a recorded tool call ran as written.** A `PreToolUse` hook can silently rewrite a tool's arguments or deny the call outright, and a `PostToolUse` hook can replace the recorded output.[^6] A `tool_use` block is what the model *proposed*; only a matching result is evidence of execution, and even that may have been rewritten. Unpaired `tool_use` blocks exist and mean "requested, outcome unresolved".
-- **Who authored a line.** `isMeta` entries are system-injected, not user keystrokes.
-- **That collection is complete for any period.** See Retention period below.
-- **The original working directory from the folder name.** The encoding is irreversible.
+- **That a recorded tool call ran as written.** A `PreToolUse` hook can rewrite the arguments of a tool without notice, or deny the call. A `PostToolUse` hook can replace the recorded output.[^6] A `tool_use` block is what the model *proposed*. Only a matching result is evidence of execution, and a hook can have rewritten that result too. Unpaired `tool_use` blocks occur and mean "requested, outcome unresolved".
+- **Who authored a line.** The system injects `isMeta` entries. They are not user keystrokes.
+- **That collection is complete for any period.** See [Retention period](#retention-period).
+- **The original working directory from the folder name.** The encoding is not reversible.
 
 **Source and collection conditions**
 
-- **Version instability**: Anthropic states the format changes between releases.[^2] Kangal captures entries verbatim, so it does not *lose* new fields. But downstream queries that use specific fields can break. Kangal does not skip unrecognised files and directories. It emits them as `not_collected_entry` and `excluded_entry` records, so a layout change shows as visible evidence.
-- **Do not naively walk `parentUuid` chains**: `file-history-snapshot` entries carry a `messageId` that can collide with a real entry's `uuid`, corrupting chain traversal.[^7] The collector preserves entries exactly as written and performs no chain repair.
-- **Do not sum per-entry `usage`**: an assistant turn with several content blocks is written as multiple lines that each repeat the same usage object, so naive summation overcounts tokens.
-- **Session continuation**: a resumed session can open a new file whose leading entries carry the *previous* session's `sessionId`, so the filename stem and in-file `sessionId` are not guaranteed to agree.
-- **Output volume**: tool results written to their own files are collected in full and can be megabytes each. This is deliberate — truncating evidence is not acceptable — but plan storage accordingly.
-
-
+- **Version instability**: Anthropic states that the format changes between releases.[^2] Kangal captures entries verbatim, so it does not *lose* new fields. However, downstream queries that use specific fields can break. Kangal does not skip unrecognised files and directories. It emits them as `not_collected_entry` and `excluded_entry` records, so a layout change shows as visible evidence.
+- **Do not naively walk `parentUuid` chains**: a `file-history-snapshot` entry has a `messageId` that can be the same as the `uuid` of a real entry. This collision corrupts chain traversal.[^7] The collector keeps entries exactly as written and does not repair chains.
+- **Do not sum per-entry `usage`**: Claude Code writes an assistant turn with several content blocks as multiple lines. Each line repeats the same usage object, so a simple sum counts too many tokens.
+- **Session continuation**: a resumed session can open a new file whose first entries have the `sessionId` of the *previous* session. As a result, the filename stem and the in-file `sessionId` do not always agree.
+- **Output volume**: Kangal collects tool results written to their own files in full, and each file can be megabytes. Kangal does not truncate evidence, by design. Plan storage for this volume.
 
 The walk reads all directory levels below `subagents/`. Kangal opens source files and directories descriptor-relative and without following links. It reports symlinks without reading their targets.
 
@@ -115,19 +113,19 @@ Always `ai`.
 
 **Source:** Collection run
 
-Always serialised; identifies the collection run.
+Always serialised. Identifies the collection run.
 
 ### `hostname`
 
 **Source:** Host name lookup
 
-Always serialised; empty if lookup fails.
+Always serialised. Empty if the lookup fails.
 
 ### `username`
 
 **Source:** Source file owner lookup
 
-Owner name for entries, metadata and tool-result files; empty if lookup fails. Always empty for `not_collected_entry`, `excluded_entry`, `collection_error` and `collection_status`.
+Owner name for entries, metadata and tool-result files. Empty if the lookup fails. Always empty for `not_collected_entry`, `excluded_entry`, `collection_error` and `collection_status`.
 
 ### `collected`
 
@@ -142,7 +140,7 @@ UTC timestamp shared by this module run.
 Timestamp selected by the rules below.
 
 Kangal keeps the source `timestamp` value unchanged. A parsed timestamp becomes UTC `event_time`.
-The parser accepts RFC3339/RFC3339Nano and a date-time string without a zone; the last form uses UTC.
+The parser accepts RFC3339, RFC3339Nano, and a date-time string without a zone. Kangal reads the last form as UTC.
 Missing timestamps can occur on any entry type. Bookkeeping types are examples, not a full list.
 
 | Record or condition | `event_time` source | Literal `event_time_desc` |
@@ -153,7 +151,7 @@ Missing timestamps can occur on any entry type. Bookkeeping types are examples, 
 | Entry with non-null, non-string timestamp | Module start time | `collection time (entry timestamp is not a string)` |
 | Entry with unparseable string timestamp | Module start time | `collection time (unparseable entry timestamp)` |
 | Unparseable transcript line | Module start time | `collection time (transcript line unparseable)` |
-| Subagent metadata, also with unparseable content | Source file modification time | `subagent metadata file modification time` |
+| Subagent metadata, even with unparseable content | Source file modification time | `subagent metadata file modification time` |
 | Tool-result file | Source file modification time | `tool-result file modification time` |
 | Not-collected entry with readable metadata | Source modification time | `source file modification time` |
 | Not-collected entry without readable metadata | Module start time | `collection time (source not collected)` |
@@ -176,11 +174,11 @@ Missing on `collection_status`, and on `not_collected_entry` and `collection_err
 By default, Claude Code replaces non-alphanumeric path characters with `-` in the project directory name.
 For encoded names longer than 200 characters, Claude Code truncates the name and adds a hash.
 From v2.1.234, `CLAUDE_CODE_PROJECT_DIR_NAME` can set a custom name with `CLAUDE_CONFIG_DIR`.[^1]
-Do not infer a unique working directory from this name. Use source `cwd` as the recorded working directory.
+Do not infer a unique working directory from this name. Use the source `cwd` as the recorded working directory.
 
 `integrity_issues` can contain `opened_file_dev_mismatch`, `opened_file_ino_mismatch`, `opened_file_uid_mismatch`,
 `opened_file_gid_mismatch`, or `opened_file_size_mismatch`. These values identify differences before the read starts.
-A size-only difference can result from an ordinary append. An identity difference needs investigation.
+A size-only difference can result from an ordinary append. Investigate an identity difference.
 The checks do not show that file bytes stayed unchanged during the read.
 
 ### `tool`
@@ -199,12 +197,12 @@ Version of the collector.
 
 **Source:** Source content and Kangal fields
 
-Record content; source keys vary with the application version.
+Record content. Source keys vary with the application version.
 
 Source objects can contain other keys. Kangal keeps them without a fixed schema, with nested objects and arrays.
 Typical transcript keys include `type`, `uuid`, `parentUuid`, `sessionId`, `timestamp`, `cwd`, `gitBranch`, `version`,
 `isSidechain`, `isMeta`, `message`, `toolUseResult`, and `agentId`. These are source values, not Kangal identity guarantees.[^2]
-Metadata can contain `agentType`, `description`, `spawnDepth`, and `toolUseId`. Other source keys are also kept.
+Metadata can contain `agentType`, `description`, `spawnDepth`, and `toolUseId`. Kangal also keeps other source keys.
 
 If a source key uses a Kangal name, the source value stays under that name.
 Kangal adds `kangal_` repeatedly to its own key until the key is free. These rules also apply to `record_kind` and `file`.
@@ -213,18 +211,18 @@ Kangal adds `kangal_` repeatedly to its own key until the key is free. These rul
 
 **Source:** Kangal emitter
 
-Kangal adds one of the seven record kinds above. See the collision rule.
+Kangal adds one of the seven record kinds above. See the collision rule in [Data formatting](#data-formatting).
 
 All counters below are JSON numbers with integer values. They count the work reached before the run stopped.
-Candidate-file counters do not show successful reads. Successful output counters increase only after consumer acceptance.
+Candidate-file counters do not show successful reads. Successful output counters increase only after the consumer accepts the output.
 
 ### `data.source_kind`
 
 **Source:** Source position in the session tree
 
-Entries, metadata and tool-result records only; values are listed under Record kinds.
+Entries, metadata and tool-result records only. Values are listed under Record kinds.
 
-`transcript_entry`, `subagent_metadata`, and `tool_result_file` records carry `data.source_kind`, identifying which part of the session tree they came from: `main_transcript`, `subagent_transcript`, `subagent_metadata`, or `tool_result_file`. `not_collected_entry`, `excluded_entry`, `collection_error` and `collection_status` records do not carry it.
+`transcript_entry`, `subagent_metadata`, and `tool_result_file` records have `data.source_kind`. It identifies the part of the session tree that the record came from: `main_transcript`, `subagent_transcript`, `subagent_metadata`, or `tool_result_file`. `not_collected_entry`, `excluded_entry`, `collection_error` and `collection_status` records do not have it.
 
 ### `data.project_dir_name`
 
@@ -254,7 +252,9 @@ Only for nested subagent paths, for example `workflows/wf_7`.
 
 **Source:** `fstat` of the opened file, or the stat of the path
 
-Entries, metadata, tool-result and `not_collected_entry` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file. On entries, metadata and tool-result records, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read. On a `not_collected_entry` record, the object describes the path without a read: `fstatat` for an entry of a directory that Kangal opened, `lstat` for a home directory path, or `fstat` of an opened directory. A symbolic link has `symlink_target`, or `symlink_target_error` when Kangal could not read the link text. When Kangal cannot read the metadata, `source` is `not_observed` and every stat value is `null`.
+Entries, metadata, tool-result and `not_collected_entry` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the source file. On entries, metadata and tool-result records, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read.
+
+On a `not_collected_entry` record, the object describes the path without a read: `fstatat` for an entry of a directory that Kangal opened, `lstat` for a home directory path, or `fstat` of an opened directory. A symbolic link has `symlink_target`, or `symlink_target_error` when Kangal could not read the link text. When Kangal cannot read the metadata, `source` is `not_observed` and every stat value is `null`.
 
 `modified_time` is the time of the last write to the file, not the time of each entry. Use it to sort entries that have no timestamp near their session. `birth_time` is `null` when the volume records no birth time.
 
@@ -280,25 +280,25 @@ Printable copy without the line terminator. JSON encoding can replace invalid UT
 
 **Source:** Same transcript line bytes
 
-Base64 copy for lossless recovery; accompanies `raw_line`.
+Base64 copy for lossless recovery. Present with `raw_line`.
 
 ### `data.raw_content`
 
 **Source:** Unparseable metadata file
 
-Whole file as text; JSON encoding can replace invalid UTF-8 bytes.
+Whole file as text. JSON encoding can replace invalid UTF-8 bytes.
 
 ### `data.raw_content_b64`
 
 **Source:** Same metadata file bytes
 
-Base64 copy for lossless recovery; accompanies `raw_content`.
+Base64 copy for lossless recovery. Present with `raw_content`.
 
 ### `data.file_name`
 
 **Source:** Tool-result filename
 
-Tool-result records only; links the content to its source file.
+Tool-result records only. Links the content to its source file.
 
 ### `data.content`
 
@@ -316,13 +316,13 @@ Size of the content before JSON encoding.
 
 **Source:** Tool-result file bytes
 
-Only for invalid UTF-8 content; gives the source bytes as Base64.
+Only for invalid UTF-8 content. Gives the source bytes as Base64.
 
 ### `data.content_encoding_note`
 
 **Source:** Kangal encoding explanation
 
-Accompanies `content_b64`; explains that it holds the source bytes.
+Present with `content_b64`. Explains that `content_b64` holds the source bytes.
 
 ### `data.reason`
 
@@ -365,115 +365,115 @@ On `not_collected_entry`: the underlying error, when one is available. On `colle
 
 **Source:** Collection loop
 
-Always; homes entered. Does not show a full scan.
+Always present. Homes that Kangal entered. Does not show a full scan.
 
 ### `data.homes_excluded`
 
 **Source:** Home selection
 
-Always; candidate homes excluded by design: `non_user_account`, `symlink` and `unrecognized_entry`. Each has a `not_collected_entry` and an `excluded_entry` record. This counter does not set `partial`.
+Always present. Candidate homes excluded by design: `non_user_account`, `symlink` and `unrecognized_entry`. Each has a `not_collected_entry` and an `excluded_entry` record. This counter does not set `partial`.
 
 ### `data.project_dirs_count`
 
 **Source:** Project walk
 
-Always; project directories successfully opened.
+Always present. Project directories that Kangal opened.
 
 ### `data.session_dirs_count`
 
 **Source:** Session walk
 
-Always; session directories successfully opened.
+Always present. Session directories that Kangal opened.
 
 ### `data.subagent_dirs_count`
 
 **Source:** Nested subagent walk
 
-Always; nested directories successfully opened below `subagents/`, excluding its root.
+Always present. Nested directories that Kangal opened below `subagents/`, excluding its root.
 
 ### `data.main_transcripts_count`
 
 **Source:** Project walk
 
-Always; main transcript candidates encountered before read attempts.
+Always present. Main transcript candidates encountered before read attempts.
 
 ### `data.subagent_transcripts_count`
 
 **Source:** Subagent walk
 
-Always; subagent transcript candidates encountered before read attempts.
+Always present. Subagent transcript candidates encountered before read attempts.
 
 ### `data.subagent_metadata_count`
 
 **Source:** Subagent walk
 
-Always; metadata candidates encountered before read attempts.
+Always present. Metadata candidates encountered before read attempts.
 
 ### `data.tool_result_files_count`
 
 **Source:** Tool-result walk
 
-Always; non-directory candidates encountered before read attempts.
+Always present. Non-directory candidates encountered before read attempts.
 
 ### `data.lines_read_count`
 
 **Source:** Transcript reader
 
-Always; lines read. Includes blank lines and a final line without a terminator.
+Always present. Lines read. Includes blank lines and a final line without a terminator.
 
 ### `data.entries_emitted`
 
 **Source:** Accepted transcript records
 
-Always; parsed entries plus unparseable non-blank lines. Excludes metadata and tool-result records.
+Always present. Parsed entries plus unparseable non-blank lines. Excludes metadata and tool-result records.
 
 ### `data.lines_unparsed_count`
 
 **Source:** Accepted raw-line records
 
-Always; transcript lines that do not parse as one JSON object. Each record keeps the raw line, so this count does not set `partial`.
+Always present. Transcript lines that do not parse as one JSON object. Each record keeps the raw line, so this count does not set `partial`.
 
 ### `data.subagent_metadata_unparsed_count`
 
 **Source:** Accepted `subagent_metadata` records with `parse_error`
 
-Always; metadata files that do not parse as one JSON object. Each record keeps the raw content, so this count does not set `partial`.
+Always present. Metadata files that do not parse as one JSON object. Each record keeps the raw content, so this count does not set `partial`.
 
 ### `data.timestamp_missing_count`
 
 **Source:** Accepted parsed entries
 
-Always; entries with missing, null, empty, non-string or unparseable timestamps. Excludes raw-line records.
+Always present. Entries with missing, null, empty, non-string or unparseable timestamps. Excludes raw-line records.
 
 ### `data.source_read_errors`
 
 **Source:** `collection_error` records
 
-Always; paths that Kangal could not read. The reasons are `unreadable`, `directory_unreadable`, `directory_identity_mismatch` and `home_unresolved`. A value above 0 sets `partial`.
+Always present. Paths that Kangal could not read. The reasons are `unreadable`, `directory_unreadable`, `directory_identity_mismatch` and `home_unresolved`. A value above 0 sets `partial`.
 
 ### `data.directory_errors`
 
 **Source:** `collection_error` records
 
-Always; the part of `source_read_errors` whose reason is `directory_unreadable`.
+Always present. The part of `source_read_errors` whose reason is `directory_unreadable`.
 
 ### `data.artifacts_excluded`
 
 **Source:** `excluded_entry` records
 
-Always; paths in the tree that Kangal did not read by design: `symlink`, `non_regular_file` and `unrecognized_entry`. This counter does not set `partial`.
+Always present. Paths in the tree that Kangal did not read by design: `symlink`, `non_regular_file` and `unrecognized_entry`. This counter does not set `partial`.
 
 ### `data.data_vaults_excluded`, `data.protected_by_macos_excluded`
 
 **Source:** `excluded_entry` records
 
-Always, also when they are 0. Counts of paths below a home that macOS protects ([Paths that macOS protects](#paths-that-macos-protects)). `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. These counters do not set `partial`.
+Always present, even when 0. Counts of paths below a home that macOS protects ([Paths that macOS protects](#paths-that-macos-protects)). `data_vaults_excluded` counts the paths with the `UF_DATAVAULT` flag. `protected_by_macos_excluded` counts the paths with no flag that gave EPERM while Kangal ran as root with Full Disk Access. These counters do not set `partial`.
 
 ### `data.envelope_key_collisions_count`
 
 **Source:** Kangal key insertion
 
-Always; Kangal keys moved to prefixed names in accepted content records.
+Always present. Kangal keys moved to prefixed names in accepted content records.
 
 ### `data.retention`
 
@@ -485,48 +485,48 @@ Only when a home retention observation exists. Members are listed below.
 
 **Source:** Kangal absence explanation
 
-Only when `entries_emitted` is zero; a sentence that gives possible reasons for missing transcripts.
+Only when `entries_emitted` is zero. A sentence that gives possible reasons for missing transcripts.
 
 ### `data.retention[].settings_path`
 
 **Source:** Home path
 
-Always; fixed `.claude/settings.json` path.
+Always present. Fixed `.claude/settings.json` path.
 
 ### `data.retention[].cleanup_period_days`
 
 **Source:** `cleanupPeriodDays` or module default
 
-Source value unchanged, without type validation; default is the integer 30. Missing when settings cannot be read or parsed.
+Source value unchanged, without type validation. The default is the integer 30. Missing when settings cannot be read or parsed.
 
 ### `data.retention[].source`
 
 **Source:** Settings read result
 
-Always; `settings.json`, `default (no settings.json)`, `default (cleanupPeriodDays not set)`, `unknown (settings.json unreadable)`, or `unknown (settings.json unparseable)`.
+Always present. `settings.json`, `default (no settings.json)`, `default (cleanupPeriodDays not set)`, `unknown (settings.json unreadable)`, or `unknown (settings.json unparseable)`.
 
 ### `data.retention[].error`
 
 **Source:** Settings read or decoder error
 
-Only for unreadable or unparseable settings; explains the unknown value.
+Only for unreadable or unparseable settings. Explains the unknown value.
 
 ## Retention period
 
-The module reads only the current home `.claude/settings.json`. Its status gives that observation or the module default of 30 days.
+The module reads only the current home `.claude/settings.json`. The status record gives the value read, or the module default of 30 days.
 It does not resolve managed, project or command-line settings, and does not show the applied or historical retention period.[^4]
 
 Claude Code cleanup has version-dependent exceptions. These include bare mode, paused sweeps, and Desktop/Cowork sessions.
-Managed settings can change these exceptions.[^3] Do not use the setting read by Kangal as a full retention boundary.
+Managed settings can change these exceptions.[^3] Do not use the setting that Kangal reads as a full retention boundary.
 
 `claude purge` can delete project transcripts before age-based cleanup.
 Before v2.1.288, its name was `claude project purge`.[^3]
-Transcript-writing controls can also leave no records. These include `CLAUDE_CODE_SKIP_PROMPT_HISTORY` and `--no-session-persistence`.[^1]
+Controls that stop transcript writing can also leave no records. These include `CLAUDE_CODE_SKIP_PROMPT_HISTORY` and `--no-session-persistence`.[^1]
 
 ## Example output
 
-Example excerpt of selected fields; the source run is unknown. This is not a full serialised record.
-The excerpt does not include some envelope fields. The `data.file` object has the keys and value types of a live run of this version; its values are examples. No matching live status record is available.
+This example is an excerpt of selected fields. The source run is unknown, and the excerpt is not a full serialised record.
+The excerpt does not include some envelope fields. The `data.file` object has the keys and value types of a live run of this version. Its values are examples. No matching live status record is available.
 
 ```json
 {

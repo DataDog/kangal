@@ -2,31 +2,31 @@
 
 ## Automated Releases
 
-Kangal uses GitHub Actions to automatically build and publish releases whenever code is pushed to the `main` branch.
+Kangal uses GitHub Actions to build and publish a release automatically each time someone pushes code to the `main` branch.
 
 ### How It Works
 
-1. **Trigger**: Pushes to the `main` branch (excluding documentation-only changes)
-2. **Build**: Creates a universal macOS binary supporting both architectures:
+1. **Trigger**: a push to the `main` branch, except a push with only documentation changes.
+2. **Build**: the workflow creates one universal macOS binary for both architectures:
     - macOS Intel (amd64)
     - macOS Apple Silicon (arm64)
-3. **Version**: Uses the first 6 characters of the git commit hash (e.g., `12961d`), the same prefix that GitHub shows for the commit
-4. **Release**: Automatically creates a GitHub release with `kangal-darwin-universal.tar.gz`
+3. **Version**: the first 6 characters of the git commit hash, for example `12961d`. GitHub shows the same prefix for the commit.
+4. **Release**: the workflow creates a GitHub release with `kangal-darwin-universal.tar.gz`.
 
 ### Release Naming
 
-Releases are tagged with the format: `v{githash}`
+The release tag has the format `v{githash}`.
 
 Example: `v12961d`
 
 ### Workflow Configuration
 
-The workflow is defined in `.github/workflows/release.yml` and:
+The workflow file is `.github/workflows/release.yml`. The workflow:
 
-- Only runs on the `main` branch
-- Skips runs when only documentation files are changed
+- Runs only on the `main` branch
+- Skips a run when only documentation files change
 - Uses the macOS runner to build native binaries
-- Combines architectures using `lipo` for universal binary support
+- Uses `lipo` to combine the architectures into one universal binary
 
 The archive contains the binary, `LICENSE`, `NOTICE`, `LICENSE-3rdparty.csv`,
 and `THIRD_PARTY_LICENSES.txt`.
@@ -35,16 +35,15 @@ Keep these files together when you distribute a release.
 When you update dependencies or bundled documentation assets, update the
 component list, attribution overrides, and the corresponding license texts.
 
-The preserved
-BSD-4-Clause notices also require this statement in advertising that mentions
-the covered software's features or use:
+The preserved BSD-4-Clause notices also require this statement in advertising
+that mentions the features or use of the covered software:
 
 > This product includes software developed by the University of California,
 > Berkeley and its contributors.
 
 ### Manual build (if needed)
 
-Use macOS with the Xcode command line tools for this build. Use the workflow above to prepare a release.
+Use macOS with the Xcode command line tools for this build. To prepare a release, use the workflow above.
 
 ```bash
 # Get the current version

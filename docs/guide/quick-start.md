@@ -47,10 +47,10 @@ sudo -E kangal collect -m all --out records.json.gz --s3-upload
 
 !!! warning "Use `sudo -E` for S3 uploads"
     Kangal reads the upload URL only from `KANGAL_S3_PUT_URL`. `sudo` removes
-    environment variables, so `sudo kangal ... --s3-upload` without `-E`
-    stops with an error before the collection starts. Do not put the URL on
-    the `sudo` command line (`sudo KANGAL_S3_PUT_URL=... kangal`), because
-    process listings and EDR record command lines.
+    environment variables. Without `-E`, `sudo kangal ... --s3-upload` stops
+    with an error before the collection starts. Do not put the URL on the
+    `sudo` command line (`sudo KANGAL_S3_PUT_URL=... kangal`), because process
+    listings and EDR tools record command lines.
 
 - Collect to one gzip-compressed file:
 
@@ -58,20 +58,20 @@ sudo -E kangal collect -m all --out records.json.gz --s3-upload
 kangal collect -m safari_history --out output.json.gz
 ```
 
-File output is gzip-compressed by default. Use a `.json.gz` extension so other
-tools can identify the content. Use `--no-compression` for plain JSONL:
+File output is gzip-compressed by default. Use a `.json.gz` extension so that
+other tools can identify the content. For plain JSONL, use `--no-compression`:
 
 ```bash
 kangal collect -m safari_history --no-compression --out output.json
 ```
 
-- Stream results as JSONL over TCP (for ingestion/testing):
+- Stream results as JSONL over TCP, for ingestion or testing:
 
 ```bash
 kangal collect -m npm_packages --tcp 9000
 ```
 
-- Show results as pretty JSON in terminal:
+- Show results as formatted JSON in the terminal:
 
 ```bash
 kangal show npm_packages
@@ -83,15 +83,16 @@ kangal show npm_packages
 kangal collect -m browser --collection-id incident-2026-08-06
 ```
 
-`--collection-id` accepts any non-empty string and preserves it verbatim in
-records and logs. If the flag is omitted or empty, Kangal generates a UUID v4.
-Callers that set the value are responsible for its uniqueness.
+`--collection-id` accepts any non-empty string. Kangal keeps the value
+verbatim in records and logs. If the flag is not set or is empty, Kangal
+generates a UUID v4. If you set the value, you are responsible for its
+uniqueness.
 
 ## Concurrency
 
-`collect` runs up to 8 modules at the same time by default. Use
-`--concurrency N` to set a different positive limit, or `--concurrency 0` for
-no limit. Some modules must start together because they share a live source.
+By default, `collect` runs up to 8 modules at the same time. To set a
+different positive limit, use `--concurrency N`. For no limit, use
+`--concurrency 0`. Some modules must start together because they share a live source.
 If a positive limit is smaller than such a group, Kangal stops before the
 collection starts. For the scheduling model, see
 [runtime scheduling and concurrency](../ARCHITECTURE.md#runtime-scheduling-and-concurrency).

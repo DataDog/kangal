@@ -10,11 +10,11 @@
 
 ### Evidence context
 
-IDE hook and task files can contain commands for lifecycle hooks and automated tasks.[^cursor-hooks][^claude-hooks][^vscode-tasks] Their contents can show possible execution paths, but do not prove execution or malicious intent.
+IDE hook and task files can contain commands for lifecycle hooks and automated tasks.[^cursor-hooks][^claude-hooks][^vscode-tasks] Their contents can show possible execution paths. They do not prove execution or malicious intent.
 
 ### What Kangal collects
 
-Kangal collects `hooks.json` and `tasks.json` candidates from user homes within its search scope. It keeps file content, metadata, parse results and collection limits; matching symlinks and non-regular entries produce metadata only.
+Kangal collects `hooks.json` and `tasks.json` candidates from user homes within its search scope. It keeps file content, metadata, parse results and collection limits. For matching symlinks and non-regular entries, it keeps metadata only.
 
 ## Record kinds
 
@@ -49,7 +49,7 @@ This module adds:
 - `content_unparsed_count`: candidates that are not valid JSON or JSONC. The raw content is in `content_raw`, so this count does not make the status partial.
 - `integrity_errors`: identity and read-length issues of all candidates.
 
-A candidate record with `evidence_partial: true` makes the status partial. A symlink record has `evidence_partial: true` because the module does not follow the link. Thus a matching symlink makes the status partial, although the walker `symlinks_excluded` counter alone does not.
+A candidate record with `evidence_partial: true` makes the status partial. A symlink record has `evidence_partial: true` because the module does not follow the link. Thus a matching symlink makes the status partial. The walker `symlinks_excluded` counter alone does not.
 
 ## Data formatting
 
@@ -61,25 +61,25 @@ The module processes each candidate inline. For a regular file, it:
 3. reads the whole file through a 64 KiB buffer and computes its SHA-1; and
 4. checks the open descriptor identity again after the read.
 
-Steps 2 and 4 are integrity checks. They detect a file that changed or was
-replaced between discovery, open, and read. The shared walker does not perform
+Steps 2 and 4 are integrity checks. They find a file that changed, or that
+something replaced, between discovery, open, and read. The shared walker does not perform
 these checks because the module owns the content read and its meaning.
 
-An observation error does not always prevent content collection. The walker
-can return the device and inode for a regular candidate. Then the module keeps
-the error and marks the record as partial. It continues with its safe open and
-checks.
-It uses the open descriptor for `data.file`. It does not replace values in
-`filesystem_observation`. If device or inode
-is not available, it emits a metadata-only placeholder.
+An observation error does not always prevent content collection. If the walker
+returns the device and inode for a regular candidate, the module keeps the error
+and marks the record as partial. It then continues with its safe open and
+checks. It uses the open descriptor for `data.file`. It does not replace values
+in `filesystem_observation`. If the device or inode is not available, the module
+emits a metadata-only placeholder.
 
 The module first parses standard JSON. If that fails, it parses JSONC
 comments and trailing commas. `content_raw` always keeps the original text,
 including for valid JSON and JSONC. A successful JSONC parse sets
 `content_format` to `jsonc`.
 
-Observation, symlink, non-regular, open, read, close, and integrity failures
-emit evidence records. They do not silently remove a discovered candidate.
+For observation, symlink, non-regular, open, read, close, and integrity
+failures, the module emits evidence records. It does not silently remove a
+discovered candidate.
 
 **Discovery boundaries**
 
@@ -92,10 +92,10 @@ The IDE interest prunes:
 
 The five named configuration directories are exceptions to hidden-directory
 pruning. They are not an allow-list for findings. A `hooks.json` or `tasks.json`
-entry in any other reachable, non-pruned directory also matches. Matching
-directories and other non-regular entry types are emitted as evidence.
+entry in any other reachable, non-pruned directory also matches. The module
+emits matching directories and other non-regular entry types as evidence.
 
-Root discovery does not follow a final symlink. Directory symlinks are not followed. Unreadable directories and failed observations contribute to status issues.
+Root discovery does not follow a final symlink. The walker does not follow directory symlinks. Unreadable directories and failed observations add to the status issues.
 
 ## Field reference
 
@@ -103,8 +103,8 @@ Root discovery does not follow a final symlink. Directory symlinks are not follo
 
 **Source:** File modification time or collection time
 
-When a file modification time is available, the record uses it, including a valid zero source value. For a file that the module read, it is the `fstat` value, `data.file.modified_time`. For every other candidate record it is the walker value, `data.filesystem_observation.metadata.modified_time`. This includes an `integrity_error` placeholder and an opened entry that is not a regular file, where `data.file` is the `fstat` of the opened descriptor.
-Otherwise it uses collection time. Diagnostic records use collection time.
+When a file modification time is available, the record uses it, including a valid zero source value. For a file that the module read, it is the `fstat` value, `data.file.modified_time`. For every other candidate record, it is the walker value, `data.filesystem_observation.metadata.modified_time`. This includes an `integrity_error` placeholder and an opened entry that is not a regular file, where `data.file` is the `fstat` of the opened descriptor.
+Otherwise, it uses collection time. Diagnostic records use collection time.
 
 ### `event_time_desc`
 
@@ -142,8 +142,8 @@ remove fields from this map.
 
 Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the candidate.
 
-- After the module opens the candidate and its `fstat` succeeds, the object is that `fstat` of the descriptor, before the read (source `fstat`). This includes an `integrity_error` placeholder and an opened entry that is not a regular file. `sha1` is in the object only when the module read the whole file: the lowercase SHA-1 over the full file stream. It is correlation evidence, not proof of authenticity.
-- For a candidate that the module does not open (symlink, entry that is not a regular file, observation error, open or initial stat failure), the object is the walker object, the same as `data.filesystem_observation.metadata` (source `walker`).
+- After the module opens the candidate and its `fstat` succeeds, the object is that `fstat` of the descriptor, before the read (source `fstat`). This includes an `integrity_error` placeholder and an opened entry that is not a regular file. `sha1` is in the object only when the module read the whole file. It is the lowercase SHA-1 over the full file stream. Use it as correlation evidence. It does not prove authenticity.
+- Some candidates the module does not open: a symlink, an entry that is not a regular file, an observation error, or an open or initial stat failure. For these, the object is the walker object, the same as `data.filesystem_observation.metadata` (source `walker`).
 
 `username` is the owner name of the file, from the same stat as the `event_time` (an empty string when the name lookup fails).
 
@@ -151,7 +151,7 @@ Always. The [file metadata object](../../output/record-schema.md#file-metadata-o
 
 **Source:** Derived from file processing
 
-Kangal includes this field with `true` when discovery has no metadata fields, or when the opened identity is zero without discovery metadata. Missing device/inode alone does not set it. All stat values of `data.file` are then `null`.
+Kangal includes this field with `true` when discovery has no metadata fields, or when the opened identity is zero without discovery metadata. A missing device or inode alone does not set it. All stat values of `data.file` are then `null`.
 
 ### `data.evidence_partial`
 
@@ -199,7 +199,7 @@ Shared-walker interests that matched this entry.
 
 **Source:** Shared filesystem walker
 
-Link text for a matching symlink, or `null`. The target is not read.
+Link text for a matching symlink, or `null`. Kangal does not read the target.
 
 ### `data.filesystem_observation.observation_error`
 
@@ -243,13 +243,13 @@ The bytes of `content_raw`, unchanged, as standard base64.
 
 **Source:** Full source JSON or JSONC
 
-Full decoded JSON or JSONC value when parsing succeeds. Kangal keeps source keys and other decoded values unchanged; no IDE schema validation occurs.
+Full decoded JSON or JSONC value when parsing succeeds. Kangal keeps source keys and other decoded values unchanged. Kangal does not validate the IDE schema.
 
 The decoded `data.content` can be any JSON value, including `null`.
 Known source keys depend on the file format:
 
-- Cursor hooks use `version` and `hooks`; hook entries can contain `command`, `type`, and `matcher`.[^cursor-hooks]
-- VS Code tasks use `version` and `tasks`; task entries can contain `label`, `type`, `command`, `args`, `options`, and `problemMatcher`.[^vscode-tasks]
+- Cursor hooks use `version` and `hooks`. Hook entries can contain `command`, `type`, and `matcher`.[^cursor-hooks]
+- VS Code tasks use `version` and `tasks`. Task entries can contain `label`, `type`, `command`, `args`, `options`, and `problemMatcher`.[^vscode-tasks]
 - Claude plugin hooks use `hooks`, an optional `description`, and nested `matcher`, `type`, and `command` keys.[^claude-hooks]
 
 Kangal keeps other source keys unchanged. Kangal keeps comments and whitespace in `content_raw`, but not in decoded `content`.
@@ -259,7 +259,7 @@ These formats are separate contracts. This module does not collect all hooks fro
 
 **Source:** Derived from file processing
 
-`jsonc` when JSONC handling was needed. Omitted for standard JSON.
+`jsonc` when the module needed JSONC handling. Omitted for standard JSON.
 
 ### `data.content_error`
 
@@ -325,7 +325,7 @@ Reason the candidate cannot be read as a regular file.
 
 **Source:** File processing
 
-Link text; the target was not read.
+Link text. Kangal did not read the target.
 
 ### `data.symlink`
 
@@ -371,7 +371,7 @@ the stable comparison set differs from the opened descriptor. It uses
 `read_<field>_changed` when the descriptor identity changes during the read.
 The field can be device, inode, generation, access mask, mode, link count, UID,
 GID, size, flags, modification time, change time, or birth time. `post_read_stat_failed`
-means that final descriptor metadata was not available. `read_length_mismatch`
+means that the final descriptor metadata was not available. `read_length_mismatch`
 means that a complete read returned a byte count that differs from the
 pre-read size. The file objects include access time, but the module does not
 compare it because the read can change it.
@@ -382,7 +382,7 @@ contains `non_regular` and `non_regular_reason`.
 
 
 These fields are directly under `data` in a status record.
-Kangal includes all these fields. Error strings are empty when no error was recorded.
+Kangal includes all these fields. When Kangal recorded no error, the error strings are empty.
 
 ### `data.post_read_file`
 
@@ -402,7 +402,7 @@ Links, non-regular files, and failed reads keep metadata and diagnostics. Candid
 
 **Collection status conditions**
 
-Cancellation and a failed source stage still write the status record. Only an output failure stops output without status. Without that record, collection completeness is unconfirmed. A `partial: false` status with zero evidence records means no matching evidence within the stated scope.
+After cancellation or a failed source stage, the module still writes the status record. Only an output failure stops output without a status record. Without that record, collection completeness is unconfirmed. A `partial: false` status with zero evidence records means that there is no matching evidence in the stated scope.
 
 ## Example output
 

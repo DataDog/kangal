@@ -1,7 +1,7 @@
 # Status record
 
-Each module writes one `collection_status` record for each run. It is the
-last record of the module. The module writes it when it completes, fails
+Each module writes one `collection_status` record for each run. This record
+is the last record of the module. The module writes it when it completes, fails
 or stops. All modules use the same standard fields from
 [`collection.Status`](https://github.com/DataDog/kangal/blob/main/internal/collection/status.go).
 Module pages give only the fields that the module adds.
@@ -74,9 +74,9 @@ All modules write two shared record kinds before the status record:
   it in an `_excluded` counter.
 
 These three record kinds have the same `event_time` and `collected` time.
-Usually it is the time that the module started its run. Some modules use
-another time, for example the start time of a snapshot. The module page
-then gives that time. Their `event_time_desc` is `collection_time (status record)`,
+Usually this time is the start of the module run. Some modules use another
+time, for example the start time of a snapshot. The module page then gives
+that time. The `event_time_desc` of these records is `collection_time (status record)`,
 `collection_time (source error)` or `collection_time (excluded entry)`.
 
 ## Filesystem walker status keys
@@ -123,8 +123,8 @@ After EPERM, Kangal uses these rules:
    vault. Kangal reads the flag from the listing of the parent directory,
    because a stat of the path itself also gives EPERM.
 2. The entry has no `UF_DATAVAULT` flag, or Kangal could not read its flags,
-   and Kangal runs as root with Full Disk Access. The path is protected by
-   macOS. Some paths, for example `/private/var/db/lockdown`, have no flag,
+   and Kangal runs as root with Full Disk Access. macOS protects the
+   path. Some paths, for example `/private/var/db/lockdown`, have no flag,
    but root with Full Disk Access cannot read them.
 3. In all other cases, EPERM stays a failure and sets `partial`. Without root
    or without Full Disk Access, the usual cause is macOS privacy control.
@@ -138,9 +138,9 @@ After EPERM, Kangal uses these rules:
 
 These modules use the rules:
 
-- each module that uses the filesystem walker;
-- each module below. These modules open account homes or read paths below
-  them. Each page gives the steps that Kangal checks.
+- Each module that uses the filesystem walker.
+- Each module in the table below. These modules open account homes or read
+  paths below them. Each page gives the steps that Kangal checks.
 
 | Area | Modules |
 |---|---|
@@ -154,7 +154,7 @@ Kangal never applies these rules to its own staging copies or temporary
 files.
 
 These modules write each protected path as one `excluded_entry` record and
-count it one time. The counters are present also when they are 0. The walker
+count it one time. The counters are present even when they are 0. The walker
 does not enter a protected directory. The filesystem timeline also keeps the
 entry record of the directory with its metadata.
 

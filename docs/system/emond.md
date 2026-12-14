@@ -14,7 +14,7 @@ Emond rule files and client markers can help investigate persistence.[^1][^2] Th
 
 ### What Kangal collects
 
-Kangal collects entries below the rule and client directories, including nested entries. It keeps rule content and metadata; symbolic links and non-regular files have metadata only. Read caps and errors identify missing content.
+Kangal collects entries below the rule and client directories, including nested entries. It keeps rule content and metadata. Symbolic links and non-regular files have metadata only. Read caps and errors identify missing content.
 
 ## Record kinds
 
@@ -28,11 +28,11 @@ One directory that Kangal could not read. The cause is a read failure, a subdire
 
 ### `excluded_entry`
 
-One configured directory that is a symbolic link. Kangal does not follow it by design, because `os.ReadDir` would otherwise traverse the link target and mislabel it as emond content. The record has `path` and `reason`; the reason names the link target. It does not set `partial`.
+One configured directory that is a symbolic link. Kangal does not follow it, by design: otherwise `os.ReadDir` would traverse the link target and mislabel it as emond content. The record has `path` and `reason`. The reason names the link target. The record does not set `partial`.
 
 ### `collection_status`
 
-The last record of each run uses the standard fields of the [status record](../output/status-record.md). The counters show which sources the run checked, so an empty result with `partial: false` is a clean result.
+The last record of each run uses the standard fields of the [status record](../output/status-record.md). The counters show which sources the run checked. Thus an empty result with `partial: false` is a clean result.
 
 This module adds: `rules_dirs`, `clients_dirs`, `dirs_scanned_count`, `dirs_excluded`, `symlink_dirs_excluded`, `subdirs_recursed_count`, `rule_files_emitted`, `client_markers_emitted`, `symlinks_count`, `read_errors`, `error_records_emitted` and `plist_unparsed_count`. The [field reference](#field-reference) describes each field.
 
@@ -40,17 +40,17 @@ The module adds one issue kind to `source_issues`: `read`, an entry that Kangal 
 
 ## Data formatting
 
-- **Rule plist** (`data.plist`): the entire decoded plist tree is preserved. A top-level `<array>` is emitted as a JSON array (with `data.rule_count`); a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. Decoded `<data>` blobs become an object with `length`, `sha1` (whole blob), and `base64` (the whole blob). `<date>` values are emitted as RFC3339Nano UTC strings. A NaN or infinite `<real>` becomes its text (`NaN`, `+Inf` or `-Inf`), so the record always encodes as JSON.
-- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set: symlinks, non-regular files, or read failures. A read that fails after some bytes keeps them in the `content_*` prefix fields. UTF-8 content (XML plists, text) is emitted verbatim in `content_raw`; binary content (binary plists) is emitted as `content_base64` with `content_binary: true`. Kangal reads each file whole.
+- **Rule plist** (`data.plist`): Kangal keeps the entire decoded plist tree. Kangal emits a top-level `<array>` as a JSON array (with `data.rule_count`), and a top-level `<dict>` as a JSON object. Scalar top-level values are also possible. A decoded `<data>` blob becomes an object with `length`, `sha1` (whole blob), and `base64` (the whole blob). Kangal emits `<date>` values as RFC3339Nano UTC strings. A NaN or infinite `<real>` becomes its text (`NaN`, `+Inf` or `-Inf`), so the record always encodes as JSON.
+- **File content** (`data.content_*`): present when Kangal read the content. `content_sha1` and `content_size` come with the content. A record has no `content_*` fields when Kangal did not read the content. Such a record has `read_error` set, for symlinks, non-regular files, or read failures. A read that fails after some bytes keeps those bytes in the `content_*` prefix fields. Kangal emits UTF-8 content (XML plists, text) verbatim in `content_raw`. Kangal emits binary content (binary plists) as `content_base64` with `content_binary: true`. Kangal reads each file whole.
 - **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 Forensic considerations:
 
-- Rule action commands and arguments may reference attacker-controlled binaries or payloads; treat parsed `plist` content as untrusted and potentially sensitive.
+- Rule action commands and arguments can reference attacker-controlled binaries or payloads. Treat parsed `plist` content as untrusted and possibly sensitive.
 - Review rule and client records together. These records do not show whether the daemon ran the actions.
-- File `event_time` is the rule/marker creation time (birth time) when available, else the modification time. Use it to put the persistence mechanism on the incident timeline.
+- The `event_time` of a file is the creation time (birth time) of the rule or marker when available. Otherwise, it is the modification time. Use it to put the persistence mechanism on the incident timeline.
 - Use the file counts and all errors to check coverage. `dirs_scanned_count > 0` alone does not show an empty configuration.
-- Binary plist rules and non-UTF-8 content are preserved faithfully as base64; Kangal reads every file whole, also a large file.
+- Kangal keeps binary plist rules and non-UTF-8 content as base64. Kangal reads every file whole, even a large file.
 
 ## Field reference
 
@@ -58,7 +58,7 @@ Forensic considerations:
 
 **Source:** Derived — file birth time (creation), falling back to modification time.
 
-The creation time of the rule/marker file on disk. Use it to put the persistence artifact on the timeline. For the status, `collection_error` and `excluded_entry` records this is the collection time. If entry metadata is unavailable, the partial record also uses collection time.
+The creation time of the rule or marker file on disk. Use it to put the persistence artifact on the timeline. For the status, `collection_error` and `excluded_entry` records, this time is the collection time. If entry metadata is unavailable, the partial record also uses the collection time.
 
 ### `event_time_desc`
 
@@ -89,49 +89,49 @@ Symbolic links and non-regular files have metadata only. Read failures produce p
 
 **collection_status conditions**
 
-Zero relevant file counts with `partial: false` support an empty result for the configured paths. Missing paths do not prove daemon removal. Status time dates collection, not a source event.[^implementation]
+Zero relevant file counts with `partial: false` support an empty result for the configured paths. Missing paths do not prove daemon removal. The status time is the collection time. It is not the time of a source event.[^implementation]
 
 ### `data.path`
 
 **Source:** Derived — absolute path of the enumerated entry.
 
-The artifact's location as scanned (before symlink resolution).
+The location of the artifact as scanned, before symlink resolution.
 
 ### `data.canonical_source_path`
 
 **Source:** Derived — `filepath.EvalSymlinks(path)` when resolution succeeds (falls back to `path` on error).
 
-The symlink-resolved real path, used for de-duplication. Kangal includes this field only when entry metadata is available. For symlink entries this is the symlink path itself (the target is not resolved).
+The symlink-resolved real path, for de-duplication. Kangal includes this field only when entry metadata is available. For a symlink entry, this value is the symlink path itself, because Kangal does not resolve the target.
 
 ### `data.rule_name`
 
 **Source:** Derived — base name of a rule file.
 
-File name of the rule plist (e.g. `SampleRules.plist`). Present on `rule_file` records.
+File name of the rule plist, for example `SampleRules.plist`. Present on `rule_file` records.
 
 ### `data.client_name`
 
 **Source:** Derived — base name of a client marker.
 
-The client identifier whose presence arms the emond daemon (e.g. `com.apple.emondClient.startupItem`). Present on `client_marker` records.
+The client identifier whose presence arms the emond daemon, for example `com.apple.emondClient.startupItem`. Present on `client_marker` records.
 
 ### `data.file`
 
 **Source:** Filesystem `lstat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Only when entry metadata is available. `sha1` in the object is the same value as `data.content_sha1`, only when Kangal read the whole file and the opened file matched the `lstat`.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the file, from its `lstat`. Only when entry metadata is available. `sha1` in the object has the same value as `data.content_sha1`. It is present only when Kangal read the whole file and the opened file matched the `lstat`.
 
 ### `data.content_raw`
 
 **Source:** Rule/marker file bytes.
 
-Captured file content when valid UTF-8 (XML plist rules, text). The complete rule content requested for analysis.
+Captured file content, when the content is valid UTF-8 (XML plist rules, text). The complete rule content requested for analysis.
 
 ### `data.content_base64`
 
 **Source:** Rule/marker file bytes.
 
-Base64 of the file content, emitted instead of `content_raw` when the bytes are not valid UTF-8 (binary plists). Accompanied by `content_binary: true`. When the read fails after some bytes, it holds those bytes.
+Base64 of the file content. Kangal emits it instead of `content_raw` when the bytes are not valid UTF-8 (binary plists). The record then also has `content_binary: true`. When the read fails after some bytes, this field holds those bytes.
 
 ### `data.content_prefix_sha1`, `data.content_original_length`, `data.content_truncated`
 
@@ -143,7 +143,7 @@ Included only when the read fails after some bytes. `content_base64` holds the b
 
 **Source:** Derived.
 
-`true` when file content was non-UTF-8 and therefore emitted as `content_base64` rather than `content_raw`.
+`true` when the file content was not UTF-8, so Kangal emitted it as `content_base64` instead of `content_raw`.
 
 ### `data.content_sha1`
 
@@ -161,7 +161,7 @@ Number of captured content bytes.
 
 **Source:** Rule file — full decoded property list.
 
-The complete, dynamically-parsed rule structure (every key/element preserved). Present on `rule_file` records whose content decoded successfully. Nested `<data>`, `<date>` and NaN or infinite `<real>` values are formatted as described in [Data formatting](#data-formatting).
+The complete rule structure, parsed dynamically, with every key and element. Present on `rule_file` records whose content decoded. Nested `<data>`, `<date>` and NaN or infinite `<real>` values use the formats in [Data formatting](#data-formatting).
 
 Fields below occur only with their parent object. A metadata failure has no `canonical_source_path`, name, or `file` object.
 
@@ -171,19 +171,19 @@ The source `data.plist` keeps every source key, including unknown keys. Common r
 
 **Source:** Derived — number of rules in the decoded plist.
 
-Set to the element count when the rule file's top-level plist is an array, or `1` when the top level is a single rule dictionary. Absent when the top-level plist is some other type (an unexpected shape is logged at `Debug`).
+The element count when the top-level plist of the rule file is an array, or `1` when the top level is a single rule dictionary. Absent when the top-level plist has another type. Kangal logs an unexpected shape at `Debug`.
 
 ### `data.plist_error`
 
 **Source:** Derived — plist decoder error.
 
-Present on a `rule_file` record when the content could not be decoded as a plist. The raw content is still captured in `content_raw`/`content_base64`; `data.plist` is absent. The status counts these records in `plist_unparsed_count`. No evidence is lost, so they do not set `partial`.
+Present on a `rule_file` record when Kangal could not decode the content as a plist. The raw content is still in `content_raw` or `content_base64`, and `data.plist` is absent. The status counts these records in `plist_unparsed_count`. No evidence is lost, so these records do not set `partial`.
 
 ### `data.integrity_issues`
 
 **Source:** Derived.
 
-Kangal includes this field only when signals exist. List of integrity signals, e.g. `symbolic_link`, `non_regular_file`, or `opened_file_*_mismatch` (lstat vs. post-open fstat divergence).
+Kangal includes this field only when signals exist. A list of integrity signals, for example `symbolic_link`, `non_regular_file`, or `opened_file_*_mismatch` (a divergence between the lstat and the fstat after the open).
 
 ### `data.read_error`
 
@@ -195,7 +195,7 @@ Reason Kangal did not read the content (symbolic link, non-regular file, or I/O 
 
 **Source:** Derived.
 
-`true` on a record whose evidence is incomplete. This is an entry that Kangal could not stat or read. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
+`true` on a record whose evidence is incomplete: an entry that Kangal could not stat or read. Other records do not include this field. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.rules_dirs`
 
@@ -213,7 +213,7 @@ Only status records contain these lists.
 
 **Source:** Derived — counters (status record).
 
-Number of configured target roots read. On a finished scan, this count plus `dirs_excluded`, `symlink_dirs_excluded` and the root `collection_error` records equals the number of configured roots.
+Number of configured target roots that Kangal read. On a finished scan, this count plus `dirs_excluded`, `symlink_dirs_excluded` and the root `collection_error` records equals the number of configured roots.
 
 ### `data.dirs_excluded`
 
@@ -225,7 +225,7 @@ Number of configured target roots that do not exist. An absent root is the usual
 
 **Source:** Derived — counters (status record).
 
-Number of subdirectory descent attempts. A failure after descent can give a `collection_error` record.
+Number of attempts to descend into a subdirectory. A failure after descent can give a `collection_error` record.
 
 ### `data.symlink_dirs_excluded`
 
@@ -255,7 +255,7 @@ Number of processed symlink entries. Kangal keeps their metadata and does not re
 
 **Source:** Derived — per-source counters (status record).
 
-Number of entry-stat failures and regular-file read failures. Each one has a `read` issue. Entries collected with metadata only do not increase this count. A value above 0 sets `partial`.
+Number of entry-stat failures and regular-file read failures. Each one has a `read` issue. Entries that Kangal collected with metadata only do not increase this count. A value above 0 sets `partial`.
 
 ### `data.error_records_emitted`
 
@@ -285,7 +285,7 @@ Failure description. It starts with the stage. `lstat` means that the directory 
 
 **Source:** Directory enumeration (`excluded_entry` record).
 
-Why Kangal left the directory out, with the symbolic link target.
+The reason that Kangal left the directory out, with the symbolic link target.
 
 ### `data.plist.<binary_value>.length`
 
@@ -313,7 +313,7 @@ Fields for the indicated record kind.
 
 ## Retention period
 
-emond rules and client markers persist on disk indefinitely until removed. There is no automatic expiry; their presence is the artifact.
+emond rules and client markers stay on disk until removal. There is no automatic expiry. Their presence is the artifact.
 
 ## Example output
 

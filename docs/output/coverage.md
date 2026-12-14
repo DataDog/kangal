@@ -7,9 +7,9 @@ the implementation and the diagrams.
 ## Filesystem walker
 
 One Darwin metadata walk supplies candidates to four modules. The walker
-selects the start directories, reads metadata, and sends entries to the
-modules. Each module parses artifacts
-and makes evidence records. For the data flow diagram, see
+selects the start directories, reads metadata and sends entries to the
+modules. Each module parses artifacts and makes evidence records. For the
+data flow diagram, see
 [Shared Darwin filesystem walker](../ARCHITECTURE.md#shared-darwin-filesystem-walker).
 
 | Module | Shared input and module responsibility |
@@ -25,9 +25,11 @@ Each module that uses the walk has its own rules for the directories that it
 needs. The shared walk enters a directory if any selected module needs it.
 The narrow rules of one module do not remove entries from the input of a
 module with broader rules.
+
 The timeline uses startup-disk scope. Mounts outside that scope and validated
-duplicate firmlinks are boundary entries. The timeline does not receive their descendants,
-even when another selected module needs those directories.
+duplicate firmlinks are boundary entries. The timeline does not receive their
+descendants, even when another selected module needs those directories.
+
 A firmlink entry can be missing on this Mac. One side does not exist, and
 the other side is a directory or also does not exist. An example is
 `/AppleInternal`. Then the timeline gets an issue of kind
@@ -41,17 +43,18 @@ not let a module follow the target. The module pages explain target handling.
 
 **Metadata and coverage**
 
-Each candidate keeps the full metadata observation. An unavailable
-value is `null`; a returned zero stays zero. On APFS, the device ID that the
-walker records can be different from the device ID that `stat` gives. Each observation keeps its own device meaning.
-Module content readers use their own integrity checks without replacing the
-walker observation.
+Each candidate keeps the full metadata observation. An unavailable value is
+`null`. A returned zero stays zero. On APFS, the device ID that the walker
+records can be different from the device ID that `stat` gives. Each
+observation keeps its own device meaning. Module content readers use their
+own integrity checks. These checks do not replace the walker observation.
 
-Each consumer summary lists every issue. The timeline also receives every non-symlink coverage failure.
-Its module emits coverage records for those failures and terminal source failures.
-A path that macOS protects gets an `excluded_entry` record, not a coverage
-record. A `firmlink_not_present` issue gets no record.
-Symlink non-traversal alone does not make status partial.
+Each consumer summary lists every issue. The timeline also receives every
+coverage failure that is not about a symlink. The timeline module emits
+coverage records for those failures and for terminal source failures. A path
+that macOS protects gets an `excluded_entry` record instead of a coverage
+record. A `firmlink_not_present` issue gets no record. A symlink that the
+walker does not follow does not make the status partial by itself.
 Do not use missing coverage as proof that an artifact does not exist.
 
 **Paths that macOS protects**
@@ -59,7 +62,8 @@ Do not use missing coverage as proof that an artifact does not exist.
 macOS does not let root with Full Disk Access read data vaults and some other
 paths. The walker does not enter such a directory. The timeline keeps its
 entry record. Each module that uses the walker, and whose route needs that
-subtree, writes one `excluded_entry` record for the path. Its status record counts the path one time, in
+subtree, writes one `excluded_entry` record for the path. The status record
+of that module counts the path one time, in
 `data_vaults_excluded` or `protected_by_macos_excluded`. These paths do not
 set `partial`. The rules are in
 [Paths that macOS protects](status-record.md#paths-that-macos-protects).
@@ -79,7 +83,7 @@ contain these paths.
 
 **Live collection limits**
 
-Collection is live, not an atomic snapshot. Metadata and content can have
+Collection is live. It is not an atomic snapshot. Metadata and content can have
 different observation times. Path checks cannot detect every replacement between observations.
 An `all` collection includes the timeline and can produce millions of records
 and tens of GB.
@@ -89,9 +93,9 @@ The status keys of the walker are in
 
 ## Unified Log provider
 
-The selected Unified Log modules share one log process. A broad
-query can supply both `unifiedlogs` and `connected_devices`; the focused module
-applies its own device filter. `sudo_history` uses the focused
+The selected Unified Log modules share one log process. A broad query can
+supply both `unifiedlogs` and `connected_devices`. The focused module applies
+its own device filter. `sudo_history` uses the focused
 `sudo_commands` query. When you select two or more modules with different
 focused queries, Kangal runs one query that matches the events of all of them.
 Each focused module receives only its own matches.
@@ -101,7 +105,7 @@ A combined query delivers each malformed line to every focused consumer that is
 reading.
 Source counts and the counts that each module receives have different meanings. A broad or combined
 trailer count is not a focused device count.
-The query has no provider-specific timeout; the collection context can cancel it.
+The query has no provider-specific timeout. The collection context can cancel it.
 
 The status keys of the provider are in
 [Unified Log status keys](status-record.md#unified-log-status-keys).
@@ -139,7 +143,7 @@ The modules with discovery status use these common issue kinds:
 | `kind` | Meaning |
 |---|---|
 | `shared_home` | Several accounts give this home. Each other account has an issue whose `account` gives its directory-service name. The `path` is the home as discovery gives it. The `error` text names the account. |
-| `home_without_account` | Only the file system gives this home. No issue of this kind is reported when `dscl` fails. |
+| `home_without_account` | Only the file system gives this home. When `dscl` fails, discovery reports no issue of this kind. |
 | `home_symlink` | The home path is a symlink. Discovery does not follow it. |
 | `home_not_directory` | The home path is not a directory. |
 | `home_unreadable` | Discovery cannot `lstat` the home path. In the shared home discovery of the system modules, a home that macOS protects gets an `excluded_entry` record instead of this issue. See [Paths that macOS protects](status-record.md#paths-that-macos-protects). |

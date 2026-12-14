@@ -33,18 +33,18 @@ One matching database row selected by the schema heuristic.
 
 ### File metadata record
 
-File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. After a read that stops with an error after some bytes, it keeps the bytes read and has `evidence_partial: true`. For a root of another type, it keeps the file bytes.
+File metadata after a plist open or read failure, after a decode failure, or for a root that is not an array or a dictionary. After a decode failure, the record keeps all the file bytes and the decode error. After a read that stops with an error after some bytes, it keeps the bytes that Kangal read and has `evidence_partial: true`. For a root of another type, it keeps the file bytes.
 
 ### `excluded_entry`
 
-One record for each artifact path that is a symbolic link: `~/Library/Safari/PushNotifications.plist`, `~/Library/Safari/PerSitePreferences.db` and the database sidecars. Kangal does not follow a symbolic link, by design, also when its target does not exist. Fields:
+One record for each artifact path that is a symbolic link: `~/Library/Safari/PushNotifications.plist`, `~/Library/Safari/PerSitePreferences.db` and the database sidecars. Kangal does not follow a symbolic link, by design, even when its target does not exist. Fields:
 
 - `record_kind`: `excluded_entry`.
 - `path`: the path of the link.
 - `reason`: `symlink not followed`.
-- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target. When Kangal cannot read the target, `symlink_target` is `null` and `symlink_target_error` gives the error.
 
-The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
+The record uses the start time of the run as `event_time` and `collected`, with `collection_time (excluded entry)`. `username` is the account of the home directory. The record does not set `partial`, and it counts in `symlinks_excluded`.
 
 A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
 
@@ -52,7 +52,7 @@ A path that macOS protects also gets an `excluded_entry` record. Kangal uses the
 
 `data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
 
-`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags. `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
 
 Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags.
 
@@ -65,7 +65,7 @@ One record for each failed source. The run continues with the next source. Field
 - `path`: the source path.
 - `error`: the step that failed and the error text, as `<step>: <error>`. The step is one of `stat`, `open`, `read`, `stage`, `query`.
 
-The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
+The record uses the start time of the run as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
 ### `collection_status`
 
@@ -81,13 +81,13 @@ The module ends with one standard status record. See [Status record](../../outpu
 - `row_scan_errors`: the number of database rows that Kangal could not scan. Each row also gives a `row_scan` issue.
 - `table_errors`: the number of database tables whose column list or rows Kangal could not read. Each table also adds text to `source_errors`.
 - `sidecar_copy_errors`: the number of database sidecar files that exist but did not copy. Each file also gives a `sidecar_copy` issue.
-- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, even when they are 0. They do not set `partial`.
 
 A plist root that is not an array or a dictionary gives an `unsupported_schema` issue.
 
 ## Data formatting
 
-A plist dictionary produces one flattened aggregate record. Arrays under `PushNotifications`, `Notifications` and `Sites` also produce per-item records. Thus the same source values can occur in multiple records. A top-level array produces per-item records. An unsupported scalar root produces file metadata and an `unsupported_schema` issue.
+A plist dictionary produces one flattened aggregate record. Arrays under `PushNotifications`, `Notifications` and `Sites` also produce one record for each item. Thus the same source values can occur in more than one record. A top-level array produces one record for each item. An unsupported scalar root produces file metadata and an `unsupported_schema` issue.
 
 An open or read failure after `Stat` produces a `collection_error` record and file metadata. A decode failure produces file metadata that keeps the file bytes. A failed `Stat` produces a `collection_error` record, except for an absent file.
 
@@ -103,11 +103,24 @@ A column list or row query failure stops only that table. It adds to `table_erro
 
 Empty output with `partial: false` does not prove that no permissions exist.
 
-Kangal does not follow a symbolic link at `PushNotifications.plist`, by design. The link gives an `excluded_entry` record, also when its target does not exist. It is not an absent file, and it does not set `partial`. Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded: it gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
+Kangal does not follow a symbolic link at `PushNotifications.plist`, by design. The link gives an `excluded_entry` record, even when its target does not exist. The link is not an absent file, and it does not set `partial`.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Kangal opens the file without following a symbolic link, and the open file must be a regular file. A FIFO or another file type gives an `open` failure, and Kangal does not read it. A file that becomes a symbolic link or another file after the `Lstat` also gives an `open` failure. Its error text starts with `opened_file_mismatch`, and the failure sets `partial`. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded. It gives a `stat` failure whose error text has `opened_file_mismatch`, and the failure sets `partial`.
 
-Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings; byte arrays become base64 strings.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This copy is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file.
+
+A symbolic link at the database path or at a sidecar is excluded by design, even when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it.
+
+These changes after the `Lstat` are not excluded:
+
+- A database that becomes a symbolic link or another file gives a `stage` failure whose error text has `opened_file_mismatch`.
+- A sidecar that becomes a symbolic link or another file gives a `sidecar_copy` issue.
+- At the database path, a symbolic link that changes before Kangal reads its target gives a `stat` failure whose error text has `opened_file_mismatch`.
+- At a sidecar, a symbolic link that changes before Kangal reads its target gives a `sidecar_copy` issue.
+
+A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+
+Plist dictionaries become dot-separated leaf keys under `data`. Array indexes use decimal numbers. Dates become time strings. Byte arrays become base64 strings.
 
 Other leaves keep their JSON type: string, number, boolean or null. Empty containers have no leaf keys. Source keys can replace `plist_index` or `container`, including their types.
 
@@ -115,9 +128,9 @@ Dots in source keys can collide with generated paths. These fields do not guaran
 
 The parser tests date-key substrings in this order: `dateadded`, `start`, `added`, `lastupdated`, `timestamp`, `time`, `date`. It selects a plist date from the first matching group. Selection within a group is unspecified because Go map order is unspecified. If no key matches, it selects any plist date before the fallback.
 
-The plist fallback is file modification time. The label stays `notification permission time`, including that fallback. Metadata-only records use `artifact file mtime`. Database rows use current time for each row and `collection time`. None shows a permission-change time.
+The plist fallback is the file modification time. The label stays `notification permission time`, also for that fallback. Metadata-only records use `artifact file mtime`. Database rows use the current time for each row, with `collection time`. None of these times shows a permission-change time.
 
-SQLite `value` keeps its scanned type. Byte arrays become base64 strings; SQL NULL becomes null. Numbers stay numbers.
+SQLite `value` keeps its scanned type. Byte arrays become base64 strings, and SQL NULL becomes null. Numbers stay numbers.
 
 ## Field reference
 
@@ -137,7 +150,7 @@ Kangal module name and `browser` category.
 
 **Source:** Kangal record construction
 
-Collection identifier; empty before collection assigns it.
+Collection identifier. Empty before collection assigns it.
 
 ### `hostname`
 
@@ -149,7 +162,7 @@ Host name from Kangal.
 
 **Source:** Kangal record construction
 
-Base name of the source home directory. This does not verify account ownership.
+Base name of the source home directory. This value does not verify account ownership.
 
 ### `collected`
 
@@ -161,7 +174,7 @@ UTC time when Kangal builds the record.
 
 **Source:** Kangal record construction
 
-UTC time selected as described in Data formatting.
+UTC time that Kangal selects as described in Data formatting.
 
 ### `event_time_desc`
 
@@ -201,31 +214,31 @@ The database field meanings depend on the source schema. A plist can contain the
 
 **Source:** Kangal record construction
 
-Zero-based source array index; missing from aggregate records.
+Zero-based source array index. Missing from aggregate records.
 
 ### `data.container`
 
 **Source:** Kangal record construction
 
-Source array key; missing from top-level arrays and aggregate records.
+Source array key. Missing from top-level arrays and aggregate records.
 
 ### `data.<dot path>`
 
 **Source:** Kangal record construction
 
-Any plist leaf; see Data formatting. No source leaf has a fixed type enforced by Kangal.
+Any plist leaf. See Data formatting. Kangal enforces no fixed type on a source leaf.
 
 ### `data.path`
 
 **Source:** Kangal record construction
 
-Artifact path; metadata-only records.
+Artifact path, on metadata-only records.
 
 ### `data.file`
 
 **Source:** `lstat` of the plist
 
-The [file metadata object](../../output/record-schema.md#file-metadata-object) of `PushNotifications.plist`, from the `lstat` that Kangal runs before the read; metadata-only records. Its `modified_time` is the `event_time`.
+The [file metadata object](../../output/record-schema.md#file-metadata-object) of `PushNotifications.plist`, from the `lstat` that Kangal runs before the read. On metadata-only records. Its `modified_time` is the `event_time`.
 
 ### `data.plist_base64`
 
@@ -249,31 +262,31 @@ The number of file bytes that Kangal read. It is on the same records as `plist_b
 
 **Source:** Plist decoder
 
-The decode error text. It is on the metadata record after a decode failure only.
+The decode error text. It is on the metadata record only after a decode failure.
 
 ### `data.table`
 
 **Source:** Kangal record construction
 
-Database table name; database records only.
+Database table name. Database records only.
 
 ### `data.domain`
 
 **Source:** Kangal record construction
 
-Selected domain column; database records only.
+Selected domain column. Database records only.
 
 ### `data.preference`
 
 **Source:** Kangal record construction
 
-Selected key column; database records only.
+Selected key column. Database records only.
 
 ### `data.value`
 
 **Source:** Kangal record construction
 
-Selected value column; bytes become base64 strings. Database records only.
+Selected value column. Bytes become base64 strings. Database records only.
 
 ## Example output
 

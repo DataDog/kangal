@@ -10,13 +10,17 @@
 
 ### Evidence context
 
-The `at` service stores commands for scheduled execution. Job files can exist even when `atrun` is disabled. Job spool files and transient command output are different evidence sources.[^1][^2][^3][^4] Mode bits and queue state can suggest processing; they do not prove execution or completion.[^5][^6]
+The `at` service stores commands for scheduled execution. Job files can exist even when `atrun` is disabled. Job spool files and transient command output are different evidence sources.[^1][^2][^3][^4] Mode bits and queue state can suggest processing. They do not prove execution or completion.[^5][^6]
 
 ### What Kangal collects
 
-Kangal reads job and output spools, access-control files, the `atq` queue, and `atrun` state. It compares queue entries with files and keeps command failures and unmatched jobs. It does not follow links for content reads.
+Kangal reads job and output spools, access-control files, the `atq` queue, and `atrun` state. It compares queue entries with files and keeps command failures and unmatched jobs. Kangal does not follow links when it reads content.
 
-A source that Kangal cannot read gets a `collection_error` record and an entry in the status `source_errors`. A file whose content Kangal cannot read keeps its record with `read_error` and `evidence_partial: true`. The module counts an absent source in `artifacts_excluded`. Two directory paths can resolve to the same directory, for example `/var/at/jobs` and `/private/var/at/jobs`. Kangal reads that directory one time. Empty output does not prove full queue coverage. Job bodies and command output can contain secrets.
+A source that Kangal cannot read gets a `collection_error` record and an entry in the status `source_errors`. A file whose content Kangal cannot read keeps its record, with `read_error` and `evidence_partial: true`. The module counts an absent source in `artifacts_excluded`.
+
+Two directory paths can resolve to the same directory, for example `/var/at/jobs` and `/private/var/at/jobs`. Kangal reads that directory one time.
+
+Empty output does not prove full queue coverage. Job bodies and command output can contain secrets.
 
 ## Record kinds
 
@@ -32,11 +36,13 @@ One job spool entry or an unmatched queue entry. For malformed filenames, Kangal
 
 ### `atrun_daemon`
 
-One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` command result (`atq_command_*`, `atq_invoked_at`, `atq_jobs_parsed`, `atq_unparsed_lines`, `atq_output_raw`, `atq_stderr`). Kangal writes it after the file stages. An error or a cancellation before that point stops the record.
+One record per run with the `atrun` launchd state (`at_daemon`) and the `atq` command result (`atq_command_*`, `atq_invoked_at`, `atq_jobs_parsed`, `atq_unparsed_lines`, `atq_output_raw`, `atq_stderr`). Kangal writes it after the file stages. If an error or a cancellation occurs before that point, Kangal does not write the record.
 
 ### `collection_error`
 
-One record for each source that failed. It has the [standard `collection_error` fields](../output/status-record.md). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory. The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
+One record for each source that failed. It has the [standard `collection_error` fields](../output/status-record.md). `source` is the path, `launchctl` or `atq`. `error` is `<stage>: <error text>`, for example `read_dir: open /private/var/at/jobs: permission denied`. `path` is present only for a file or a directory.
+
+The file sources are the access-control files, the job and output spool directories, and the files in them that Kangal cannot `lstat`. The other sources are the atrun plist, the override plist, `launchctl print-disabled system` and `atq`.
 
 These are not source failures:
 
@@ -57,24 +63,24 @@ This module adds:
 - `artifacts_excluded`: the number of access-control files and spool directories that do not exist.
 - `read_errors`: the number of files whose content Kangal could not read. Each record has `read_error` and `evidence_partial: true`.
 - `at_c_command_errors`: the number of `at -c` failures on jobs that have no spool file content in the record. Each record has `at_c_command_error` and `evidence_partial: true`.
-- `atrun_plist_unparsed_count`: 1 when the atrun plist does not decode, but `at_daemon.plist_read_evidence` keeps its bytes. This does not set `partial`.
+- `atrun_plist_unparsed_count`: 1 when the atrun plist does not decode, but `at_daemon.plist_read_evidence` keeps its bytes. This count does not set `partial`.
 
 `source_errors` has one entry for each failed source. The key is the path, `atq` or `launchctl`. `source_issues` can have these kinds:
 
 - `read`: Kangal found the file but could not read its content. The item record has `read_error`.
 - `at_c`: `at -c` failed for a job with no spool file content in the record. The job record has `at_c_command_error`.
 - `enrichment`: `at -c` failed for a job whose spool file content is in the record. The record keeps the spool file content, so no evidence is missing.
-- `stderr`: `atq` exited 0 and wrote stderr. The `atrun_daemon` record keeps it in `atq_stderr`, so no evidence is missing. This does not set `partial`.
+- `stderr`: `atq` exited 0 and wrote stderr. The `atrun_daemon` record keeps it in `atq_stderr`, so no evidence is missing. This issue does not set `partial`.
 
 ## Data formatting
 
-- **Filename decoding (Apple):** `sscanf("%c%5lx%8lx")` → queue + 5 hex job id + 8 hex schedule, e.g. `a0001a019bdcd2`.
+- **Filename decoding (Apple):** Kangal decodes the filename with `sscanf("%c%5lx%8lx")`. The result is the queue, a 5-digit hex job ID and an 8-digit hex schedule. Example: `a0001a019bdcd2`.
 - **Body parsing (phased):** Kangal parses the body in four phases. The first phase is the preamble: `#!`, `# atrun`, `# mail`, `umask`, and Apple `export VAR=value` lines with physical-line continuations. The second phase is the generated `cd … || { … }` wrapper, also with a multiline working directory. The third phase is the `OLDPWD` boilerplate after the wrapper. The last phase is the user command lines.
-- **Execution state:** derived from mode bits and decoded schedule (`queued`, `queued_due`, `processed`, `processed_pending_unlink`, `not_executable`).
-- **Reconciliation:** `seen_in_file` / `seen_in_atq` with fingerprint `queue|job_id` or POSIX `job_id|decimal` when queue is absent.
-- **Command enrichment:** `/usr/bin/atq -v` once per run and `/usr/bin/at -c` per job reference; failures captured without aborting collection. `at_c_job_ref` is the exact argument passed to `at -c` (usually the spool filename).
+- **Execution state:** Kangal derives the state from the mode bits and the decoded schedule (`queued`, `queued_due`, `processed`, `processed_pending_unlink`, `not_executable`).
+- **Reconciliation:** Kangal sets `seen_in_file` / `seen_in_atq` with the fingerprint `queue|job_id`. When the queue is absent, Kangal uses the POSIX fingerprint `job_id|decimal`.
+- **Command enrichment:** Kangal runs `/usr/bin/atq -v` once per run and `/usr/bin/at -c` once for each job reference. Kangal records command failures and does not stop the collection. `at_c_job_ref` is the exact argument passed to `at -c`, usually the spool filename.
 - **Whole reads:** Kangal reads job, control and output spool files whole. It keeps all of the `atq` and `at -c` stdout, and all of their stderr in the error text. The stderr of an `atq` run that exits 0 is in `atq_stderr`.
-- **`.SEQ` control file:** best-effort `seq_value_hex` / `seq_value_decimal` / `seq_parse_error`.
+- **`.SEQ` control file:** Kangal tries to parse the file. The result fields are `seq_value_hex` / `seq_value_decimal` / `seq_parse_error`.
 
 ## Field reference
 
@@ -112,7 +118,7 @@ File path. Command-only jobs and `atrun_daemon` do not have this field.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Path used for deduplication. For a symlink, this is the link path, not its target. Command-only jobs and `atrun_daemon` do not have this field.
+Path used for deduplication. For a symlink, the field holds the link path, not the target path. Command-only jobs and `atrun_daemon` do not have this field.
 
 ### `data.job_filename`
 
@@ -160,7 +166,7 @@ SHA-1 of all content, read with no error. Not included on read error.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Read failure, link refusal, or integrity failure. Content fields are included on failure only when the read fails after some bytes (see `content_base64`).
+Read failure, link refusal, or integrity failure. On failure, the record includes content fields only when the read fails after some bytes (see `content_base64`).
 
 ### `data.content_base64`
 
@@ -178,13 +184,13 @@ Included only when the read fails after some bytes. `content_base64` holds the b
 
 **Source:** Collection result
 
-`true` when the record misses evidence. One cause is a failed content read. Other causes are an `at -c` failure for a job with no spool file content, and an atrun plist that Kangal did not read. Other records do not include this field. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
+`true` when the record is missing evidence. One cause is a failed content read. Other causes are an `at -c` failure for a job with no spool file content, and an atrun plist that Kangal did not read. Other records do not include this field. A symbolic link that Kangal does not follow does not set it. The status counts these records in `evidence_partial_emitted`.
 
 ### `data.integrity_issues`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Included for detected link, owner, or opened-file mismatches. It is not an exhaustive integrity assessment.
+Included for detected link, owner, or opened-file mismatches. The field is not a full integrity assessment.
 
 ### `data.seq_value_hex`
 
@@ -202,7 +208,7 @@ Failure to parse `.SEQ`, when applicable.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Successfully parsed `.SEQ` value; not included on parse failure.
+Parsed `.SEQ` value. Not included on parse failure.
 
 ### `data.seen_in_file`
 
@@ -220,7 +226,7 @@ Whether the job has matching queue evidence. Included on jobs.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Result of selected file integrity checks. Links, multiple hardlinks, and body/file owner mismatches can fail these checks. This does not cover every `atrun` or execution policy.
+Result of selected file integrity checks. Links, multiple hardlinks, and body/file owner mismatches can fail these checks. The checks do not cover every `atrun` or execution policy.
 
 ### `data.spool_executable`
 
@@ -232,13 +238,13 @@ Whether the owner-execute mode bit is set. File-backed jobs only.
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Owner-readable without owner-execute permission. File-backed jobs only. Other software can change mode bits; this is not proof of execution.
+Owner-readable without owner-execute permission. File-backed jobs only. Other software can change mode bits. The field does not prove execution.
 
 ### `data.execution_state`
 
 **Source:** Job, control, or output spool artifact and collection result
 
-File-backed jobs: `queued`, `queued_due`, `processed`, `processed_pending_unlink`, or `not_executable`. These are mode/schedule inferences.
+File-backed jobs: `queued`, `queued_due`, `processed`, `processed_pending_unlink`, or `not_executable`. Kangal infers these values from the mode bits and the schedule.
 
 ### `data.queue`
 
@@ -280,7 +286,7 @@ Text after the decoded filename components, when available.
 
 **Source:** Job spool filename or queue output
 
-Filename decoding failure. The job record is kept.
+Filename decoding failure. Kangal keeps the job record.
 
 ### `data.job_id`
 
@@ -364,7 +370,7 @@ Queue and job-ID comparison key. POSIX queue output without a queue uses the job
 
 **Source:** Job, control, or output spool artifact and collection result
 
-Reason file and command evidence could not be matched. Ambiguous matches are not proof of an absent file.
+Reason that Kangal could not match the file and command evidence. An ambiguous match does not prove that the file is absent.
 
 ### `data.atq_job_id`
 
@@ -394,7 +400,7 @@ Queue from command output, when available.
 
 **Source:** `atq` output or command result
 
-Account from command output, when available. Record username selection uses this account before body-UID lookup or file ownership; it is not authenticated attribution.
+Account from command output, when available. When Kangal selects the record username, it prefers this account over the body-UID lookup and file ownership. The account is not authenticated attribution.
 
 ### `data.atq_status`
 
@@ -430,7 +436,7 @@ Number of possible file matches for an ambiguous POSIX job. Included when greate
 
 **Source:** `atq` output or command result
 
-Command provenance on `atrun_daemon` and file/command-only jobs, when available: `/usr/bin/atq -v`.
+Command provenance on `atrun_daemon`, file-backed jobs and command-only jobs, when available: `/usr/bin/atq -v`.
 
 ### `data.atq_command_error`
 
@@ -442,13 +448,13 @@ Command failure on `atrun_daemon` or file-backed jobs. Command-only jobs do not 
 
 **Source:** `atq` output or command result
 
-`atrun_daemon` only. Always included; false when disabled or no result exists.
+`atrun_daemon` only. Always included. False when disabled or when no result exists.
 
 ### `data.atq_invoked_at`
 
 **Source:** `atq` output or command result
 
-Queue-command invocation time. `atrun_daemon` only; not included when unavailable.
+Queue-command invocation time. `atrun_daemon` only. Not included when unavailable.
 
 ### `data.atq_output_raw`, `data.atq_output_raw_base64`
 
@@ -460,19 +466,19 @@ All non-empty queue-command output. `atq_output_raw` holds valid UTF-8 text. `at
 
 **Source:** `atq` command result
 
-All stderr of an `atq` run that exited 0. `atq_stderr` holds valid UTF-8 text. `atq_stderr_base64` holds the bytes in base64 when they are not valid UTF-8. `atrun_daemon` only. Absent when stderr is empty or the run failed: a failed run keeps its stderr in `atq_command_error`.
+All stderr of an `atq` run that exited 0. `atq_stderr` holds valid UTF-8 text. `atq_stderr_base64` holds the bytes in base64 when they are not valid UTF-8. `atrun_daemon` only. Absent when stderr is empty or the run failed. A failed run keeps its stderr in `atq_command_error`.
 
 ### `data.atq_jobs_parsed`
 
 **Source:** `atq` output or command result
 
-Positive parsed-job count. `atrun_daemon` only; not included at zero.
+Positive parsed-job count. `atrun_daemon` only. Not included at zero.
 
 ### `data.atq_unparsed_lines`
 
 **Source:** `atq` output or command result
 
-Positive unparsed-line count. `atrun_daemon` only; not included at zero.
+Positive unparsed-line count. `atrun_daemon` only. Not included at zero.
 
 ### `data.at_c_source`
 
@@ -484,7 +490,7 @@ Job-body command source: `live_at_command_by_job_ref`, when available.
 
 **Source:** `at -c` command result
 
-Exact job argument passed to `at -c`. Uses the full spool filename when known, otherwise the decimal job ID.
+Exact job argument passed to `at -c`. Kangal uses the full spool filename when it is known. Otherwise, Kangal uses the decimal job ID.
 
 ### `data.at_c_command_invocation`
 
@@ -520,7 +526,7 @@ True when the file record fails the selected checks. Not included when false.
 
 **Source:** launchd command output or daemon/override plist
 
-Launchd/atrun state on jobs and `atrun_daemon`, when resolved.
+Launchd and atrun state on jobs and `atrun_daemon`, when resolved.
 
 ### `data.at_daemon.loaded`
 
@@ -604,21 +610,13 @@ Fallback override plist read error. This field is absent when it is empty.
 
 **Source:** Read of the atrun plist for the `Disabled` fallback
 
-Present when the fallback read or parse fails. `path` identifies the file.
-`parse_error` gives the error. `evidence_partial` is `true` only when bytes are lost:
-the read failed after some bytes or kept no bytes.
-When the read fails, the `atrun_daemon` record and
-each `job` record set `data.evidence_partial` to `true`. The status
-`source_errors` also has an entry under the plist path. When the plist does not
-decode but the container keeps all its bytes, the status counts it in
-`atrun_plist_unparsed_count`.
+Present when the fallback read or parse fails. `path` identifies the file. `parse_error` gives the error. `evidence_partial` is `true` only when bytes are lost: the read failed after some bytes or kept no bytes.
 
-The container keeps bytes in `plist_raw_base64`: all bytes, or the bytes read before a read error.
-`plist_raw_original_length` gives the full byte count or the initial `Fstat` size.
-A finished read has `plist_raw_sha1`. A read that failed after some bytes has
-`plist_raw_prefix_sha1` and `plist_raw_truncated: true` instead.
-The prefix hash is not a full-file hash. A concurrent change can make the initial size stale.
-Devices and FIFOs have no bytes that Kangal kept.
+When the read fails, the `atrun_daemon` record and each `job` record set `data.evidence_partial` to `true`. The status `source_errors` also has an entry under the plist path. When the plist does not decode but the container keeps all its bytes, the status counts it in `atrun_plist_unparsed_count`.
+
+The container keeps bytes in `plist_raw_base64`: all bytes, or the bytes read before a read error. `plist_raw_original_length` gives the full byte count or the initial `Fstat` size. A finished read has `plist_raw_sha1`. A read that failed after some bytes has `plist_raw_prefix_sha1` and `plist_raw_truncated: true` instead.
+
+The prefix hash is not a full-file hash. A concurrent change can make the initial size stale. Kangal keeps no bytes for devices and FIFOs.
 
 Large records use [linked chunk events](../guide/output.md#large-output-records).
 

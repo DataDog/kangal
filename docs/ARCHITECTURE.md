@@ -24,13 +24,13 @@ Each module declares its shared resources in `Plan` and emits records through
 
 ![Planning flow from selected modules to an immutable execution plan](assets/collection-planning.svg)
 
-Planning validates module names before it calls each selected module's `Plan`
-once. It merges resource declarations, makes live-source cohorts, and validates
+Planning validates module names. Then it calls `Plan` one time for each
+selected module. It merges resource declarations, makes live-source cohorts, and validates
 provider availability and concurrency.
 
 `Plan` does no host inspection, artifact reads, subprocess work, logging, or
 output work. Each module can declare at most one blocking live source:
-filesystem or Unified Log. This prevents a cycle between blocking consumers.
+filesystem or Unified Log. This rule prevents a cycle between blocking consumers.
 Lazy enrichment calls do not add another live-source cohort.
 
 ## Runtime scheduling and concurrency
@@ -38,40 +38,46 @@ Lazy enrichment calls do not add another live-source cohort.
 ![Module scheduling, atomic cohort admission, and permit release during execution](assets/collection-runtime.svg)
 
 After planning, execution sets up the collection snapshot, writer, selected
-providers, and one `collection.Run`. Source preparation can run at the same time as module execution and does not use module permits.
+providers, and one `collection.Run`. Source preparation can run at the same time as module execution. It does not use module permits.
 Other modules can run while a cohort waits for source preparation.
 
 Before execution, `collect --progress` can set an observer on the plan. The
 observer does not change the modules, sources, cohorts or limits. The
 scheduler only reports to it when a module or a shared source starts,
 finishes or fails. The filesystem walker and the Unified Log provider also
-keep a live count for it. The writer goroutine also gives each record that
-it writes to the progress display (the observer). The display marks a module
+keep a live count for the observer. The writer goroutine also gives each
+record that it writes to the progress display (the observer).
+
+The display marks a module
 as partial when its `collection_status` record has `partial: true`. It reads
 the reasons from the standard status fields through `collection.PartialReasons`.
 A module does not write a separate list of reasons
-([status record](output/status-record.md)). The display writes to the terminal outside its lock. Thus, while modules run, a slow
-terminal cannot slow the records or the scheduler.
+([status record](output/status-record.md)). The display writes to the
+terminal outside its lock. Thus, while modules run, a slow terminal cannot
+slow the records or the scheduler.
 
-The scheduler reserves capacity for a full live-source cohort before it starts any consumer. Every module keeps
-its own name, status, callback, and ordinary permit. Source workers do not use module permits. A module keeps its permit through `Stream`, source
-release, and result publication. Pending modules hold no permit or goroutine.
+Before the scheduler starts any consumer, it reserves capacity for a full
+live-source cohort. Every module keeps its own name, status, callback, and
+ordinary permit. Source workers do not use module permits. A module keeps its
+permit through `Stream`, source release, and result publication. Pending modules hold no permit or goroutine.
 
-The default concurrency is 8. `--concurrency N` selects a positive limit;
-`--concurrency 0` is unlimited. A positive limit below a cohort's size fails
-planning. The limit applies to one collection process.
+The default concurrency is 8. `--concurrency N` selects a positive limit,
+and `--concurrency 0` sets no limit. Planning fails when a positive limit is
+smaller than the size of a cohort. The limit applies to one collection process.
 
-Consumers of a shared live filesystem or Unified Log provider are admitted as
-a complete cohort. Each module uses one ordinary slot, while pending modules
-use none. Each selected live source has one named orchestrator-owned
-coordinator, and those coordinators do not consume module slots. The
-filesystem coordinator owns four directory readers; it joins them before
-returning. Each reader has a 64 KiB bulk buffer, and a shared cache retains up
-to 16 parent directory descriptors. One module can declare the filesystem or
-Unified Log as its blocking live source, but not both. Different modules in
-one collection can use the two sources, which remain separate cohorts. Lazy
-SHA-1, code-signing, notarization, and bundle services can coexist with the
-module's live source and do not create another cohort.
+The scheduler admits the consumers of a shared live filesystem or Unified Log
+provider as a complete cohort. Each module uses one ordinary slot. Pending
+modules use no slot. Each selected live source has one named coordinator that
+the orchestrator owns. These coordinators do not use module slots. The
+filesystem coordinator owns four directory readers, and it joins them before
+it returns. Each reader has a 64 KiB bulk buffer. A shared cache keeps up to
+16 parent directory descriptors.
+
+One module can declare the filesystem or Unified Log as its blocking live
+source, but not both. Different modules in one collection can use the two
+sources, which stay separate cohorts. Lazy SHA-1, code-signing, notarization,
+and bundle services can coexist with the live source of the module. These
+services do not create another cohort.
 
 ## Shared-resource data flow
 
@@ -85,8 +91,8 @@ These calls use no other module permit.
 A preparation failure does not start the source worker. Its consumers can emit
 status or partial evidence from terminal summaries. A running source failure
 unblocks its consumers. Final collection statistics include their failures.
-A source that cancellation stops is not a failed source, and its consumers
-are not failed modules.
+When cancellation stops a source, that source is not a failed source. Its
+consumers are not failed modules.
 Each consumer status record gives the failed provider stage in `source_errors["filesystem"]`
 or `source_errors["unified_log"]` ([status record](output/status-record.md)).
 The consumer does not write a `collection_error` record for a provider failure.
@@ -115,7 +121,7 @@ selects roots, reads metadata, and routes entries. Each module parses artifacts
 and makes evidence records.
 
 A blocked filesystem call can delay cancellation. The pending-directory list
-is uncapped even though source and consumer queues have fixed capacities.
+is uncapped, although source and consumer queues have fixed capacities.
 
 [Filesystem walker](output/coverage.md#filesystem-walker) gives the modules
 that use the walker, its scope and its evidence limits.
@@ -137,7 +143,7 @@ See the [Unified Log provider](https://github.com/DataDog/kangal/blob/main/inter
 ## File identity and SHA-1 enrichment
 
 The SHA-1 service uses `Observe` to return a safe `FileReference` for a path.
-Digest requests validate their own path and identity before sharing an
+Digest requests validate their own path and identity before they share an
 in-flight read or cached result.
 
 Cancellation stops reads or waits through the caller's context.
@@ -149,7 +155,8 @@ gives the evidence limits.
 ## Code-signing, notarization, and bundle enrichment
 
 Typed lazy services supply signing, notarisation, and bundle metadata.
-Signing and notarisation commands share bounded subprocess capacity. Bundle metadata parsing does not use that capacity.
+Signing and notarisation commands share bounded subprocess capacity. Bundle
+metadata parsing does not use that capacity.
 
 File requests can share in-flight results. Bundle commands do not share
 results.
@@ -165,23 +172,24 @@ For `collect`, module callbacks send records through a bounded channel.
 One writer goroutine adds `collection_id` and sends records to the configured
 writer. A second goroutine sends the debug log records to the same writer.
 Record delivery runs while modules collect. The orchestrator does not
-keep the full collection. `show` writes its module's callback records directly
-to stdout.
+keep the full collection. `show` writes the callback records of its module
+directly to stdout.
 
 ## Output writer
 
 After a TCP write or flush times out, the writer stays failed and the drain stops
 writing. In multi-file mode, the writer archives on Close, after the final
-manifest. The writer controls routing and child-writer closure. The debug log
-uses the same writer. `collect` sends each log line, at every level, to a
+manifest. The writer controls routing and child-writer closure.
+
+The debug log uses the same writer. `collect` sends each log line, at every level, to a
 queue. One goroutine writes the queue to the writer as `kangal_debug`
 records, so the writer can log while it writes. The queue keeps lines from
 before the writer exists. Lines that Kangal logs while or after the writer
 closes are not in the output. Kangal closes the debug log before the writer.
 
 Flush boundaries let gzip readers read completed members after process
-interruption. Kangal does not call `fsync` on module files; this is not a
-storage durability guarantee. Before Kangal deletes the source directory, it
+interruption. Kangal does not call `fsync` on module files, so these boundaries do not
+guarantee storage durability. Before Kangal deletes the source directory, it
 calls `fsync` on each archive file and on the directory that contains them.
 
 [Output strategies](guide/output.md#output-strategies) gives the result that

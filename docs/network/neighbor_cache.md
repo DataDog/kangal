@@ -2,7 +2,7 @@
 
 **Category**: Network<br>
 **Evidence type**: `arp -a -n` / `arp -a -n -l` (IPv4) + `ndp -a -n` / `ndp -a -n -l` (IPv6) neighbor caches, with default-route context and active reverse-name enrichment<br>
-**Default paths**: N/A — read from the `arp`, `ndp`, and `route` CLIs, not disk<br>
+**Default paths**: N/A. Kangal reads the `arp`, `ndp`, and `route` CLIs, not disk<br>
 **Source code**: `internal/modules/network/neighbor_cache.go`<br>
 **Last updated**: 2026-11-20
 
@@ -10,11 +10,11 @@
 
 ### Evidence context
 
-ARP and NDP caches link IP addresses to link-layer addresses and interfaces. A cache row does not prove contact, current device location, or identity. Static, proxy, and incomplete entries can occur. This is not a session log.
+ARP and NDP caches link IP addresses to link-layer addresses and interfaces. A cache row does not prove contact, current device location, or identity. Static, proxy, and incomplete entries can occur. The cache is not a session log.
 
 ### What Kangal collects
 
-Kangal reads numeric ARP and NDP output, reachability columns, and the default route. It keeps malformed rows and unmatched context rows. It then uses reverse DNS or mDNS for cached addresses; these queries send network traffic.[^1][^2]
+Kangal reads numeric ARP and NDP output, reachability columns, and the default route. It keeps malformed rows and unmatched context rows. Kangal then looks up cached addresses with reverse DNS or mDNS. These queries send network traffic.[^1][^2]
 
 Names are correlation evidence, not authenticated device identities. Missing reverse names do not prove that a peer has no name. Lookup failures do not remove primary cache records.
 
@@ -77,20 +77,26 @@ The last record of the run uses the standard fields of the [status record](../ou
 - `hostname_enrichment_duration_ms`: elapsed lookup-pass time in milliseconds.
 - `hostname_enrichment_budget_exhausted`: true when the full-pass deadline stopped the work.
 
-When the run is cancelled, Kangal first writes the buffered primary records. The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`. The `source_errors` keys are the command names: `arp`, `ndp` and `route`. The text starts with `run: `. When two commands of one name fail, Kangal joins the texts with `; `. Command stderr also gives a `source_issues` entry of kind `stderr`, with the command string as its `path`. Its `error` text points to the stderr key, for example `12 bytes of stderr are in the status key arp_stderr`. The issue does not hold a copy of the stderr. The stderr keys keep the full text, byte for byte.
+When the run is cancelled, Kangal first writes the buffered primary records.
+
+The hostname counters describe network lookups, not host evidence. They use the `_count` suffix and do not set `partial`.
+
+The `source_errors` keys are the command names: `arp`, `ndp` and `route`. The text starts with `run: `. When two commands of one name fail, Kangal joins the texts with `; `.
+
+Command stderr also gives a `source_issues` entry of kind `stderr`, with the command string as its `path`. Its `error` text points to the stderr key, for example `12 bytes of stderr are in the status key arp_stderr`. The issue does not hold a copy of the stderr. The stderr keys keep the full text, byte for byte.
 
 ## Data formatting
 
-- **ARP:** parsed from BSD delimiters (`host (ip) at mac on iface ifscope [type]`); full line kept in `raw`.
-- **NDP:** whitespace-split (`Neighbor Linklayer-Address Netif Expire St Flgs Prbs`); the header line is skipped; `<ipv6>%zone` neighbours are split into `ip` + `ip_zone`.
-- **Reachability enrichment:** `arp -a -n -l` adds `expire_original`, `expire_interface`, `reachability_references`, and probe columns when present. `ndp -a -n -l` adds the same expiry context plus `reachability_state`, `reachability_flags`, and `reachability_probes`. Duplicate matched rows are preserved in `reachability_rows`; unmatched reachability rows emit standalone records.
-- **Default gateway enrichment:** the IPv4 neighbor matching `route -n get default` is tagged with `default_gateway: true` plus the route source/interface. The route output itself emits as `default_route` with `gateway`, `route_fields`, and `route_<field>` aliases.
-- **Hostname enrichment:** valid unicast addresses are deduplicated and resolved concurrently. The pass uses at most 8 workers, a 1 second deadline for each lookup, and a 5 second deadline for the full pass. A shared 8-call limit also bounds underlying macOS system-resolver work across repeated or concurrent collections. IPv6 link-local lookups include the observed interface zone. Multicast, loopback, unspecified, broadcast, and invalid addresses are not queried. A deadline, capacity limit, or resolver error leaves the primary record unchanged.
+- **ARP:** Kangal parses the BSD delimiters (`host (ip) at mac on iface ifscope [type]`) and keeps the full line in `raw`.
+- **NDP:** Kangal splits each line on whitespace (`Neighbor Linklayer-Address Netif Expire St Flgs Prbs`) and skips the header line. Kangal splits `<ipv6>%zone` neighbours into `ip` + `ip_zone`.
+- **Reachability enrichment:** `arp -a -n -l` adds `expire_original`, `expire_interface`, `reachability_references`, and probe columns when present. `ndp -a -n -l` adds the same expiry context plus `reachability_state`, `reachability_flags`, and `reachability_probes`. Kangal keeps duplicate matched rows in `reachability_rows`. Each unmatched reachability row gives a standalone record.
+- **Default gateway enrichment:** Kangal tags the IPv4 neighbour that matches `route -n get default` with `default_gateway: true`, plus the route source and interface. The route output itself gives a `default_route` record with `gateway`, `route_fields`, and `route_<field>` aliases.
+- **Hostname enrichment:** Kangal deduplicates valid unicast addresses and resolves them concurrently. The pass uses at most 8 workers, a 1 second deadline for each lookup, and a 5 second deadline for the full pass. A shared 8-call limit also bounds the underlying macOS system-resolver work across repeated or concurrent collections. IPv6 link-local lookups include the observed interface zone. Kangal does not query multicast, loopback, unspecified, broadcast, or invalid addresses. A deadline, capacity limit, or resolver error leaves the primary record unchanged.
 
-The macOS system resolver preserves the host's DNS, mDNS, VPN, and split-DNS routing. Its underlying system call does not always stop when Go's context ends. Kangal therefore keeps a resolver slot occupied until that call returns. The collection and its primary records still finish within their configured deadlines, but a bounded system lookup can continue in the background. If all 8 slots remain occupied, later lookups do not start a new system call and stop at their own lookup deadline.
+The macOS system resolver follows the host's DNS, mDNS, VPN, and split-DNS routing. Its underlying system call does not always stop when Go's context ends. Therefore, Kangal keeps a resolver slot occupied until that call returns. The collection and its primary records still finish within their configured deadlines. However, a bounded system lookup can continue in the background. If all 8 slots stay occupied, later lookups do not start a new system call and stop at their own lookup deadline.
 
-- **MAC normalisation:** BSD tools print MACs without leading zeros (`0:0:5e:0:53:5`); valid six-octet MACs are normalised to zero-padded lowercase (`00:00:5e:00:53:05`), and `mac_raw` keeps the printed form. Malformed link-layer values keep only the raw value plus `parse_error`. `(incomplete)` entries are flagged with `incomplete: true` and carry no `mac`.
-- **Derived labels:** `context_labels` summarizes analyst-facing context such as `default_gateway`, `private_ip`, `link_local_ip`, `multicast_ip`, `broadcast_mac`, `router`, or `incomplete`.
+- **MAC normalisation:** BSD tools print MACs without leading zeros (`0:0:5e:0:53:5`). Kangal normalises valid six-octet MACs to zero-padded lowercase (`00:00:5e:00:53:05`), and `mac_raw` keeps the printed form. Malformed link-layer values keep only the raw value plus `parse_error`. Kangal flags `(incomplete)` entries with `incomplete: true`, and these entries have no `mac`.
+- **Derived labels:** `context_labels` summarises analyst-facing context such as `default_gateway`, `private_ip`, `link_local_ip`, `multicast_ip`, `broadcast_mac`, `router`, or `incomplete`.
 
 ## Field reference
 
@@ -98,7 +104,7 @@ The macOS system resolver preserves the host's DNS, mDNS, VPN, and split-DNS rou
 
 **Source:** Collection snapshot
 
-Collection start time for cache, route, error, and status records. This is not connection time.
+Collection start time for cache, route, error, and status records. It is not the connection time.
 
 ### `event_time_desc`
 
@@ -146,7 +152,7 @@ Normalised six-octet link-layer address. Not included for incomplete entries.
 
 **Source:** ARP/NDP link-layer column
 
-Source link-layer address text. Malformed text is kept with a parse error; incomplete markers have no MAC fields.
+Source link-layer address text. Kangal keeps malformed text with a parse error. Incomplete markers have no MAC fields.
 
 ### `data.interface`
 
@@ -188,7 +194,7 @@ Kangal includes this field only when true.
 
 **Source:** Source row or reverse resolver
 
-First normalised reverse name, or a name supplied by the cache source. Kangal removes the final DNS root dot. Source-supplied names are not replaced. Names can be stale or controlled by the peer or DNS administrator.
+First normalised reverse name, or a name supplied by the cache source. Kangal removes the final DNS root dot. Kangal does not replace source-supplied names. A name can be stale, or the peer or the DNS administrator can control it.
 
 ### `data.hostname_source`
 
@@ -242,7 +248,7 @@ Kangal includes this field only when true.
 
 **Source:** Derived
 
-Context labels; Kangal does not include this field when no label applies.
+Context labels. Kangal does not include this field when no label applies.
 
 ### `data.link_type`
 
@@ -374,7 +380,7 @@ Columns left after recognised fields.
 
 **Source:** Derived route match
 
-True when primary IPv4 address matches the default gateway.
+True when the primary IPv4 address matches the default gateway.
 
 ### `data.default_gateway_interface`
 
@@ -482,7 +488,7 @@ Columns left after recognised fields.
 
 **Source:** Derived matched rows
 
-All matching context rows with their IP and reachability fields, optional parse error, and zero-based row index. The first row supplies convenience fields; this list keeps duplicate matches.
+All matching context rows with their IP and reachability fields, optional parse error, and zero-based row index. The first row supplies the convenience fields. This list keeps duplicate matches.
 
 ### `data.reachability_row_index`
 
@@ -608,19 +614,19 @@ Zero-based row index.
 
 **Source:** Derived
 
-Matched row total; on unmatched records only when more than one row shares the key.
+Total number of matched rows. On unmatched records, present only when more than one row shares the key.
 
 ### `data.primary_match`
 
 **Source:** Derived
 
-`missing` on a context row without a primary ARP/NDP match. Its address, interface, raw row, and parsed context are kept.
+`missing` on a context row without a primary ARP/NDP match. Kangal keeps its address, interface, raw row, and parsed context.
 
 ### `data.default_route`
 
 **Source:** Derived
 
-True on a default_route record.
+True on a `default_route` record.
 
 ### `data.gateway`
 
@@ -632,7 +638,7 @@ Gateway when non-empty.
 
 **Source:** Route output
 
-Source route keys converted to lowercase with spaces and hyphens replaced by underscores. Values stay as source strings. Each non-empty value also has a dynamic `data.route_<field>` alias, including `data.route_gateway`, `data.route_interface`, `data.route_flags`, or `data.route_mtu` when supplied.
+Kangal converts source route keys to lowercase and changes spaces and hyphens to `_`. Values stay as source strings. Each non-empty value also has a dynamic `data.route_<field>` alias, including `data.route_gateway`, `data.route_interface`, `data.route_flags`, or `data.route_mtu` when supplied.
 
 ### `data.source`
 
@@ -662,7 +668,7 @@ Full source line, including a malformed line.
 
 **Source:** Source line and parser
 
-Source grammar or conversion failure. The raw record is kept.
+Source grammar or conversion failure. Kangal keeps the raw record.
 
 ## Example output
 

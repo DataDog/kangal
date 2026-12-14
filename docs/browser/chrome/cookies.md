@@ -9,7 +9,7 @@
 - `~/Library/Application Support/Google/Chrome Beta/[Profile]/Cookies` (Chrome Beta)<br>
 - `~/Library/Application Support/Chromium/[Profile]/Cookies` (Chromium)<br>
 
-Each path is also checked for `Extension Cookies` and `Safe Browsing Cookies` databases.<br>
+Kangal also checks each path for `Extension Cookies` and `Safe Browsing Cookies` databases.<br>
 **Source code**: `internal/modules/browser/chrome/cookies.go`<br>
 **Last updated**: 2026-11-27
 
@@ -17,19 +17,19 @@ Each path is also checked for `Extension Cookies` and `Safe Browsing Cookies` da
 
 ### Evidence context
 
-Chrome cookie rows contain values and host, path and partition scope.[^8] They do not prove a person visited a host or that a cookie gives access to a session.
+Chrome cookie rows contain values and host, path and partition scope.[^8] They do not prove that a person visited a host or that a cookie gives access to a session.
 
 ### What Kangal collects
 
-Kangal reads rows from `Cookies`, `Extension Cookies` and `Safe Browsing Cookies` in Chrome-family profiles at the default paths. It adds profile metadata but does not decrypt cookie values.[^1]
+Kangal reads rows from `Cookies`, `Extension Cookies` and `Safe Browsing Cookies` in Chrome-family profiles at the default paths. It adds profile metadata. It does not decrypt cookie values.[^1]
 
 ## Tables used
 
-This collector reads from the following table in `Cookies`, `Extension Cookies`, and `Safe Browsing Cookies`:
+The collector reads this table in `Cookies`, `Extension Cookies`, and `Safe Browsing Cookies`:
 
 - `cookies`
   - One event per stored cookie row per table
-  - All columns are dynamically collected and exported using their original names
+  - Kangal collects all columns dynamically and exports them with their original names
 
 ### Cookie uniqueness
 
@@ -39,7 +39,7 @@ Chrome enforces uniqueness on the following combination of columns:[^1][^5]
 (host_key, top_frame_site_key, has_cross_site_ancestor, name, path, source_scheme, source_port)
 ```
 
-Thus two cookies with identical `name` and `host_key` can coexist. They can differ in partition key (`top_frame_site_key`), cross-site context (`has_cross_site_ancestor`), scheme (`source_scheme`), or port (`source_port`). When correlating cookies across collections, use all uniqueness columns together.
+So two cookies with the same `name` and `host_key` can coexist. They can differ in partition key (`top_frame_site_key`), cross-site context (`has_cross_site_ancestor`), scheme (`source_scheme`), or port (`source_port`). To correlate cookies across collections, use all uniqueness columns together.
 
 ## Record kinds
 
@@ -57,18 +57,20 @@ database that Kangal could not stat, copy, open or query.
 ### `excluded_entry`
 
 One record for each symlinked profile directory. Kangal does not follow
-profile symlinks, so the profile is out of scope by design. There is also one
+profile symlinks, so the profile is out of scope by design. Kangal also writes one
 record for each artifact path that is a symbolic link: a cookie database or one of its `-wal`, `-shm` and `-journal` sidecars. Refer to
 [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
-A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+Kangal also writes an `excluded_entry` record for a path that macOS protects. After EPERM at these steps, Kangal applies the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects):
 
 - The listing of a Chrome variant directory, for example `~/Library/Application Support/Google/Chrome`. `data.read_error` is `profile_discovery: <error>`.
 - The `lstat` of the `Preferences` entry of a profile. `data.read_error` is `profile_discovery: <error>`.
 
 `data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
 
-`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module.
+
+A protected path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
 
 Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
 
@@ -79,7 +81,7 @@ The last record of the module. Refer to
 
 ## Data formatting
 
-The collector applies special formatting to certain data types:
+The collector formats these data types:
 
 - **Binary data** (`encrypted_value`): Exported as objects containing:
   - `hex`: Hexadecimal representation
@@ -101,22 +103,33 @@ The collector applies special formatting to certain data types:
 
 One record contains one readable cookie row and `data.chrome_profile`.
 Collection is best effort. A failed source becomes a `collection_error` record,
-and collection continues with the next source. An absent database counts in
-`artifacts_excluded`. A database without a usable `cookies` table becomes a
-source issue of kind `unsupported_schema`. A row that cannot be scanned counts
-in `row_scan_errors`. When evidence is missing, the status record has
-`partial: true`. Empty output with `partial: false` does not prove an empty
-cookie database: a profile outside the search paths is not read.
+and collection continues with the next source.
+
+An absent database counts in `artifacts_excluded`. A database without a usable
+`cookies` table becomes a source issue of kind `unsupported_schema`. A row that
+SQLite cannot scan counts in `row_scan_errors`. When evidence is missing, the
+status record has `partial: true`.
+
+Empty output with `partial: false` does not prove an empty cookie database.
+Kangal does not read a profile outside the search paths.
 
 Profile discovery requires a `Preferences` entry in a standard browser directory.
 A symbolic link at `Preferences` also marks a profile, also when its target
 does not exist.
 An unreadable browser root becomes a `collection_error` record. A linked
 profile directory becomes an `excluded_entry` record. Custom
-profile paths are outside this search. These records alone do not show a person
+profile paths are outside this search. These records alone do not show that a person
 visited a host or that a cookie gives access to a session.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. The result is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file.
+
+A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it.
+
+A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded. The database gives a `stage` failure whose error text has `opened_file_mismatch`. The sidecar gives a `sidecar_copy` issue.
+
+A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue.
+
+A sidecar that exists and is not a symbolic link, but does not copy, adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 No current live-test field inventory is available for this page. The field
 reference below uses the module source. No current live provenance record is available for these examples.
@@ -139,7 +152,7 @@ Module name
 
 **Source:** Kangal collection context
 
-Collection identifier; can be empty without that context
+Collection identifier. Can be empty without that context.
 
 ### `hostname`
 
@@ -151,9 +164,9 @@ Collected host name
 
 **Source:** Home directory
 
-User name associated with the source path; does not identify the actor
+User name for the source path. It does not identify the actor.
 
-The username is extracted from the home directory path containing the Chrome Cookies file. For example, if the database is located at `/Users/john.doe/Library/Application Support/Google/Chrome/Default/Cookies`, the username is set to `john.doe`.
+Kangal takes the username from the home directory path that contains the Chrome Cookies file. For example, if the database is at `/Users/john.doe/Library/Application Support/Google/Chrome/Default/Cookies`, the username is `john.doe`.
 
 ### `collected`
 
@@ -185,7 +198,7 @@ Kangal version, or `dev`
 
 Evidence and source context
 
-Below, key fields are documented as subsections. Note that **all columns** from the `cookies` table are dynamically collected, so additional fields may appear in the output depending on the Chrome schema version.
+The subsections below document the key fields. Kangal collects all columns from the `cookies` table dynamically, so other fields can appear in the output, depending on the Chrome schema version.
 
 SQLite columns can have values that differ from their declared type. Other source values can stay a string,
 number, null, or binary object. Columns missing from the source schema are not included.
@@ -193,7 +206,7 @@ Other source columns keep their source names. These rules also apply to
 unknown source columns.
 
 A NULL BLOB has null `hex` and `base64` members and length zero. The cookie
-BLOB object has no `value` member. Empty strings stay empty; a nonempty string
+BLOB object has no `value` member. Empty strings stay empty. A nonempty string
 of five or fewer code points receives the `*****` suffix.
 
 The query requires `creation_utc`. Kangal quotes each column name, so it keeps a column with an unusual name. Schema changes can cause a query to fail.
@@ -202,7 +215,7 @@ The query requires `creation_utc`. Kangal quotes each column name, so it keeps a
 
 **Source:** Derived — source file name
 
-The name of the SQLite database file the cookie was extracted from. Use this field to filter records by cookie store:
+The name of the SQLite database file that contains the cookie. Use this field to filter records by cookie store:
 
 | Value | Description |
 |-------|-------------|
@@ -214,10 +227,10 @@ The name of the SQLite database file the cookie was extracted from. Use this fie
 
 **Source:** Derived — Preferences JSON file
 
-The collector creates this object; it is not a copy of a source object.
+The collector builds this object. It is not a copy of a source object.
 
-The collector does not add empty optional strings. Unreadable or invalid `Preferences` leaves
-only `directory` and `browser`. Saved account metadata does not identify the
+The collector does not add empty optional strings. When `Preferences` is unreadable or invalid,
+the object has only `directory` and `browser`. Saved account metadata does not identify the
 person who caused an event.
 
 ### `data.chrome_profile.directory`
@@ -236,7 +249,7 @@ Chrome-family browser name
 
 **Source:** `Preferences.profile.name`; fallback `account_info[0].full_name`
 
-Nonempty profile display name; can exist without an account
+Nonempty profile display name. Can exist without an account.
 
 ### `data.chrome_profile.email`
 
@@ -254,81 +267,81 @@ Nonempty saved Google account ID
 
 **Source:** Cookies - `cookies.creation_utc`
 
-Chrome epoch timestamp (microseconds since 1601-01-01) recording when the cookie was first created. Exported as a structured timestamp object. Also mirrored to the root `event_time` field with `event_time_desc` set to "cookie creation time".
+Chrome epoch timestamp (microseconds since 1601-01-01) of the first creation of the cookie. Kangal exports it as a structured timestamp object, and copies it to the root `event_time` field with `event_time_desc` set to "cookie creation time".
 
 Integer zero `creation_utc` becomes `null`. Missing or non-integer creation time
-also selects `1601-01-01T00:00:00Z` for `event_time`. A missing column stays absent;
-a non-integer source value is unchanged in `data.creation_utc`. This fallback
+also selects `1601-01-01T00:00:00Z` for `event_time`. A missing column stays absent.
+A non-integer source value is unchanged in `data.creation_utc`. This fallback
 does not show a cookie creation in 1601.
 
 ### `data.host_key`
 
 **Source:** Cookies - `cookies.host_key`
 
-The domain to which the cookie is scoped. May be prefixed with a dot (e.g., `.example.com`) for cookies accessible to all subdomains. Together with `name`, `path`, `top_frame_site_key`, `has_cross_site_ancestor`, `source_scheme`, and `source_port`, this forms the unique identity of a cookie.
+The domain to which the cookie is scoped. Can start with a dot (for example `.example.com`) for cookies that all subdomains can access. Together with `name`, `path`, `top_frame_site_key`, `has_cross_site_ancestor`, `source_scheme`, and `source_port`, this forms the unique identity of a cookie.
 
 ### `data.top_frame_site_key`
 
 **Source:** Cookies - `cookies.top_frame_site_key`
 
-The scheme and registered site of the topmost-level frame at the time the cookie was created.[^1] Empty string (`kEmptyCookiePartitionKey`) for unpartitioned cookies — this is the placeholder value used for all cookies not set with the `Partitioned` attribute.[^2] When non-empty, this cookie is a CHIPS (Cookies Having Independent Partitioned State) partitioned cookie. Chrome sends it only when the top-level document matches this site.[^7] Partitioned cookies isolate third-party cookies per top-level site, so the same `host_key` + `name` combination can have distinct values depending on the embedding site.
+The scheme and registered site of the top-level frame when Chrome created the cookie.[^1] Empty string (`kEmptyCookiePartitionKey`) for unpartitioned cookies. Chrome uses this placeholder value for all cookies not set with the `Partitioned` attribute.[^2] When non-empty, this cookie is a CHIPS (Cookies Having Independent Partitioned State) partitioned cookie. Chrome sends it only when the top-level document matches this site.[^7] Partitioned cookies isolate third-party cookies per top-level site, so the same `host_key` + `name` combination can have different values for each embedding site.
 
 ### `data.name`
 
 **Source:** Cookies - `cookies.name`
 
-The cookie name as set by the `Set-Cookie` response header or JavaScript's `document.cookie`. Together with `host_key`, `path`, `top_frame_site_key`, `has_cross_site_ancestor`, `source_scheme`, and `source_port`, uniquely identifies a cookie.
+The cookie name as set by the `Set-Cookie` response header or JavaScript's `document.cookie`. Together with `host_key`, `path`, `top_frame_site_key`, `has_cross_site_ancestor`, `source_scheme`, and `source_port`, the name uniquely identifies a cookie.
 
-Cookie names may carry security-enforced prefixes defined in RFC 6265bis:[^2][^9]
+Cookie names can carry security-enforced prefixes defined in RFC 6265bis:[^2][^9]
 
 | Prefix | Security constraints enforced by Chrome |
 |--------|----------------------------------------|
 | `__Secure-` | Cookie must have the `Secure` attribute |
-| `__Host-` | Cookie must have `Secure`, `path=/`, and no `Domain` attribute — effectively pinned to the exact host |
+| `__Host-` | Cookie must have `Secure`, `path=/`, and no `Domain` attribute. In effect, this pins the cookie to the exact host. |
 
 ### `data.value`
 
 **Source:** Cookies - `cookies.value`
 
-Plaintext cookie value. Empty for cookies whose value has been encrypted by Chrome (see `encrypted_value`). **Masked in output**: only the first 5 characters are exported, followed by `*****`.
+Plaintext cookie value. Empty for cookies whose value Chrome encrypted (see `encrypted_value`). **Masked in output**: Kangal exports only the first 5 characters, followed by `*****`.
 
 ### `data.encrypted_value`
 
 **Source:** Cookies - `cookies.encrypted_value`
 
-AES-256-GCM encrypted cookie value. On macOS, the encryption key is stored in the Keychain under "Chrome Safe Storage". The encrypted blob format is: `v10`/`v11` prefix (3 bytes) + 12-byte random nonce + ciphertext + 16-byte GCM authentication tag.[^1] Exported as a binary data object with `hex`, `base64`, and `length` fields. **Not decrypted by this collector.** **Masked in output**: Kangal cuts `hex` and `base64` to the first 5 characters, followed by `*****`. `length` shows the full original size.
+AES-256-GCM encrypted cookie value. On macOS, the encryption key is stored in the Keychain under "Chrome Safe Storage". The encrypted blob format is: `v10`/`v11` prefix (3 bytes) + 12-byte random nonce + ciphertext + 16-byte GCM authentication tag.[^1] Exported as a binary data object with `hex`, `base64`, and `length` fields. **The collector does not decrypt this value.** **Masked in output**: Kangal cuts `hex` and `base64` to the first 5 characters, followed by `*****`. `length` shows the full original size.
 
-> **Note on encrypted values**: On macOS, Chrome encrypts cookie values using AES-256-GCM. The encryption key is stored in the macOS Keychain under "Chrome Safe Storage" and is protected by the user's login password. The encrypted blob starts with a 3-byte ASCII version prefix (`v10` or `v11`). A 12-byte random nonce, the ciphertext and a 16-byte GCM authentication tag follow it. The `encrypted_value` field is exported as a binary data object (hex + base64 + length). **This collector does not decrypt cookie values.** The plaintext `value` field will be empty for any cookie whose value is encrypted.[^1]
+> **Note on encrypted values**: On macOS, Chrome encrypts cookie values using AES-256-GCM. The macOS Keychain stores the encryption key under "Chrome Safe Storage", and the user's login password protects it. The encrypted blob starts with a 3-byte ASCII version prefix (`v10` or `v11`). A 12-byte random nonce, the ciphertext and a 16-byte GCM authentication tag follow it. Kangal exports the `encrypted_value` field as a binary data object (hex + base64 + length). **This collector does not decrypt cookie values.** The plaintext `value` field is empty for any cookie whose value is encrypted.[^1]
 
 ### `data.path`
 
 **Source:** Cookies - `cookies.path`
 
-The URL path scope for which the cookie is valid. Typically `/` to match all paths under the host.
+The URL path scope for which the cookie is valid. Usually `/`, which matches all paths under the host.
 
 ### `data.expires_utc`
 
 **Source:** Cookies - `cookies.expires_utc`
 
-Chrome epoch timestamp (microseconds since 1601-01-01) when the cookie expires. Exported as a structured timestamp object. Set to `null` when the original value is 0 (session cookies, see `has_expires`).
+Chrome epoch timestamp (microseconds since 1601-01-01) when the cookie expires. Exported as a structured timestamp object. `null` when the original value is 0 (session cookies, see `has_expires`).
 
 ### `data.is_secure`
 
 **Source:** Cookies - `cookies.is_secure`
 
-Integer boolean (1/0). Indicates the `Secure` attribute, meaning the cookie is only sent over HTTPS connections.
+Integer boolean (1/0). Shows the `Secure` attribute: the browser sends the cookie only over HTTPS connections.
 
 ### `data.is_httponly`
 
 **Source:** Cookies - `cookies.is_httponly`
 
-Integer boolean (1/0). Indicates the `HttpOnly` attribute, meaning the cookie is inaccessible to JavaScript via `document.cookie`. Commonly set on session and authentication cookies.
+Integer boolean (1/0). Shows the `HttpOnly` attribute: JavaScript cannot access the cookie through `document.cookie`. Sites often set it on session and authentication cookies.
 
 ### `data.last_access_utc`
 
 **Source:** Cookies - `cookies.last_access_utc`
 
-Chrome epoch timestamp (microseconds since 1601-01-01) of the last time this cookie was read and sent with a request. Exported as a structured timestamp object. Useful for establishing recency of access independently of creation or update time.
+Chrome epoch timestamp (microseconds since 1601-01-01) of the last time Chrome read this cookie and sent it with a request. Exported as a structured timestamp object. Use it to find the most recent access, independently of creation or update time.
 
 ### `data.has_expires`
 
@@ -337,7 +350,7 @@ Chrome epoch timestamp (microseconds since 1601-01-01) of the last time this coo
 Stored integer flag (1/0) for an expiry time. The collector converts integer zero
 `expires_utc` to null independently of this flag. A nonzero integer timestamp
 stays a timestamp object even when `has_expires=0`. Keep inconsistent source
-values as evidence. Chromium can store and restore session cookies; session
+values as evidence. Chromium can store and restore session cookies. Session
 lifetime does not guarantee deletion from disk at a browser restart.[^10]
 
 ### `data.is_persistent`
@@ -368,8 +381,8 @@ Integer encoding the `SameSite` attribute. Exported as a structured enum object.
 
 | Value | `decoded` | Description |
 |-------|-----------|-------------|
-| -1 | `unspecified` | No `SameSite` attribute set. Chrome 80+ treats it as `Lax`, with one exception. For the first 2 minutes after creation, Chrome also sends the cookie on unsafe top-level cross-site requests.[^2] This is the "Lax+POST" window, controlled by `kLaxAllowUnsafeMaxAge`. |
-| 0 | `none` | Sent on all requests including cross-site. Requires `Secure` attribute (enforced by `NONLEGACY` access semantics).[^2] |
+| -1 | `unspecified` | No `SameSite` attribute set. Chrome 80+ treats it as `Lax`, with one exception. For the first 2 minutes after creation, Chrome also sends the cookie on unsafe top-level cross-site requests.[^2] `kLaxAllowUnsafeMaxAge` controls this "Lax+POST" window. |
+| 0 | `none` | Sent on all requests, including cross-site requests. Requires the `Secure` attribute (enforced by `NONLEGACY` access semantics).[^2] |
 | 1 | `lax` | Sent on same-site requests and safe top-level cross-site navigations (GET). Not sent on cross-site subrequests. |
 | 2 | `strict` | Only sent on same-site requests. Never sent cross-site, even on top-level navigations. |
 | 3 | *(reserved)* | Was `EXTENDED_MODE`, deprecated and removed. Should not appear in current Chrome databases.[^2] |
@@ -398,7 +411,7 @@ This column is part of the cookie identity.
 
 **Source:** Cookies - `cookies.last_update_utc`
 
-Chrome epoch timestamp (microseconds since 1601-01-01) of the most recent time the cookie was written or updated (e.g., refreshed via a new `Set-Cookie` header). Exported as a structured timestamp object. Distinct from `creation_utc`, which is set once and never changed.
+Chrome epoch timestamp (microseconds since 1601-01-01) of the most recent time Chrome wrote or updated the cookie (for example, a refresh through a new `Set-Cookie` header). Exported as a structured timestamp object. Different from `creation_utc`, which Chrome sets once and does not change.
 
 ### `data.source_type`
 
@@ -409,15 +422,15 @@ Integer encoding how the cookie was last set or updated. Exported as a structure
 | Value | `decoded` | Description |
 |-------|-----------|-------------|
 | 0 | `unknown` | Used for cookies set in tests, or cookies that existed before this column was added to the schema.[^2] |
-| 1 | `http` | Set via HTTP `Set-Cookie` response header. |
-| 2 | `script` | Set via JavaScript `document.cookie`. |
-| 3 | `other` | Set via browser login, iOS, WebView APIs, Extension APIs, or DevTools.[^2] |
+| 1 | `http` | Set through an HTTP `Set-Cookie` response header. |
+| 2 | `script` | Set through JavaScript `document.cookie`. |
+| 3 | `other` | Set through browser login, iOS, WebView APIs, Extension APIs, or DevTools.[^2] |
 
 ### `data.has_cross_site_ancestor`
 
 **Source:** Cookies - `cookies.has_cross_site_ancestor`
 
-Integer boolean (1/0). Shows whether the frame tree had a cross-site ancestor frame when the cookie was set.[^1] Derived by Chrome from comparing `top_frame_site_key` against `host_key`. Relevant for CHIPS partitioned cookies; part of the unique identity constraint.
+Integer boolean (1/0). Shows whether the frame tree had a cross-site ancestor frame when the cookie was set.[^1] Chrome derives it from a comparison of `top_frame_site_key` and `host_key`. Relevant for CHIPS partitioned cookies. Part of the unique identity constraint.
 
 ### `event_time`
 
@@ -425,8 +438,8 @@ Integer boolean (1/0). Shows whether the frame tree had a cross-site ancestor fr
 
 Cookie creation time from an integer `cookies.creation_utc`, in RFC3339Nano UTC.
 Missing, zero, or non-integer values select the 1601 conversion fallback described
-above; they do not show an event in 1601. A creation time after the year 9999
-cannot be encoded: `event_time` is then the collection time, with
+above. They do not show an event in 1601. Kangal cannot encode a creation time
+after the year 9999. In that case, `event_time` is the collection time, with
 `event_time_desc` `collection time; cookie creation time is outside the years 0-9999`.
 
 ### `event_time_desc`
@@ -439,7 +452,7 @@ Label describing `event_time`: "cookie creation time", or the out-of-range label
 
 **Source:** BLOB bytes
 
-Uppercase hexadecimal, masked to five Unicode code points plus `*****`; empty bytes give an empty string
+Uppercase hexadecimal, masked to five Unicode code points plus `*****`. Empty bytes give an empty string.
 
 ### `data.encrypted_value.base64`
 
@@ -451,7 +464,7 @@ Base64 with the same masking rule
 
 **Source:** BLOB byte count
 
-Full length; zero for NULL and empty bytes
+Full length. Zero for NULL and empty bytes.
 
 ### `data.creation_utc.value`
 
@@ -588,7 +601,7 @@ read the link target.
 | `data.record_kind` | `excluded_entry` |
 | `data.path` | Path of the symbolic link |
 | `data.reason` | `symlink not followed` |
-| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target. When Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
 | `data.chrome_profile` | `directory` and `browser` of the profile |
 
 ### `collection_status`
@@ -616,9 +629,9 @@ This module adds:
 ## Example output
 
 This is an illustrative example with anonymised account and collection values.
-Live provenance is unverified. They do not
-describe a real user or device. Public extension and protocol identifiers are kept
-where they explain the format. The cookie bytes are synthetic sample bytes,
+Live provenance is unverified. The values do not
+describe a real user or device. The example keeps public extension and protocol
+identifiers where they explain the format. The cookie bytes are synthetic sample bytes,
 not actual encrypted cookie data.
 
 ```json

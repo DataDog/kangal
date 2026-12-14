@@ -10,11 +10,11 @@
 
 ### Evidence context
 
-Cursor manifests contain extension identity and function information. They do not prove that the extension ran. The VS Code manifest reference explains shared fields; Cursor-specific meanings need further research.[^1]
+Cursor manifests contain extension identity and function information. They do not prove that the extension ran. The VS Code manifest reference explains shared fields. Cursor-specific meanings need further research.[^1]
 
 ### What Kangal collects
 
-Kangal reads manifests from fixed `.cursor/extensions` roots and adds directory metadata and matching index entries.[^2] An unreadable source gives a `collection_error` record. The module ends with a `collection_status` record. Empty output can result from empty sources.
+Kangal reads manifests from fixed `.cursor/extensions` roots. It adds directory metadata and matching index entries.[^2] An unreadable source gives a `collection_error` record. The module ends with a `collection_status` record. Empty sources can give empty output.
 
 ## Artifacts used
 
@@ -30,7 +30,7 @@ One extension directory: the manifest, directory metadata and available index en
 
 ### `collection_error`
 
-One record for each failed source. The run continues with the next source. Sources are home discovery, each `~/.cursor/extensions` root and each `extensions.json`. An absent root or an absent `extensions.json` is not a failure. A failed `package.json` is not a failed source: the extension record shows it. Fields:
+One record for each failed source. The run continues with the next source. Sources are home discovery, each `~/.cursor/extensions` root and each `extensions.json`. An absent root or an absent `extensions.json` is not a failure. A failed `package.json` is not a failed source. The extension record shows the failure. Fields:
 
 - `record_kind`: `collection_error`.
 - `source`: the source path, or `home_discovery`. The status record uses the same key in `source_errors`.
@@ -39,7 +39,7 @@ One record for each failed source. The run continues with the next source. Sourc
 - `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure, and after a `read` failure that stops after some bytes.
 - `content_sha1`: the SHA-1 hex digest of the bytes in `content_base64`.
 - `content_original_length`: the number of bytes in `content_base64`.
-- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`). `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
 The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
@@ -53,7 +53,7 @@ One record for each path that macOS protects. Kangal uses the rules in [Paths th
 
 `data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
 
-`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is empty. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+`data.uf_datavault` is `true` or `false`. When Kangal could not read the file flags, it is `null`, and `data.uf_datavault_error` gives the cause. `username` is empty. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
 
 Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
 
@@ -76,13 +76,13 @@ Kangal replaces same-name manifest values for `path_installed`, `file`, `extensi
 Index-derived fields replace same-name manifest values only when their write conditions apply.
 Otherwise, those manifest values stay unchanged, with their source JSON types.[^2]
 
-Manifest fields can be strings, numbers, booleans, objects, arrays or null. Missing source keys stay missing unless Kangal adds them.
+Manifest fields can be strings, numbers, booleans, objects, arrays or null. Missing source keys stay missing, unless Kangal adds them.
 The JSON decoder uses floating-point numbers, so large source integers can lose precision.
 Derived timestamps use UTC RFC3339Nano, without trailing fractional zeros that are not necessary.
 When the stat of the extension directory fails, `data.file` has source `not_observed`.
-Copying, moving or replacing a directory can change its timestamps; they do not show initial installation time.
+A copy, move or replacement of a directory can change its timestamps. The timestamps do not show the initial installation time.
 
-Only the fixed extension roots are in scope. Hidden entries produce no record. An unreadable or invalid manifest gives an extension record with `manifest_error`. An unreadable or invalid index gives a `collection_error` record and adds no index-derived values.
+Only the fixed extension roots are in scope. Hidden entries give no record. An unreadable or invalid manifest gives an extension record with `manifest_error`. An unreadable or invalid index gives a `collection_error` record and adds no index-derived values.
 
 Index identifiers must have the same case as the calculated identifier. If an identifier occurs more than once, the last entry wins.[^2]
 
@@ -106,19 +106,19 @@ Always `apps`.
 
 **Source:** Collection run
 
-Always serialised; identifies the collection run.
+Always serialised. Identifies the collection run.
 
 ### `hostname`
 
 **Source:** Host name lookup
 
-Always serialised; empty if lookup fails.
+Always serialised. Empty if the lookup fails.
 
 ### `username`
 
 **Source:** Directory owner UID lookup
 
-Always serialised; empty if stat or name lookup fails. No numeric UID fallback. This does not identify the invoking user.
+Always serialised. Empty if the stat or name lookup fails. There is no numeric UID fallback. This field does not identify the invoking user.
 
 ### `collected`
 
@@ -130,7 +130,7 @@ UTC time when the helper creates the record.
 
 **Source:** Index timestamp or directory metadata
 
-Uses the first available value: parsed index timestamp, directory birth time, then modification time. Zero time if all are unavailable.
+Uses the first available value: parsed index timestamp, directory birth time, then modification time. Zero time if no value is available.
 
 ### `event_time_desc`
 
@@ -138,13 +138,13 @@ Uses the first available value: parsed index timestamp, directory birth time, th
 
 `cursor installed timestamp`, `directory creation time`, or `directory modification time`.
 
-For a record with `manifest_error`, unavailable directory timestamps are omitted. If both are unavailable, `event_time` equals `collected` and `event_time_desc` is `collection_time (directory timestamps unavailable)`.
+For a record with `manifest_error`, Kangal omits unavailable directory timestamps. If both are unavailable, `event_time` equals `collected` and `event_time_desc` is `collection_time (directory timestamps unavailable)`.
 
 ### `source_path`
 
 **Source:** Selected extension directory
 
-Directory path; can refer to a symlink.
+Directory path. It can refer to a symlink.
 
 ### `tool`
 
@@ -164,19 +164,19 @@ Version of the collector.
 
 Kangal keeps manifest keys and nested values without a fixed schema. Source values keep their JSON types.[^1]
 
-Known source keys include `engines`, `categories`, `repository`, and `license`. Kangal replaces same-name values only under the conditions below. A manifest can contain `record_kind`; the module does not interpret that source key.
+Known source keys include `engines`, `categories`, `repository`, and `license`. Kangal replaces same-name values only under the conditions below. A manifest can contain `record_kind`. The module does not interpret that source key.
 
 ### `data.path_installed`
 
 **Source:** Selected directory path
 
-Always; absolute extension directory path.
+Always. Absolute extension directory path.
 
 ### `data.file`
 
 **Source:** Directory metadata (`os.Stat`)
 
-Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`. A manifest top-level `file` key does not replace this object; its value is in `data.manifest_file_key`.
+Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory. The object then describes the link target. Its source is `stat`: an `os.Stat` of the path, not an `lstat`. When the stat fails, the source is `not_observed`. A manifest top-level `file` key does not replace this object. Its value is in `data.manifest_file_key`.
 
 ### `data.manifest_file_key`
 
@@ -188,31 +188,31 @@ Only when `package.json` has a top-level `file` key: its value, with its JSON ty
 
 **Source:** Manifest `publisher` and `name`, or directory name
 
-Always; `publisher.name` when both source values are non-empty strings. Otherwise, directory prefix before the last hyphen, if it contains a dot; empty if no ID is available. Case stays unchanged.
+Always. `publisher.name` when both source values are non-empty strings. Otherwise, the directory prefix before the last hyphen, if the prefix contains a dot. Empty if no ID is available. Case stays unchanged.
 
 ### `data.version_pkg`
 
 **Source:** Manifest `version`
 
-Always; source string, or empty if the source value is missing or not a string.
+Always. Source string, or empty if the source value is missing or not a string.
 
 ### `data.version_index`
 
 **Source:** Matched index entry `version`
 
-Kangal writes it only when the matched index version is a string. Otherwise missing unless supplied by the manifest.
+Kangal writes it only when the matched index version is a string. Otherwise, missing unless the manifest supplies it.
 
 ### `data.cursor_installed_timestamp`
 
 **Source:** Matched index `metadata.installedTimestamp`
 
-Kangal writes UTC RFC3339Nano when the numeric epoch-millisecond value parses to non-zero time. Otherwise missing unless supplied by the manifest.
+Kangal writes UTC RFC3339Nano when the numeric epoch-millisecond value parses to a non-zero time. Otherwise, missing unless the manifest supplies it.
 
 ### `data.cursor_metadata`
 
 **Source:** Matched `extensions.json` entry
 
-Kangal writes the full index object only when the identifier matches. Otherwise the field is missing unless the manifest supplies it.
+Kangal writes the full index object only when the identifier matches. Otherwise, the field is missing unless the manifest supplies it.
 
 The object can contain `identifier`, `version`, `location`, `relativeLocation`, `metadata`, and other source keys. Kangal keeps them unchanged.[^2] Cursor-specific meanings need further research.
 
@@ -234,13 +234,13 @@ Present only when Kangal cannot read or parse `package.json`. The text is `read:
 
 **Source:** package.json - the full file
 
-Present when `package.json` does not parse, or when the read stops with an error after some bytes. Then the record has `evidence_partial: true`. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
+The raw file content, unchanged, as a string. Present when `package.json` does not parse, or when the read stops with an error after some bytes. The record then has `evidence_partial: true`. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
 
 ### `data.manifest_file`
 
 **Source:** `package.json` metadata
 
-Present only with `manifest_error`. The [file metadata object](../../output/record-schema.md#file-metadata-object) of `package.json`. For a symbolic link or another entry that is not a regular file, such as a FIFO, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry or its target. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
+Present only with `manifest_error`. The [file metadata object](../../output/record-schema.md#file-metadata-object) of `package.json`. For a symbolic link or another entry that is not a regular file, such as a FIFO, the object comes from the `lstat` of the entry (source `lstat`). `symlink_target` keeps the link text. Kangal does not read such an entry or its target. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
 ### `data.evidence_partial`
 
@@ -252,13 +252,13 @@ Present only with `manifest_error`. The [file metadata object](../../output/reco
 
 **Source:** `package.json.publisher`
 
-Declared publisher; a non-empty string helps calculate the ID.
+Declared publisher. Kangal uses a non-empty string to calculate the ID.
 
 ### `data.name`
 
 **Source:** `package.json.name`
 
-Declared extension name; a non-empty string helps calculate the ID.
+Declared extension name. Kangal uses a non-empty string to calculate the ID.
 
 ### `data.version`
 
@@ -282,7 +282,7 @@ Description from the manifest.
 
 **Source:** `package.json.activationEvents`
 
-Declared activation events; not proof that activation occurred.
+Declared activation events. They do not prove that activation occurred.
 
 ### `data.contributes`
 
@@ -292,7 +292,7 @@ Declared commands, views, languages and other contributions.
 
 ## Example output
 
-Illustrative record; no current live provenance record is available. The shape of `data.file` is from a live run on 2026-11-24.
+Illustrative record. No current live provenance record is available. The shape of `data.file` is from a live run on 2026-11-24.
 
 ```json
 {

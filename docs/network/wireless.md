@@ -10,11 +10,11 @@
 
 ### Evidence context
 
-WiFi and Bluetooth artifacts keep current state and retained device or network history. MAC addresses and source network signatures are correlation values. They do not authenticate a device or prove that hosts shared a physical location.[^plist][^system-profiler]
+WiFi and Bluetooth artifacts keep the current state and the retained history of devices and networks. MAC addresses and source network signatures are correlation values. They do not authenticate a device or prove that hosts shared a physical location.[^plist][^system-profiler]
 
 ### What Kangal collects
 
-Kangal reads known-network and Airport plists, live Bluetooth output, and Bluetooth history. It emits network, access-point, device, and full-source records. It does not run a live WiFi scan.[^corewlan] Each source can fail without stopping the others; malformed entries and decode bytes are kept.
+Kangal reads known-network and Airport plists, live Bluetooth output, and Bluetooth history. It emits network, access-point, device, and full-source records. It does not run a live WiFi scan.[^corewlan] Each source can fail without stopping the others. Kangal keeps malformed entries and the bytes of failed decodes.
 
 ## Record kinds
 
@@ -82,10 +82,10 @@ The `source_errors` key of a plist is its path, and the text starts with `read: 
 
 ## Data formatting
 
-- **Plists:** decoded with `howett.net/plist`; every field preserved verbatim (`network_fields` / `bss_fields` / `prefs` / `plist` / `device_fields`); `<data>` values base64-encoded, `<date>` normalised to RFC3339Nano UTC.
-- **Network signature:** `IPv4NetworkSignature` parsed into `router_ip` + `router_hardware_address`.
-- **system_profiler (Bluetooth):** `-json` decoded into `map[string]any`; every field preserved in `bluetooth_live_detail.system_profiler_fields`.
-- **Decode failures:** `unparsed_source` carries `parse_error`, `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64`. `raw_b64` keeps all the bytes. The output writer splits a record above 920 KiB into `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
+- **Plists:** Kangal decodes them with `howett.net/plist` and keeps every field verbatim (`network_fields` / `bss_fields` / `prefs` / `plist` / `device_fields`). Kangal base64-encodes `<data>` values and normalises `<date>` values to RFC3339Nano UTC.
+- **Network signature:** Kangal parses `IPv4NetworkSignature` into `router_ip` and `router_hardware_address`.
+- **system_profiler (Bluetooth):** Kangal decodes the `-json` output into `map[string]any` and keeps every field in `bluetooth_live_detail.system_profiler_fields`.
+- **Decode failures:** `unparsed_source` has `parse_error`, `raw_b64`, `raw_length`, `raw_sha1`, and `raw_encoding: base64`. `raw_b64` keeps all the bytes. The output writer splits a record above 920 KiB into `evidence_chunk` records without loss. See [large output records](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -93,8 +93,8 @@ The `source_errors` key of a plist is its path, and the text starts with `read: 
 
 **Source:** Source dates or collection time
 
-The derived timestamp helper accepts decoded plist dates and valid RFC3339 strings only.
-Missing, invalid, numeric, and zero-time values do not produce a derived timestamp. The original values stay in their source containers.
+The derived-timestamp helper accepts only decoded plist dates and valid RFC3339 strings.
+Missing, invalid, numeric, and zero-time values give no derived timestamp. The original values stay in their source containers.
 
 | Record | Timestamp rule | `event_time_desc` |
 |---|---|---|
@@ -137,67 +137,67 @@ Current WiFi-store map key. Not included on Airport network entries.
 
 **Source:** AddReason
 
-Current network reason, or empty string if not a string.
+Current network reason. An empty string if the value is not a string.
 
 ### `data.added_at`
 
 **Source:** AddedAt / LastAssociatedAt / LocationTimestamp
 
-UTC RFC3339Nano only for a non-zero parsed date.
+UTC RFC3339Nano, only for a non-zero parsed date.
 
 ### `data.last_associated_at`
 
 **Source:** AddedAt / LastAssociatedAt / LocationTimestamp
 
-UTC RFC3339Nano only for a non-zero parsed date.
+UTC RFC3339Nano, only for a non-zero parsed date.
 
 ### `data.location_timestamp`
 
 **Source:** AddedAt / LastAssociatedAt / LocationTimestamp
 
-UTC RFC3339Nano only for a non-zero parsed date.
+UTC RFC3339Nano, only for a non-zero parsed date.
 
 ### `data.bssid`
 
 **Source:** BSSID
 
-Source BSSID, or empty string if not a string.
+Source BSSID. An empty string if the value is not a string.
 
 ### `data.router_ip`
 
 **Source:** IPv4NetworkSignature
 
-Non-empty IP component from `IPv4NetworkSignature`. This does not authenticate the router.
+Non-empty IP component from `IPv4NetworkSignature`. This value does not authenticate the router.
 
 ### `data.router_hardware_address`
 
 **Source:** IPv4NetworkSignature
 
-Non-empty hardware-address component from `IPv4NetworkSignature`. Use it with time and other evidence; it does not prove physical location.
+Non-empty hardware-address component from `IPv4NetworkSignature`. Use it with the time and other evidence. It does not prove physical location.
 
 ### `data.channel`
 
 **Source:** Channel
 
-Copied value when the source key exists; no numeric type check.
+The copied value, when the source key exists. Kangal does not check for a numeric type.
 
 ### `data.location_latitude`
 
 **Source:** LocationLatitude / LocationLongitude / LocationAccuracy
 
-Copied values when source keys exist; no numeric type check.
+The copied values, when the source keys exist. Kangal does not check for a numeric type.
 
 ### `data.location_longitude`
 
 **Source:** LocationLatitude / LocationLongitude / LocationAccuracy
 
-Copied values when source keys exist; no numeric type check.
+The copied values, when the source keys exist. Kangal does not check for a numeric type.
 
 ### `data.location_accuracy`
 
 **Source:** LocationLatitude / LocationLongitude / LocationAccuracy
 
-Copied values when source keys exist; no numeric type check.
+The copied values, when the source keys exist. Kangal does not check for a numeric type.
 
 ### `data.dhcp_server_id_hex`
 
@@ -209,49 +209,49 @@ Lower-case hexadecimal when the byte value is non-empty.
 
 **Source:** Decoded source containers
 
-All source keys kept with byte/date JSON conversion; includes unknown keys.
+All source keys, with byte and date JSON conversion. Includes unknown keys.
 
 ### `data.bss_fields`
 
 **Source:** Decoded source containers
 
-All source keys kept with byte/date JSON conversion; includes unknown keys.
+All source keys, with byte and date JSON conversion. Includes unknown keys.
 
 ### `data.prefs`
 
 **Source:** Decoded source containers
 
-Full Airport preferences plist, including MAC-randomisation settings, dates, preferred order, remembered networks, and version. Unknown keys are kept with byte/date JSON conversion.
+Full Airport preferences plist, including MAC-randomisation settings, dates, preferred order, remembered networks, and version. Kangal keeps unknown keys, with byte and date JSON conversion.
 
 ### `data.plist`
 
 **Source:** Decoded source containers
 
-All source keys kept with byte/date JSON conversion; includes unknown keys.
+All source keys, with byte and date JSON conversion. Includes unknown keys.
 
 ### `data.controller_fields`
 
 **Source:** Decoded source containers
 
-All source keys kept with byte/date JSON conversion; includes unknown keys.
+All source keys, with byte and date JSON conversion. Includes unknown keys.
 
 ### `data.system_profiler_fields`
 
 **Source:** Decoded source containers
 
-Full decoded Bluetooth command output, including top-level fields not promoted into device or controller records. Unknown keys are kept.
+Full decoded Bluetooth command output, including the top-level fields that Kangal does not promote into device or controller records. Kangal keeps unknown keys.
 
 ### `data.device_fields`
 
 **Source:** Decoded device entry
 
-Object for live devices; arbitrary value for history, including null for PairedDevices entries.
+An object for live devices. For history, any value, including null for PairedDevices entries.
 
 ### `data.device_name`
 
 **Source:** Live object key / history Name, name, displayName, BSDName
 
-Device label; history uses the first non-empty string.
+Device label. For history, the first non-empty string.
 
 ### `data.state`
 
@@ -275,7 +275,7 @@ Live `device_minorType`, when it is a string.
 
 **Source:** History map key / PairedDevices element
 
-Source identifier; empty if a paired array element is not a string.
+Source identifier. Empty if a paired array element is not a string.
 
 ### `data.controller_address`
 
@@ -335,7 +335,7 @@ The file path or the command string on `collection_error` records. The file path
 
 **Source:** Derived
 
-Why Kangal did not collect the path, on `excluded_entry` records.
+The reason that Kangal did not collect the path, on `excluded_entry` records.
 
 ### `data.parse_error`
 

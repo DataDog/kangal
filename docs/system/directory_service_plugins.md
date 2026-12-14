@@ -14,7 +14,7 @@ OpenDirectory modules and legacy DirectoryService plug-ins can provide directory
 
 ### What Kangal collects
 
-Kangal collects immediate entries from three fixed directories and a raw `odutil show modules` report. It keeps unexpected entries and partial evidence without loading plug-in code or following symbolic links.
+Kangal collects immediate entries from three fixed directories and a raw `odutil show modules` report. It keeps unexpected entries and partial evidence. It does not load plug-in code or follow symbolic links.
 
 ## Record kinds
 
@@ -23,11 +23,11 @@ This module uses `data.record_kind`.
 ### `bundle`
 
 One immediate source entry, including unexpected types and partial evidence.
-`evidence_partial` and `errors` identify missing or failed parts; a bundle record does not prove that the plug-in is usable.
+`evidence_partial` and `errors` identify missing or failed parts. A bundle record does not prove that the plug-in is usable.
 
 ### `source_status`
 
-A source root that is empty, missing, unavailable, or only partly read. The status gives the source outcome, not a bundle.
+A source root that is empty, missing, unavailable, or only partly read. The record gives the source outcome. It does not describe a bundle.
 
 ### `loaded_modules_report`
 
@@ -35,11 +35,15 @@ Raw output from the current odutil diagnostic, with capture and command errors.
 
 ### `collection_error`
 
-One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The error text starts with the stage that failed, for example `open: …`. The stages are `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil. The [status record](../output/status-record.md) section describes this record. The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
+One failed source: a plug-in root that Kangal could not open or read completely, or an odutil run that gave no output. `data.source` names the source, `data.path` gives its path, and `data.error` gives the error text. The [status record](../output/status-record.md) section describes this record.
+
+The error text starts with the stage that failed, for example `open: …`. The stages are `open`, `stat`, `read`, `verify` or `close` for a root, and `run` for odutil.
+
+The matching `source_status` record or report keeps the observation. An odutil run that failed but gave output has no `collection_error` record: the report keeps the output, and the error is in `source_errors["odutil"]` only.
 
 ### `collection_status`
 
-The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../output/status-record.md) section describes the standard fields.
+The last record of the module shows how the run ended and if some evidence is missing. The [status record](../output/status-record.md) section describes the standard fields.
 
 This module adds:
 
@@ -54,7 +58,7 @@ This module adds:
 | `source_read_errors` | Root open, descriptor, directory read, close and final root identity failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
 | `loaded_reports_emitted` | `loaded_modules_report` records written. |
 | `command_errors` | odutil reports marked partial because of a command, capture or command integrity error. The error text is in `source_errors["odutil"]`, after `run: `. |
-| `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
+| `enrichment_failed_count` | `bundle` records whose executable hash or code signing check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. If a cancellation stops a check, the check does not count, and the record has `evidence_partial: true`. |
 | `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 
 ## Data formatting
@@ -66,10 +70,10 @@ This module adds:
 - Timestamps use UTC and RFC3339Nano. File times are in the file metadata objects, as `<name>_time` and `<name>_time_raw`.
 - SHA-1 values use lowercase hexadecimal for evidence correlation. SHA-1 does not prove authenticity.
 - Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a large record into [linked chunk records](../guide/output.md#large-output-records).
-- Non-finite plist reals use a tagged `plist_real` map with the reported value and decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
-- Unavailable values are `null`. An available zero is still zero. Output order is unspecified.
+- A non-finite plist real becomes a tagged `plist_real` map with the reported value and the decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
+- Unavailable values are `null`. An available zero is still zero. The output order is not specified.
 
-Kangal reads each fixed directory in batches and keeps every immediate entry, including unexpected files, links, and failed reads. It does not follow symbolic links, load plug-in code, change daemon state, or read node configurations. Commands for bundle enrichment run only after the primary plist and declared executable pass safe-read checks. Check `evidence_partial`, `errors`, and integrity fields before using an enrichment result.
+Kangal reads each fixed directory in batches and keeps every immediate entry, including unexpected files, links, and failed reads. It does not follow symbolic links, load plug-in code, change daemon state, or read node configurations. Kangal runs bundle enrichment commands only after the primary plist and the declared executable pass safe-read checks. Check `evidence_partial`, `errors`, and integrity fields before using an enrichment result.
 
 ## Field reference
 
@@ -77,9 +81,9 @@ Kangal reads each fixed directory in batches and keeps every immediate entry, in
 
 **Source:** Derived
 
-Bundle records use the observed entry modification time. This is not installation or execution time. Source status and loaded-report records use collection time. The `collection_error` and `collection_status` records use the time the module started, with `event_time_desc` `collection_time (source error)` and `collection_time (status record)`.
+Bundle records use the observed entry modification time. This time is not the installation or execution time. Source status and loaded-report records use the collection time. The `collection_error` and `collection_status` records use the time at which the module started, with `event_time_desc` `collection_time (source error)` and `collection_time (status record)`.
 
-If entry metadata is unavailable, the bundle record uses collection time.
+If entry metadata is unavailable, the bundle record uses the collection time.
 
 ### `event_time_desc`
 
@@ -113,23 +117,23 @@ Unresolved immediate entry path, on bundle records only. It does not prove that 
 
 **Source:** Directory observation
 
-Source entry, including observation failures. On source_status records, Kangal includes this field only when an observation exists.
+Source entry, including observation failures. On `source_status` records, Kangal includes this field only when an observation exists.
 
-An unavailable source root can also have `source_entry`. It has `name`, `observation_error`, `file` and, for a refused ancestor link, `refused_component_file`. The identity in `refused_component_file` belongs to that ancestor, not the requested root. This keeps root symbolic-link evidence when the parent can be opened safely.
+An unavailable source root can also have `source_entry`. It has `name`, `observation_error`, `file` and, for a refused ancestor link, `refused_component_file`. The identity in `refused_component_file` belongs to that ancestor, not the requested root. This field keeps root symbolic-link evidence when Kangal can open the parent safely.
 
 ### `data.info_plist`
 
 **Source:** Decoded plist
 
-Decoded source plist object, including unknown keys; null when unavailable. A non-dictionary root stays in the record and causes a partial error.
+Decoded source plist object, including unknown keys. Null when unavailable. A non-dictionary root stays in the record and causes a partial error.
 
-If standard decoding fails, Kangal can normalise supported relaxed Apple XML header syntax in the owned bytes and retry. A successful retry sets `info_plist_decode_mode: "relaxed_apple_xml"`. Only header syntax changes for decoding; body values remain unchanged. No second source read occurs. If both decoders fail, the record keeps the original raw bytes and both errors.
+If standard decoding fails, Kangal can normalise supported relaxed Apple XML header syntax in the owned bytes and retry. A successful retry sets `info_plist_decode_mode: "relaxed_apple_xml"`. Only the header syntax changes for decoding. Body values stay unchanged. Kangal does not read the source a second time. If both decoders fail, the record keeps the original raw bytes and both errors.
 
 ### `data.info_plist_file`
 
 **Source:** Opened plist
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link. `sha1` in the object is the same value as `data.info_plist_sha1`, only when that digest is present.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the opened plist, from `fstat` of the descriptor that Kangal read. `null` for a refused plist link. `sha1` in the object is present only when `data.info_plist_sha1` is present, and has the same value.
 
 ### `data.info_plist_sha1`
 
@@ -141,19 +145,19 @@ SHA-1 of the full original byte stream. Null unless the read and integrity check
 
 **Source:** Hash service
 
-SHA-1 of the full executable byte stream; null when unavailable. See the safe-file conditions in [`data.binary_file`](#databinary_file). A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
+SHA-1 of the full executable byte stream. Null when unavailable. See the safe-file conditions in [`data.binary_file`](#databinary_file). A failed hash keeps its error text in `data.errors` and does not set `evidence_partial`.
 
 ### `data.info_plist_decode_mode`
 
 **Source:** Decoder
 
-relaxed_apple_xml only when the retry succeeds
+`relaxed_apple_xml`, only when the retry succeeds.
 
 ### `data.binary_file`
 
 **Source:** Shared SHA-1 observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is the `readlink` error text. It is `"not read"` only when Kangal did not try a `readlink`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is the `readlink` error text. It is `"not read"` only when Kangal did not try a `readlink`. When the service gave no identity, the object has source `not_observed`, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is present only when `data.executable_sha1` is present, and has the same value.
 
 The executable name must be one safe basename. Kangal refuses names that can escape the bundle. Linked, non-regular or changed executables produce partial evidence. A missing executable sets `bundle_incomplete` instead.
 
@@ -176,29 +180,36 @@ Identity issues that the SHA-1 service reported for the executable, or `null` wh
 Reported signing map, or null when enrichment did not run
 
 Signing diagnostics are in `data.errors`, not in the signing map.
-An ad hoc signature can have no certificate authority chain. A path or identifier prefix does not prove Apple origin. No notarization or signature-verification claim is made. The separate diagnostic report below supplies current reported loaded state only.
+An ad hoc signature can have no certificate authority chain. A path or identifier prefix does not prove Apple origin. Kangal makes no notarization or signature-verification claim. The separate diagnostic report below gives only the current reported loaded state.
 
-External bundle commands require a complete stable plist dictionary and a safely observed declared executable. A failed executable hash does not skip these commands. Incomplete, refused, malformed, or oversized sources skip these commands. `enrichment_skipped` records the reason and `code_signing` remains unavailable.
+External bundle commands require a complete stable plist dictionary and a safely observed declared executable. A failed executable hash does not skip these commands. Kangal skips these commands for incomplete, refused, malformed, or oversized sources. `enrichment_skipped` records the reason, and `code_signing` stays unavailable.
 
 ### `data.enrichment_integrity_valid`
 
 **Source:** Derived
 
-True only when Kangal observed the original plist and executable, and final bundle, plist and executable generation checks pass. The checks use the file identity, not the hash: the value can be `true` when `executable_sha1` is null because the hash failed.
+True only when Kangal observed the original plist and executable, and final bundle, plist and executable generation checks pass. The checks use the file identity, not the hash. So the value can be `true` when `executable_sha1` is null because the hash failed.
 
-This does not prove cryptographic signature validity or full parsing. Raw assessment output after an integrity failure cannot prove a stable association.
+This value does not prove cryptographic signature validity or full parsing. Raw assessment output after an integrity failure cannot prove a stable association.
 
 ### `data.evidence_partial`
 
 **Source:** Derived
 
-True when a bundle or loaded-module report record has an unavailable or failed part. A failed executable hash, a failed code signing check, a bundle symbolic link that Kangal does not follow, or a bundle component that does not exist (see [`data.bundle_incomplete`](#databundle_incomplete)) does not set it. Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+True when a bundle or loaded-module report record has an unavailable or failed part. These conditions do not set it:
+
+- A failed executable hash.
+- A failed code signing check.
+- A bundle symbolic link that Kangal does not follow.
+- A bundle component that does not exist (see [`data.bundle_incomplete`](#databundle_incomplete)).
+
+Read [`data.errors`](#dataerrors) for the diagnostics. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.bundle_incomplete`
 
 **Source:** Plist and executable open
 
-`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact, not lost evidence, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component.
+`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact. No evidence is lost, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component.
 
 ### `data.errors`
 
@@ -210,7 +221,7 @@ Diagnostic list for failed or unavailable parts of the record. An empty list doe
 
 **Source:** Derived
 
-incomplete_primary_evidence when source checks prevent enrichment
+`incomplete_primary_evidence` when source checks prevent enrichment.
 
 ### `data.info_plist_raw`
 
@@ -218,7 +229,7 @@ incomplete_primary_evidence when source checks prevent enrichment
 
 Captured bytes with `length`, `sha1` and `base64`. The hash is from these bytes, which can be a prefix.
 
-It is separate from the full-stream `info_plist_sha1`. Kangal does not include this field when decoding finishes without an error.
+This hash is separate from the full-stream `info_plist_sha1`. Kangal does not include this field when decoding finishes without an error.
 
 ### `data.info_plist_raw.length`
 
@@ -242,7 +253,7 @@ Base64 of the captured bytes.
 
 **Source:** Refused symlink
 
-Optional diagnostic for a refused component; not proof that the requested file was observed
+Optional diagnostic for a refused component. It does not prove that Kangal observed the requested file.
 
 ### `data.info_plist_observation.path`
 
@@ -260,7 +271,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Refused symlink
 
-Optional diagnostic for a refused component; not proof that the requested file was observed
+Optional diagnostic for a refused component. It does not prove that Kangal observed the requested file.
 
 ### `data.executable_observation.path`
 
@@ -296,13 +307,13 @@ Metadata or link-text observation failure, otherwise `null`.
 
 **Source:** `fstatat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from `fstatat` relative to the open parent folder. Kangal does not follow a symbolic link: a link has `object_type: symlink` and its link text in `symlink_target`, or `symlink_target_error` when `readlink` failed. An object with source `not_observed` when the stat failed (see `observation_error`). Integrity checks compare stable identity fields before and after reads. They exclude access time.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the entry, from `fstatat` relative to the open parent folder. Kangal does not follow a symbolic link: a link has `object_type: symlink` and its link text in `symlink_target`, or `symlink_target_error` when `readlink` failed. When the stat failed, the object has source `not_observed` (see `observation_error`). Integrity checks compare stable identity fields before and after reads. They exclude access time.
 
 ### `data.code_signing.authority_chain_present`
 
 **Source:** Bundle, source observation or odutil report
 
-The display output contained certificate authorities. This is not signature verification.
+The display output contained certificate authorities. This field is not signature verification.
 
 ### `data.code_signing.authorities`
 
@@ -332,7 +343,7 @@ Inspection provenance.
 
 **Source:** Source artifact
 
-The report preserves text and exact bytes instead of interpreting table columns. Unknown fields and output format changes remain in the raw evidence. The directory inventory and report are separate observations; Kangal does not equate every installed entry with a reported loaded module.
+The report keeps the text and the exact bytes. It does not interpret table columns. Unknown fields and output format changes stay in the raw evidence. The directory inventory and the report are separate observations. Kangal does not equate every installed entry with a reported loaded module.
 
 Each stream map has:
 
@@ -365,7 +376,7 @@ Fixed source provenance and command arguments.
 
 **Source:** Bundle, source observation or odutil report
 
-Current reported loaded-module snapshot; no historical execution proof.
+Current reported loaded-module snapshot. It does not prove historical execution.
 
 ### `data.started_at`
 
@@ -401,7 +412,7 @@ Optional original failed-acquisition observation. It has the `source_entry` fiel
 
 **Source:** Bundle, source observation or odutil report
 
-Command exit code; `-1` for a failure without an available process exit code, or null when acquisition or safety validation prevented a command attempt.
+Command exit code. `-1` for a failure without an available process exit code. Null when acquisition or safety validation prevented a command attempt.
 
 ### `data.stdout`
 
@@ -419,13 +430,13 @@ Separate captured streams, or null when acquisition or safety validation prevent
 
 **Source:** Bundle, source observation or odutil report
 
-All captured output as text. Invalid UTF-8 can be replaced in JSON text; use `base64` for exact bytes.
+All captured output as text. Invalid UTF-8 can be replaced in JSON text. Use `base64` for exact bytes.
 
 ### `data.stderr.text`
 
 **Source:** Bundle, source observation or odutil report
 
-All captured output as text. Invalid UTF-8 can be replaced in JSON text; use `base64` for exact bytes.
+All captured output as text. Invalid UTF-8 can be replaced in JSON text. Use `base64` for exact bytes.
 
 ### `data.stdout.base64`
 
@@ -467,13 +478,13 @@ Hexadecimal SHA-1 of all stderr bytes received. On interruption, this hashes onl
 
 **Source:** Bundle, source observation or odutil report
 
-No timeout, cancellation, or pipe-wait interruption was recorded. A nonzero process exit can still have complete captured streams.
+Kangal recorded no timeout, cancellation, or pipe-wait interruption. A nonzero process exit can still have complete captured streams.
 
 ### `data.stderr.capture_completed`
 
 **Source:** Bundle, source observation or odutil report
 
-No timeout, cancellation, or pipe-wait interruption was recorded. A nonzero process exit can still have complete captured streams.
+Kangal recorded no timeout, cancellation, or pipe-wait interruption. A nonzero process exit can still have complete captured streams.
 
 ### `data.status`
 
@@ -762,7 +773,7 @@ The bundle and report records are full records from a live run on macOS 26.7.2 a
 
 [^1]: [Apple, Property List for an Open Directory Plug-in](https://developer.apple.com/library/archive/documentation/Networking/Conceptual/Open_Dir_Plugin/PropertyListforanOpenDirectoryPlug-in/PropertyListforanOpenDirectoryPlug-in.html) — legacy bundle schema, root, and deprecation notice.
 
-- [Apple, Code Signing Guide](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html) — display inspection and verification are separate operations.
+- [Apple, Code Signing Guide](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html) . Display inspection and verification are separate operations.
 
 [^3]: [Apple, Processing Open Directory Requests](https://developer.apple.com/library/archive/documentation/Networking/Conceptual/Open_Dir_Plugin/ProcessingOpenDirectoryRequests/ProcessingOpenDirectoryRequests.html) — native architecture and legacy deprecation notice.
 

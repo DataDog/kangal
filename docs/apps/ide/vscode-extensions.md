@@ -10,11 +10,11 @@
 
 ### Evidence context
 
-VS Code extension manifests contain extension identity and function information.[^manifest] They do not prove that an extension ran.
+A VS Code extension manifest contains the identity of the extension and information about its functions.[^manifest] A manifest does not prove that an extension ran.
 
 ### What Kangal collects
 
-Kangal reads manifests, matching index entries and directory metadata from fixed VS Code extension roots. Each record contains fields for one extension directory.
+Kangal reads manifests, matching index entries and directory metadata from fixed VS Code extension roots. Each record contains the fields of one extension directory.
 
 ## Record kinds
 
@@ -23,7 +23,7 @@ Kangal reads manifests, matching index entries and directory metadata from fixed
 The module emits one extension record for each extension directory. The record has no `record_kind`.
 When Kangal cannot read or parse the manifest, the record has `manifest_error` and the directory fields only. See [`data.manifest_error`](#datamanifest_error).
 An unreadable extensions root gives a `collection_error` record.
-If Kangal cannot read or decode the index, a `collection_error` record shows it, and extension records have no index enrichment.
+If Kangal cannot read or decode the index, a `collection_error` record shows the failure, and extension records have no index enrichment.
 An empty result with `partial: false` does not prove that no extensions exist.
 The module follows a symbolic link to an extension directory. It does not follow a `package.json` or an `extensions.json` that is a symbolic link.
 
@@ -38,9 +38,9 @@ One record for each failed source. The run continues with the next source. Sourc
 - `content_base64`: the bytes of `extensions.json` that Kangal read, as standard base64. It is present after a `parse` failure, and after a `read` failure that stops after some bytes.
 - `content_sha1`: the SHA-1 hex digest of the bytes in `content_base64`.
 - `content_original_length`: the number of bytes in `content_base64`.
-- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
+- `file`: the [file metadata object](../../output/record-schema.md#file-metadata-object) of `extensions.json`. For a symbolic link or another entry that is not a regular file, the object comes from the `lstat` of the entry (source `lstat`). `symlink_target` keeps the link text. Kangal does not read such an entry. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
-The record uses the time at which the run starts as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
+The record uses the start time of the run as `event_time` and `collected`, with `collection_time (source error)`. `username` is empty.
 
 ### `excluded_entry`
 
@@ -52,7 +52,7 @@ One record for each path that macOS protects. Kangal uses the rules in [Paths th
 
 `data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
 
-`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is empty. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags. `data.uf_datavault_error` then gives the cause. `username` is empty. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
 
 Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
 
@@ -66,13 +66,13 @@ The module ends with one standard status record. See [Status record](../../outpu
 - `manifest_errors`: the number of `package.json` files that Kangal cannot read. Each one also gives an issue of kind `manifest` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
 - `manifest_unparsed_count`: the number of `package.json` files that Kangal reads but cannot parse. The extension record keeps the raw bytes, so these files do not set `partial`.
 - `manifest_not_regular_skipped`: the number of `package.json` entries that are a symbolic link or another entry that is not a regular file. Kangal does not read them. Each one gives an issue of kind `manifest_not_regular` and an extension record with `evidence_partial: true`. A value above 0 sets `partial`.
-- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, also when they are 0. They do not set `partial`.
+- `data_vaults_excluded` and `protected_by_macos_excluded`: paths that macOS protects. Each one is also an `excluded_entry` record. These counters are always present, even when they are 0. They do not set `partial`.
 
 ## Data formatting
 
 The module copies all manifest keys into `data`, then adds the fields described below.
 Other source keys keep their names and decoded JSON values.
-Collector assignments replace source values with the same names. The one exception is a top-level `file` key: its value is kept in `data.manifest_file_key`.
+Values that Kangal assigns replace source values with the same names. The one exception is a top-level `file` key: Kangal keeps its value in `data.manifest_file_key`.
 Index matching is case-sensitive and uses `identifier.id` with the computed extension identifier.
 
 A matching index entry replaces both `vscode_metadata` and `__metadata` with the same full object.
@@ -91,7 +91,7 @@ When the stat of the extension directory fails, `data.file` has source `not_obse
 
 **Source:** Derived — filesystem ownership
 
-The directory owner name. The value is an empty string if file metadata or account-name lookup fails.
+The name of the directory owner. The value is an empty string if the file metadata or the account-name lookup fails.
 
 ### `event_time`
 
@@ -105,19 +105,19 @@ Canonical event timestamp. Precedence:
 
 Emitted in UTC RFC3339/RFC3339Nano.
 
-These directory times do not prove an installation event. Copying, moving or replacing a directory can change them.
+These directory times do not prove an installation event. A copy, a move or a replacement of the directory can change them.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-Describes which timestamp was used for `event_time`. One of:
+The timestamp that Kangal used for `event_time`. One of:
 
 - "vscode installed timestamp"
 - "directory creation time"
 - "directory modification time"
 
-For a record with `manifest_error`, unavailable directory timestamps are omitted. If both are unavailable, `event_time` equals `collected` and `event_time_desc` is `collection_time (directory timestamps unavailable)`.
+For a record with `manifest_error`, Kangal omits unavailable directory timestamps. If both are unavailable, `event_time` equals `collected` and `event_time_desc` is `collection_time (directory timestamps unavailable)`.
 
 ### `data.path_installed`
 
@@ -129,7 +129,7 @@ Absolute path to the extension directory on disk.
 
 **Source:** Directory metadata (`os.Stat`)
 
-Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`. A manifest top-level `file` key does not replace this object; its value is in `data.manifest_file_key`.
+Always. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the extension directory. The stat follows a symbolic link to the extension directory, so the object then describes the link target, and its source is `stat` (an `os.Stat` of the path, not an `lstat`). When the stat fails, the source is `not_observed`. A top-level `file` key in the manifest does not replace this object. Its value is in `data.manifest_file_key`.
 
 ### `data.manifest_file_key`
 
@@ -141,7 +141,7 @@ Only when `package.json` has a top-level `file` key: its value, with its JSON ty
 
 **Source:** Derived — computed
 
-The VS Code extension identifier. Computed as `publisher.name` from `package.json` when available; otherwise inferred from the directory name prefix before the trailing `-<version>` if it contains a dot.
+The VS Code extension identifier. Kangal computes it as `publisher.name` from `package.json` when available. Otherwise, Kangal infers it from the directory name prefix before the trailing `-<version>`, if that prefix contains a dot.
 
 ### `data.version_pkg`
 
@@ -165,31 +165,31 @@ A UTC RFC3339Nano string from the matching index timestamp when parsing gives a 
 
 **Source:** extensions.json - full entry
 
-With a matching index entry, this is an object identical to `vscode_metadata`. It keeps all source keys, including `identifier`, `relativeLocation`, and `metadata` (e.g., `source`, `publisherDisplayName`, `installedTimestamp`).
+With a matching index entry, this field is an object identical to `vscode_metadata`. It keeps all source keys, including `identifier`, `relativeLocation`, and `metadata` (for example `source`, `publisherDisplayName`, `installedTimestamp`).
 
 ### `data.vscode_metadata`
 
 **Source:** extensions.json - full entry
 
-The full matching index object. Kangal keeps other source keys unchanged. Known keys include `identifier`, `relativeLocation`, and `metadata` (e.g., `source`, `publisherDisplayName`).
+The full matching index object. Kangal keeps other source keys unchanged. Known keys include `identifier`, `relativeLocation`, and `metadata` (for example `source`, `publisherDisplayName`).
 
 ### `data.manifest_error`
 
 **Source:** Derived
 
-Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file. The record then has only the directory fields (`path_installed`, `file`, `extension_id`), `manifest_file` and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, it uses `collected` with `event_time_desc: collection_time (directory timestamps unavailable)`.
+Present only when Kangal cannot read or parse `package.json`. The text is `read: <error>` or `parse: <error>`. Kangal reads `package.json` only when it is a regular file. The record then has only the directory fields (`path_installed`, `file`, `extension_id`), `manifest_file` and the fields below. `extension_id` comes from the directory name. The record has no index enrichment, and `event_time` is the directory creation or modification time. If both times are unavailable, `event_time` uses `collected`, with `event_time_desc: collection_time (directory timestamps unavailable)`.
 
 ### `data.manifest_raw`
 
 **Source:** package.json - the full file
 
-Present when `package.json` does not parse, or when the read stops with an error after some bytes. Then the record has `evidence_partial: true`. The raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
+Present when `package.json` does not parse, or when the read stops with an error after some bytes. The record then has `evidence_partial: true`. The field holds the raw file content, unchanged, as a string. When the content is not valid UTF-8, the record has `manifest_raw_base64` (the standard base64 encoding of the bytes) instead.
 
 ### `data.manifest_file`
 
 **Source:** `package.json` metadata
 
-Present only with `manifest_error`. The [file metadata object](../../output/record-schema.md#file-metadata-object) of `package.json`. For a symbolic link or another entry that is not a regular file, such as a FIFO, the object comes from the `lstat` of the entry (source `lstat`), and `symlink_target` keeps the link text. Kangal does not read such an entry or its target. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
+Present only with `manifest_error`. The [file metadata object](../../output/record-schema.md#file-metadata-object) of `package.json`. For a symbolic link or another entry that is not a regular file, such as a FIFO, the object comes from the `lstat` of the entry (source `lstat`). `symlink_target` keeps the link text. Kangal does not read such an entry or its target. After a read or parse failure of a regular file, the object comes from the `fstat` of the opened file (source `fstat`). When no stat is available, the source is `not_observed`.
 
 ### `data.evidence_partial`
 
@@ -213,7 +213,7 @@ Extension name from the manifest.
 
 **Source:** package.json - `displayName`
 
-Human-readable display name from the manifest, when provided.
+Human-readable display name from the manifest, when present.
 
 ### `data.description`
 
@@ -225,13 +225,13 @@ Extension description from the manifest.
 
 **Source:** package.json - `activationEvents`
 
-Array of activation events that trigger the extension, as declared in the manifest.
+Array of activation events that trigger the extension, as the manifest declares them.
 
 ### `data.contributes`
 
 **Source:** package.json - `contributes`
 
-Contributions the extension makes to VS Code (views, commands, languages, etc.) as declared in the manifest.
+Contributions that the extension makes to VS Code (for example views, commands and languages), as the manifest declares them.
 
 ## Example output
 

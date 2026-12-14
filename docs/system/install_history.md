@@ -10,7 +10,11 @@
 
 ### Evidence context
 
-macOS keeps a list of the installs that it recorded in `InstallHistory.plist`. Each entry has a date, a display name, a version, the installing process and, for most installs, the package IDs.[^1][^2] The list includes macOS updates and background security data, such as XProtect and MRT updates. An investigator can use it to build a timeline of installs, to see which security data was in place at a given time, and to find software that was installed with a package (MITRE ATT&CK T1546.016, T1204.002, T1195.002).[^3][^8][^9]
+macOS keeps a list of the installs that it recorded in `InstallHistory.plist`. Each entry has a date, a display name, a version, the installing process and, for most installs, the package IDs.[^1][^2] The list includes macOS updates and background security data, such as XProtect and MRT updates. An investigator can use the list for these tasks (MITRE ATT&CK T1546.016, T1204.002, T1195.002):[^3][^8][^9]
+
+- Build a timeline of installs.
+- See which security data was in place at a given time.
+- Find software that was installed with a package.
 
 Each installed package also leaves a receipt: a `.plist` file with the package ID, version, file name and install date, and a `.bom` file that lists the installed paths.[^4] The `pkgutil --forget` command deletes a receipt and leaves the installed files.[^7] A package ID in one source and not in the other can be a lead, but ordinary uninstallers remove receipts too.
 
@@ -18,13 +22,13 @@ Each installed package also leaves a receipt: a `.plist` file with the package I
 
 Kangal reads the history file and emits one record for the file and one record for each entry, in file order. Kangal reads the receipt plists from the two receipt directories and emits one record for each receipt name that has a regular `.plist` or `.bom` file. A receipt record also has the size and modification time of the `.bom` file. Kangal does not read the contents of a `.bom` file, so the module does not list installed paths.
 
-Kangal opens each source without it following symbolic links. A symbolic link, a directory or another non-regular file in a receipt directory gets an `excluded_entry` record. Kangal keeps every entry and every key of every plist as the source has them.
+Kangal opens each source and does not follow symbolic links. A symbolic link, a directory or another non-regular file in a receipt directory gets an `excluded_entry` record. Kangal keeps every entry and every key of every plist as the source has them.
 
 ### What the data can and cannot prove
 
 - The history file is `root:admin` with mode octal 0664. An administrator or root can add, change or remove entries and can change the modification time. Use `file` (its `access_mask` and `modified_time`) and `install_history_sha1` to see the state of the file at collection time.
 - Since macOS Catalina, macOS updates have no package IDs and no receipt. A missing receipt for an update is normal.[^5]
-- A missing entry does not prove that no package ran. A package can run code from its installation check and then not complete the install, and then macOS writes no entry.[^6]
+- A missing entry does not prove that no package ran. A package can run code from its installation check and then not complete the install. In that case, macOS writes no entry.[^6]
 - A missing receipt does not prove that no install happened. `pkgutil --forget` and other tools remove receipts. They are also part of normal uninstall.[^7]
 - The package author sets package names, IDs and file names. A package ID that starts with `com.apple.` is not proof of an Apple package.
 - `processName` is the installing process. It does not name the person who started the install.
@@ -39,7 +43,7 @@ One record for `InstallHistory.plist`, when the file exists. It holds the file m
 
 ### `install_history_entry`
 
-One record for each element of the root array, in file order. The `entry` field holds the element with all its keys. An element that is not a dictionary is also emitted.
+One record for each element of the root array, in file order. The `entry` field holds the element with all its keys. Kangal also emits an element that is not a dictionary.
 
 ### `package_receipt`
 
@@ -55,7 +59,11 @@ The output writer makes this record, not the module. It holds one part of a reco
 
 ### `excluded_entry`
 
-One entry in a receipt directory that Kangal does not collect by design. `reason` is `symbolic link; not followed`, `not a regular file`, or `not a .plist or .bom receipt file`. A symbolic link record has `symlink_target` when Kangal could read the link. When Kangal could not read the link, the record has no `symlink_target`. Kangal then counts the link in `receipt_entry_errors`, and that count makes the run partial. When an excluded `.plist` has a `.bom` file with the same name, the `package_receipt` record of the `.bom` file gives the reason in `event_time_desc`. When an excluded `.bom` has a `.plist` file with the same name, the `package_receipt` record of the `.plist` file gives the reason in `bom_excluded`. The record has the standard shape of the [status record](../output/status-record.md). The exclusion does not set `partial`.
+One entry in a receipt directory that Kangal does not collect by design. `reason` is `symbolic link; not followed`, `not a regular file`, or `not a .plist or .bom receipt file`. The record has the standard shape of the [status record](../output/status-record.md). The exclusion does not set `partial`.
+
+A symbolic link record has `symlink_target` when Kangal could read the link. When Kangal could not read the link, the record has no `symlink_target`. Kangal then counts the link in `receipt_entry_errors`, and that count makes the run partial.
+
+When an excluded `.plist` has a `.bom` file with the same name, the `package_receipt` record of the `.bom` file gives the reason in `event_time_desc`. When an excluded `.bom` has a `.plist` file with the same name, the `package_receipt` record of the `.plist` file gives the reason in `bom_excluded`.
 
 ### `collection_status`
 
@@ -63,13 +71,27 @@ The last record of the module. It uses the standard fields of the [status record
 
 This module adds: [`data.history_files_emitted`](#datahistory_files_emitted), [`data.history_entries_emitted`](#datahistory_entries_emitted), [`data.package_receipts_emitted`](#datapackage_receipts_emitted), [`data.history_unparsed_count`](#datahistory_unparsed_count), [`data.receipts_unparsed_count`](#datareceipts_unparsed_count), [`data.receipt_errors`](#datareceipt_errors), [`data.receipt_entry_errors`](#datareceipt_entry_errors), [`data.receipt_entries_excluded`](#datareceipt_entries_excluded) and [`data.artifacts_excluded`](#dataartifacts_excluded).
 
-The module adds three issue kinds to `source_issues`. `read` is a receipt plist or a symbolic link that Kangal could not read. `integrity` is a receipt plist that was not the file that Kangal listed, or that changed during the read. `stat` is a listed name that Kangal could not examine. Each one sets `partial`.
+The module adds three issue kinds to `source_issues`. Each one sets `partial`.
+
+- `read`: a receipt plist or a symbolic link that Kangal could not read.
+- `integrity`: a receipt plist that was not the file that Kangal listed, or that changed during the read.
+- `stat`: a listed name that Kangal could not examine.
 
 ## Data formatting
 
-- **Timestamps**: `_time` fields are UTC, as RFC 3339 with nanoseconds and no trailing zero digits. Plist dates are XML ISO 8601 text or binary Cocoa seconds (since 2001-01-01). The decoder gives the date, and Kangal writes it as UTC. File times are in the file metadata objects `file`, `receipt_file` and `bom_file`: `modified_time` and `modified_time_raw` (`"<seconds>.<nanoseconds>"`). A plist date outside the years 0 to 9999 has `_raw` with the RFC 3339 text and `_error` with the value `out of range`, and no `_time` field. Kangal writes every plist date inside `entry` and `receipt` as UTC RFC 3339 text. Only a date outside the range gets an `entry_values` or `receipt_values` item. A binary plist stores a date as a 64-bit float of seconds. For the year 2026, the float is exact to about 0.12 microseconds, so the last digits of a nanosecond value are noise.
+- **Timestamps**: `_time` fields are UTC, as RFC 3339 with nanoseconds and no trailing zero digits.
+    - Plist dates are XML ISO 8601 text or binary Cocoa seconds (since 2001-01-01). The decoder gives the date, and Kangal writes it as UTC.
+    - File times are in the file metadata objects `file`, `receipt_file` and `bom_file`: `modified_time` and `modified_time_raw` (`"<seconds>.<nanoseconds>"`).
+    - A plist date outside the years 0 to 9999 has `_raw` with the RFC 3339 text and `_error` with the value `out of range`, and no `_time` field.
+    - Kangal writes every plist date inside `entry` and `receipt` as UTC RFC 3339 text. Only a date outside the range gets an `entry_values` or `receipt_values` item.
+    - A binary plist stores a date as a 64-bit float of seconds. For the year 2026, the float is exact to about 0.12 microseconds, so the last digits of a nanosecond value are noise.
 - **Permission bits**: in a file metadata object, `mode` is the full `st_mode` and `access_mask` is the permission bits without the file type, as decimal numbers. Decimal 436 is octal 0664.
-- **Source containers**: `entry` and `receipt` keep the source keys at the source depth. Kangal adds no key inside them. A leaf that JSON cannot carry becomes a stand-in at the same place: `<data>` bytes become a base64 string, a NaN or infinite real becomes `NaN`, `+Inf` or `-Inf`, and a date outside years 0 to 9999 becomes its RFC 3339 text. The `entry_values` and `receipt_values` fields hold the details of each stand-in, keyed by JSON Pointer (RFC 6901).
+- **Source containers**: `entry` and `receipt` keep the source keys at the source depth. Kangal adds no key inside them. A leaf that JSON cannot carry becomes a stand-in at the same place:
+    - `<data>` bytes become a base64 string.
+    - A NaN or infinite real becomes `NaN`, `+Inf` or `-Inf`.
+    - A date outside years 0 to 9999 becomes its RFC 3339 text.
+
+    The `entry_values` and `receipt_values` fields hold the details of each stand-in, keyed by JSON Pointer (RFC 6901).
 - **Whole files**: Kangal reads and decodes the whole history file and each whole receipt plist, with no size limit. A large file cannot hide its entries, and a large valid file is not partial.
 - **Raw bytes**: when Kangal cannot decode a plist, the record keeps the whole file as base64, with `parse_error`, the SHA-1 and the length. Kangal also keeps the bytes when it decoded the plist only after a repair of the XML header (`plist_normalized`). A record with kept bytes is not partial.
 - **Large records**: the module does not cut or split a record. The output writer splits a record that is larger than 920 KiB into `evidence_chunk` records.
@@ -80,7 +102,9 @@ The module adds three issue kinds to `source_issues`. `read` is a receipt plist 
 
 **Source:** Derived — depends on the record kind.
 
-The most useful time that the source offers. The next section gives the choice for each kind. A history entry with no valid date uses the collection time. `event_time_desc` starts with `collection_time` for these records. A receipt with no valid `InstallDate` uses a file modification time. `event_time_desc` names the file and starts with `BOM modification time` or `receipt plist modification time`. A file modification time is not a proven install time.
+The most useful time that the source offers. The next section gives the choice for each kind.
+
+A history entry with no valid date uses the collection time. `event_time_desc` starts with `collection_time` for these records. A receipt with no valid `InstallDate` uses a file modification time. `event_time_desc` names the file and starts with `BOM modification time` or `receipt plist modification time`. A file modification time is not a proven install time.
 
 ### `event_time_desc`
 
@@ -99,7 +123,15 @@ Names the source of `event_time`:
 | `package_receipt`, plist has no valid `InstallDate`, regular `.bom` | `bom_file.modified_time` | `BOM modification time; receipt has no valid InstallDate; not proven install time` |
 | `package_receipt`, plist has no valid `InstallDate`, no regular `.bom` | `receipt_file.modified_time` | `receipt plist modification time; receipt has no valid InstallDate; not proven install time` |
 
-A receipt has no valid `InstallDate` when the plist has no `InstallDate` key, when the value is not a date, when the date is outside years 0 to 9999 (`install_date_error`), when Kangal could not decode the plist (`parse_error`), or when Kangal could not read the plist (`read_error`). When both files are regular files, Kangal uses the `.bom` time. A `package_receipt` record always has a regular `.plist` or `.bom` file, so it never uses the collection time.
+A receipt has no valid `InstallDate` in these cases:
+
+- The plist has no `InstallDate` key.
+- The value is not a date.
+- The date is outside years 0 to 9999 (`install_date_error`).
+- Kangal could not decode the plist (`parse_error`).
+- Kangal could not read the plist (`read_error`).
+
+When both files are regular files, Kangal uses the `.bom` time. A `package_receipt` record always has a regular `.plist` or `.bom` file, so it never uses the collection time.
 
 An administrator or root can change the history file and the receipt files. Treat all of these times as claims of the files.
 
@@ -143,7 +175,7 @@ Present only on failure. It occurs on `install_history_file` and on `package_rec
 
 **Source:** Derived — the bytes that Kangal read.
 
-The whole file, base64-encoded. Present when the file could not be decoded, when the root is not an array, or when `plist_normalized` is `true`.
+The whole file, base64-encoded. Present when Kangal could not decode the file, when the root is not an array, or when `plist_normalized` is `true`.
 
 ### `data.plist_normalized`
 
@@ -215,7 +247,7 @@ The time that the installer wrote the receipt. The fields follow the same rules 
 
 **Source:** Derived — the bytes that Kangal read from the receipt plist.
 
-The whole receipt file, base64-encoded. Present when the receipt could not be decoded (with `parse_error`) and when `plist_normalized` is `true`.
+The whole receipt file, base64-encoded. Present when Kangal could not decode the receipt (with `parse_error`) and when `plist_normalized` is `true`.
 
 ### `data.read_error`
 

@@ -22,23 +22,23 @@ The module emits exactly five `data.record_kind` values:
 
 ### `history_file`
 
-one anchor for each collected history file, plus metadata-only anchors for sources that could not safely be read.
+One anchor for each collected history file. Kangal also emits metadata-only anchors for sources that it could not read safely.
 
 ### `command`
 
-one parsed entry in on-disk order, with its full text.
+One parsed entry, in on-disk order, with its full text.
 
 ### `excluded_entry`
 
 One record for each path that the module does not read by design. The path is a symbolic link, a source without the expected file type, or a home directory that does not exist. `path` is the path and `reason` tells why. A symbolic link or a source of a different file type also keeps its metadata-only `history_file` anchor. A home directory that does not exist keeps its accounts: `username` when one account has the home, and `data.account_names`. An excluded path does not set `partial`.
 
-A home that macOS protects is also excluded. When the open of a home gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault: its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it" and it counts in `data_vaults_excluded`. A home with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS: its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it" and it counts in `protected_by_macos_excluded`.
+A home that macOS protects is also excluded. When the open of a home gives EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A home with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. When Kangal runs as root with Full Disk Access, a home with no flag is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
-For example, `/var/db/lockdown` (`_usbmuxd`) has no flag but stops root with Full Disk Access. The EPERM can come from the stat or the open of the home, or from the open of its parent directory. The record has `data.uf_datavault`, `data.read_error`, `data.skip_reason` and the accounts of the home in `username` and `data.account_names`. When Kangal did a stat of the home before the EPERM, the record also has `data.file`. When Kangal could not read the file flags, the record has `data.uf_datavault_error`, and `data.uf_datavault` is `null`. In all other cases, EPERM on a home is a read error and sets `partial`. The `history_file` record of that home then also has `data.uf_datavault_error` when Kangal could not read the file flags. To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time and closes it at once. If that open fails for any reason, Kangal does not have confirmed Full Disk Access.
+For example, `/var/db/lockdown` (`_usbmuxd`) has no flag, and root with Full Disk Access cannot read it. The EPERM can come from the stat or the open of the home, or from the open of its parent directory. The record has `data.uf_datavault`, `data.read_error`, `data.skip_reason` and the accounts of the home in `username` and `data.account_names`. When Kangal did a stat of the home before the EPERM, the record also has `data.file`. When Kangal could not read the file flags, the record has `data.uf_datavault_error`, and `data.uf_datavault` is `null`. In all other cases, EPERM on a home is a read error and sets `partial`. The `history_file` record of that home then also has `data.uf_datavault_error` when Kangal could not read the file flags. To find Full Disk Access, Kangal opens `/Library/Application Support/com.apple.TCC/TCC.db` read-only one time and closes it at once. If that open fails for any reason, Kangal does not have confirmed Full Disk Access.
 
 ### `collection_error`
 
-one record for each failed source. `source` is the source key in `source_errors` and `error` is `<stage>: <error text>`. A failed home discovery has `source: home_discovery`. A home directory or a session directory that Kangal cannot read has its path as `source` and `path`, and also keeps its metadata-only `history_file` anchor. When home discovery fails but the filesystem fallback finds homes, the run collects them and ends with `termination: completed` and `partial: true`. When the run finds no home, it ends with `termination: failed`.
+One record for each failed source. `source` is the source key in `source_errors`, and `error` is `<stage>: <error text>`. A failed home discovery has `source: home_discovery`. A home directory or a session directory that Kangal cannot read has its path as `source` and `path`. It also keeps its metadata-only `history_file` anchor. When home discovery fails but the filesystem fallback finds homes, the run collects them and ends with `termination: completed` and `partial: true`. When the run finds no home, it ends with `termination: failed`.
 
 ### `collection_status`
 
@@ -62,13 +62,13 @@ This module adds:
 
 ## Data formatting
 
-- **Bash timestamps**: a `#<epoch-seconds>` line is preserved in `timestamp_raw` and normalized into `timestamp_value` plus `event_time`. Bash uses timestamp lines to delimit multiline history entries; all physical lines until the next timestamp remain one command.[^1]
-- **zsh extended history**: `EXTENDED_HISTORY` entries use `: <epoch>:<elapsed-seconds>;<command>`. The epoch becomes `timestamp_value`; duration becomes `elapsed_seconds`.[^3]
-- **zsh multiline history**: zsh 5.9 joins a newline-terminated physical line when its raw final byte is `\`, replacing exactly that final backslash with a newline. The collector follows that source behavior even when several backslashes are present.[^4]
-- **Raw bytes**: `raw_entry` is the readable representation. `raw_entry_base64` preserves an exact source slice when zsh metafy encoding or invalid UTF-8 would make JSON text lossy.
-- **Hashes**: `sha1` is lowercase hexadecimal over the complete regular file. For a clean empty file it is the SHA-1 of the empty byte slice. If a read returns useful bytes plus an error, it covers only the recovered prefix; inspect `content_partial` and `read_error` before using it as a full-file digest.
-- **Times**: normalized timestamps and file times use UTC RFC3339Nano. File times are in the [file metadata object](../output/record-schema.md#file-metadata-object), which also keeps the exact `<name>_time_raw` value. Original shell epochs remain available as integer seconds. An epoch outside JSON's representable years 0000–9999 is not converted: Bash retains the line as an untimed command, while zsh retains the full entry with `parse_anomaly: malformed_extended_history`.
-- **No time filtering**: timestamped and untimed entries are emitted. Untimed command records use the source file's modification time as a file-level timeline anchor; `timestamp_present` remains `false`, and `entry_index` preserves command order.
+- Bash timestamps: Kangal keeps a `#<epoch-seconds>` line in `timestamp_raw` and normalises it into `timestamp_value` and `event_time`. Bash uses timestamp lines to delimit multiline history entries. All physical lines until the next timestamp stay one command.[^1]
+- zsh extended history: `EXTENDED_HISTORY` entries use `: <epoch>:<elapsed-seconds>;<command>`. The epoch becomes `timestamp_value`, and the duration becomes `elapsed_seconds`.[^3]
+- zsh multiline history: when the raw final byte of a newline-terminated physical line is `\`, zsh 5.9 joins the line to the next one. It replaces only that final backslash with a newline. The collector follows this source behaviour, also when several backslashes are present.[^4]
+- Raw bytes: `raw_entry` is the readable representation. When zsh metafy encoding or invalid UTF-8 would make JSON text lossy, `raw_entry_base64` keeps the exact source slice.
+- Hashes: `sha1` is lowercase hexadecimal over the complete regular file. For a clean empty file, it is the SHA-1 of the empty byte slice. If a read returns useful bytes and an error, `sha1` covers only the recovered prefix. Examine `content_partial` and `read_error` before you use `sha1` as a full-file digest.
+- Times: normalised timestamps and file times use UTC RFC3339Nano. File times are in the [file metadata object](../output/record-schema.md#file-metadata-object), which also keeps the exact `<name>_time_raw` value. Original shell epochs stay available as integer seconds. Kangal does not convert an epoch outside the years that JSON can represent (0000–9999). For Bash, Kangal keeps the line as an untimed command. For zsh, Kangal keeps the full entry with `parse_anomaly: malformed_extended_history`.
+- No time filtering: Kangal emits timestamped and untimed entries. Untimed command records use the modification time of the source file as a file-level timeline anchor. `timestamp_present` stays `false`, and `entry_index` keeps the command order.
 
 ## Field reference
 
@@ -100,7 +100,7 @@ Host where collection ran. It may be empty when hostname lookup fails.
 
 **Source:** Directory Services account name
 
-Account that has the home that Kangal inspects. Some `excluded_entry` records are for a home that does not exist or for a home that macOS protects. On these records, it is the one account that has the home. It is empty when multiple accounts share one home. One selected account would then be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
+Account that has the home that Kangal inspects. Some `excluded_entry` records are for a home that does not exist or for a home that macOS protects. On these records, it is the one account that has the home. It is empty when multiple accounts share one home, because one selected account would then be false attribution. It is also empty on the other `excluded_entry` records and on the `collection_error` and `collection_status` records.
 
 ### `data.account_names`
 
@@ -118,13 +118,13 @@ UTC time captured once for the module run and shared by its records.
 
 **Source:** Derived — record-specific source
 
-For a readable `history_file`, this is birth time when available, otherwise modification time. For a timestamped `command`, it is the shell timestamp. For an untimed `command`, it is the source file modification time as a file-level timeline anchor rather than a command execution time. Metadata-only anchors, `excluded_entry`, `collection_error`, and `collection_status` records use collection time.
+For a readable `history_file`, this is the birth time when available. Otherwise, it is the modification time. For a timestamped `command`, it is the shell timestamp. For an untimed `command`, it is the source file modification time. This value is a file-level timeline anchor. It is not a command execution time. Metadata-only anchors, `excluded_entry`, `collection_error`, and `collection_status` records use collection time.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-States exactly how `event_time` was selected. Untimed commands use `history file modification time`.
+Tells how Kangal selected `event_time`. Untimed commands use `history file modification time`.
 
 ### `source_path`
 
@@ -154,31 +154,38 @@ One of `history_file`, `command`, `excluded_entry`, `collection_error`, or `coll
 
 **Source:** Derived — fixed source classification
 
-`history` identifies `~/.bash_history` or `~/.zsh_history`; `session_history` identifies finalised `*.history`; `session_history_active` identifies live `*.historynew`; `session_directory` and `home_directory` identify diagnostic anchors. The `collection_status` record has no `source_type`.
+One of these values:
+
+- `history`: `~/.bash_history` or `~/.zsh_history`.
+- `session_history`: a finalised `*.history` file.
+- `session_history_active`: a live `*.historynew` file.
+- `session_directory` and `home_directory`: diagnostic anchors.
+
+The `collection_status` record has no `source_type`.
 
 ### `data.shell`
 
 **Source:** Derived — source specification
 
-`bash` or `zsh`. `unknown` appears only when an account home itself could not be opened.
+`bash` or `zsh`. The value is `unknown` only when Kangal could not open the account home itself.
 
 ### `data.path`
 
 **Source:** Filesystem — inspected path
 
-Normally the absolute path to the file or diagnostic source represented by the record. A malformed discovered home path can be preserved here on an `invalid_path` metadata-only anchor.
+Usually the absolute path to the file or diagnostic source that the record represents. On an `invalid_path` metadata-only anchor, this field can keep a malformed discovered home path.
 
 ### `data.file`
 
 **Source:** Filesystem — `fstat` of the read descriptor, or `fstatat` without following a link
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the source that the record describes. For a read history file, it is the `fstat` of the descriptor that Kangal read (source `fstat`), with `sha1` only when Kangal read the whole file. After a read that failed partway, the prefix hash is only in `data.sha1`. For a metadata-only anchor (a symbolic link, a source of a different file type, a home or session directory, or a file that Kangal could not open), it is the `fstatat` that does not follow a link (source `fstatat`). A symbolic link has its literal, unfollowed target in `symlink_target`, or the `readlinkat` error in `symlink_target_error`. On the `excluded_entry` record of a home that macOS protects, it is the `fstatat` of the home (source `fstatat`). Not present when the source could not be statted.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the source that the record describes. For a read history file, it is the `fstat` of the descriptor that Kangal read (source `fstat`). It has `sha1` only when Kangal read the whole file. After a read that failed partway, the prefix hash is only in `data.sha1`. Some anchors are metadata-only: a symbolic link, a source of a different file type, a home or session directory, or a file that Kangal could not open. For these anchors, it is the `fstatat` that does not follow a link (source `fstatat`). A symbolic link has its literal, unfollowed target in `symlink_target`, or the `readlinkat` error in `symlink_target_error`. On the `excluded_entry` record of a home that macOS protects, it is the `fstatat` of the home (source `fstatat`). Not present when Kangal could not stat the source.
 
 ### `data.sha1`
 
 **Source:** Derived — captured bytes
 
-SHA-1 of the captured source bytes. Omitted when no bytes could be trusted as a complete or recovered partial read.
+SHA-1 of the captured source bytes. Omitted when Kangal could not trust any bytes as a complete read or a recovered partial read.
 
 ### `data.command_count`
 
@@ -190,7 +197,7 @@ Number of parsed entries associated with this anchor. Present when Kangal captur
 
 **Source:** Derived — parsed entries
 
-Entries carrying a shell timestamp.
+Entries with a shell timestamp.
 
 ### `data.untimed_count`
 
@@ -202,25 +209,25 @@ Entries without a recoverable shell timestamp.
 
 **Source:** Derived — parsed entries
 
-Entries reconstructed from more than one physical line or containing an encoded newline.
+Entries that Kangal reconstructed from more than one physical line, or that contain an encoded newline.
 
 ### `data.anomaly_count`
 
 **Source:** Derived — parsed entries
 
-Entries carrying `parse_anomaly`.
+Entries with `parse_anomaly`.
 
 ### `data.histtimeformat_detected`
 
 **Source:** Bash history bytes
 
-`true` when at least one valid Bash `#<epoch-seconds>` timestamp line was found. The name describes the on-disk timestamp convention; it does not prove the runtime value of `HISTTIMEFORMAT` at collection time.
+`true` when Kangal found at least one valid Bash `#<epoch-seconds>` timestamp line. The name describes the on-disk timestamp convention. It does not prove the runtime value of `HISTTIMEFORMAT` at collection time.
 
 ### `data.extended_history_detected`
 
 **Source:** zsh history bytes
 
-`true` when at least one valid zsh `EXTENDED_HISTORY` prefix was parsed.
+`true` when Kangal parsed at least one valid zsh `EXTENDED_HISTORY` prefix.
 
 ### `data.earliest_event`
 
@@ -238,21 +245,21 @@ Latest recovered command timestamp in UTC RFC3339Nano. Omitted when no entry is 
 
 **Source:** Derived — read result
 
-`true` when a read returned useful bytes plus an error. The recovered prefix is still hashed and parsed.
+`true` when a read returned useful bytes and an error. Kangal still hashes and parses the recovered prefix.
 
 ### `data.read_error`
 
 **Source:** Derived — filesystem error
 
-Open, stat, directory-read, or file-read error. On a partial readable file, it accompanies recovered evidence. On a metadata-only anchor, content was not read. On the `excluded_entry` record of a home that macOS protects, it is the EPERM error of the read attempt.
+Open, stat, directory-read, or file-read error. On a partial readable file, it comes with recovered evidence. On a metadata-only anchor, Kangal did not read the content. On the `excluded_entry` record of a home that macOS protects, it is the EPERM error of the read attempt.
 
 ### `data.integrity_issues`
 
 **Source:** Derived — pre-open/post-open stat comparison
 
 An array of device, inode, UID, GID, type, or size differences between the pre-open and post-open metadata.
-The post-open check occurs before the file read. A regular file with these differences is read.
-A close error also adds an entry. These checks do not prove stability during or after the read, or prove tampering.
+The post-open check occurs before the file read. Kangal reads a regular file with these differences.
+A close error also adds an entry. These checks do not prove that the file was stable during or after the read. They do not prove tampering.
 
 The `collection_status` record counts these sources in [`integrity_errors`](#dataintegrity_errors).
 
@@ -266,7 +273,7 @@ The `collection_status` record counts these sources in [`integrity_errors`](#dat
 
 **Source:** Derived — safe-acquisition decision
 
-`true` on metadata-only anchors. The source was not read because it was unsafe or inaccessible.
+`true` on metadata-only anchors. Kangal did not read the source because it was unsafe or inaccessible.
 
 ### `data.skip_reason`
 
@@ -278,19 +285,19 @@ One of `symlink`, `non_regular`, `invalid_path`, `open_error`, `stat_error`, `re
 
 **Source:** History entry bytes
 
-Best-effort decoded command text. For zsh it is unmetafied and continuation newlines are reconstructed.
+Best-effort decoded command text. For zsh, Kangal unmetafies the text and reconstructs continuation newlines.
 
 ### `data.raw_entry`
 
 **Source:** History entry bytes
 
-Readable representation of the entry payload. Bash excludes its separate timestamp line, which remains in `timestamp_raw`. zsh retains its decoded extended-history prefix and continuation backslashes. Use `raw_entry_base64` for exact captured bytes.
+Readable representation of the entry payload. For Bash, it excludes the separate timestamp line, which stays in `timestamp_raw`. For zsh, it keeps the decoded extended-history prefix and continuation backslashes. Use `raw_entry_base64` for exact captured bytes.
 
 ### `data.raw_entry_base64`
 
 **Source:** History entry bytes — base64
 
-Base64 of the exact captured source slice when JSON text would be lossy or zsh metafy bytes differ from the decoded representation. For Bash, a separate timestamp line is represented by `timestamp_raw`, not this field.
+Base64 of the exact captured source slice. Present when JSON text would be lossy, or when zsh metafy bytes differ from the decoded representation. For Bash, `timestamp_raw` holds a separate timestamp line. This field does not.
 
 ### `data.command_encoding`
 
@@ -302,19 +309,19 @@ Base64 of the exact captured source slice when JSON text would be lossy or zsh m
 
 **Source:** Derived — source order
 
-Zero-based command order within one history file. This is the primary ordering field when timestamps are absent or collide.
+Zero-based command order in one history file. When timestamps are absent or identical, this is the primary ordering field.
 
 ### `data.line_number`
 
 **Source:** Derived — physical source line
 
-One-based physical line where the entry's command begins.
+One-based physical line where the command of the entry starts.
 
 ### `data.timestamp_present`
 
 **Source:** Derived — parser result
 
-Whether the entry has a recoverable shell timestamp. When `false`, `event_time` is the source file modification time and remains only a file-level timeline anchor.
+Whether the entry has a recoverable shell timestamp. When `false`, `event_time` is the source file modification time. It is then only a file-level timeline anchor.
 
 ### `data.timestamp_value`
 
@@ -344,31 +351,31 @@ Command duration in seconds. Present for valid extended-history entries.
 
 **Source:** Derived — parser validation
 
-Stable value describing preserved malformed evidence: `ambiguous_timestamp_line`, `trailing_timestamp_no_command`, `malformed_extended_history`, `dangling_meta`, or `dangling_continuation`.
+Stable value that describes malformed evidence that Kangal kept: `ambiguous_timestamp_line`, `trailing_timestamp_no_command`, `malformed_extended_history`, `dangling_meta`, or `dangling_continuation`.
 
 ### `data.dropped_timestamp_count`
 
 **Source:** Derived — consecutive Bash timestamp lines
 
-Total superseded timestamp markers observed before the effective timestamp.
+Total number of superseded timestamp markers before the effective timestamp.
 
 ### `data.dropped_timestamps`
 
 **Source:** Derived — consecutive Bash timestamp lines
 
-All UTC RFC3339Nano values superseded by a later consecutive timestamp before the command.
+All UTC RFC3339Nano values that a later consecutive timestamp superseded before the command.
 
 ### `data.dropped_timestamps_raw`
 
 **Source:** Bash history bytes
 
-Verbatim source text corresponding to `dropped_timestamps` in matching order.
+Verbatim source text for `dropped_timestamps`, in the same order.
 
 ### `data.source_file_sha1`
 
 **Source:** Derived — parent anchor hash
 
-Join key back to the `history_file` record's `sha1` for the captured source.
+Join key to the `sha1` of the `history_file` record for the captured source.
 
 **Collection status**
 
@@ -378,13 +385,13 @@ The fields below are on the `collection_status` record.
 
 **Source:** Derived — account enumeration
 
-Normally `dscl` or `filesystem_fallback`. It can be `cancelled` or empty when cancellation occurs before discovery completes.
+Usually `dscl` or `filesystem_fallback`. When cancellation occurs before discovery completes, it can be `cancelled` or empty.
 
 ### `data.homes_scanned_count`
 
 **Source:** Derived — discovered account homes
 
-Number of substantive account-home paths considered. Conventional no-home sentinels `/var/empty` and `/dev/null` are excluded.
+Number of substantive account-home paths that Kangal considered. This count excludes the conventional no-home sentinels `/var/empty` and `/dev/null`.
 
 ### `data.history_files_emitted`
 
@@ -414,13 +421,13 @@ Count of sources with one or more pre-open/post-open or close integrity issues. 
 
 **Source:** Derived — safe-acquisition decisions
 
-Count of symlink sources surfaced as metadata but not followed. Each one also has an `excluded_entry` record.
+Count of symlink sources that Kangal reports as metadata and does not follow. Each one also has an `excluded_entry` record.
 
 ### `data.non_regular_excluded`
 
 **Source:** Derived — safe-acquisition decisions
 
-Count of non-regular sources surfaced as metadata but not read. Each one also has an `excluded_entry` record.
+Count of non-regular sources that Kangal reports as metadata and does not read. Each one also has an `excluded_entry` record.
 
 ### `data.homes_excluded`
 
@@ -438,11 +445,13 @@ Counts of account homes that macOS protects. `data_vaults_excluded` counts the h
 
 **Source:** Module output
 
-Chunk records repeat `shell`, `source_type`, `path`, `source_file_sha1`, `entry_index`, and `line_number` so they can be joined to the parent command. They share its `event_time` and `event_time_desc`.
+Chunk records repeat `shell`, `source_type`, `path`, `source_file_sha1`, `entry_index`, and `line_number`. Use these fields to join chunks to the parent command. They share its `event_time` and `event_time_desc`.
 
 ## Retention period
 
-Main history retention depends on shell configuration. zsh's `SAVEHIST` is the maximum number of events saved to its history file, while Bash uses its own history-size settings.[^1][^2] Apple Terminal's installed Bash/zsh support scripts periodically delete session files older than two weeks; verify the scripts on the acquired macOS version because Apple can change that implementation.[^6]
+Main history retention depends on shell configuration. In zsh, `SAVEHIST` is the maximum number of events that zsh saves to its history file. Bash uses its own history-size settings.[^1][^2]
+
+The Bash and zsh support scripts that Apple Terminal installs periodically delete session files older than two weeks. Apple can change that implementation, so verify the scripts on the acquired macOS version.[^6]
 
 ## Example output
 

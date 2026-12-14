@@ -1,8 +1,8 @@
 # [Kangal](#how-to-pronounce) — macOS Forensics
 
-[Kangal](#how-to-pronounce) is a modular macOS forensics tool for incident response and threat hunting. It collects and processes evidence directly on the target host. It uses collection modules and writes JSONL records to files or to a local TCP endpoint.
+[Kangal](#how-to-pronounce) is a modular macOS forensics tool for incident response and threat hunting. Its collection modules collect and process evidence directly on the target host. Kangal writes JSON Lines (JSONL) records to files or to a local TCP endpoint.
 
-Kangal is a single, self-contained binary for macOS on Intel and Apple Silicon. You can run it through MDM or EDR tools, and you do not install anything on the target host.
+Kangal is one self-contained binary for macOS on Intel and Apple Silicon. Mobile device management (MDM) and endpoint detection and response (EDR) tools can run it. You do not install anything on the target host.
 
 ## Why the name?
 
@@ -28,7 +28,7 @@ We needed a collector that fits the way a large organisation responds to inciden
 - Send the results back reliably, at any size, through the log agent that is already on the host.
 - Give every analyst data that is ready to search, so that analysts do not parse raw artifacts manually.
 
-These needs led to one design decision. Kangal parses the evidence and adds context, such as code-signing details, on the host where it finds the evidence. It sends structured records to the log agent on the same host, for example the Datadog Agent. Every analyst can then search the data as soon as possible.
+These needs led to one design decision: Kangal parses the evidence and adds context, such as code-signing details, on the host where it finds the evidence. It sends structured records to the log agent on the same host, for example the Datadog Agent. Every analyst can then search the data as soon as possible.
 
 ## Principles
 
@@ -38,13 +38,13 @@ These principles apply to every module and design decision in Kangal.
 Kangal collects every field of an artifact. For SQLite databases, it reads the columns from the live schema at run time. For plists and JSON, it decodes the full structure. It includes disabled, hidden and non-default entries. Selective extraction gives incomplete evidence and can hide indicators of compromise.
 
 **Never modify source artifacts.**
-All access is read-only. Kangal copies a locked database to a temporary location before it parses the database. It never changes the original artifact.
+All access is read-only. Before Kangal parses a locked database, it copies the database to a temporary location. Kangal never changes the original artifact.
 
 **Be transparent about the data.**
-Each module page gives the source, the meaning and the format of each field. Every record has an `event_time_desc` field that tells which source field gave the timestamp, for example `"download finished time"` or `"artifact file mtime"`. Analysts do not have to guess what a value means.
+Each module page gives the source, the meaning and the format of each field. The `event_time_desc` field of each record identifies the source field of the timestamp, for example `"download finished time"` or `"artifact file mtime"`. Analysts do not have to guess what a value means.
 
-**Collect evidence, don't interpret it.**
-Modules parse and collect only. Kangal does not infer intent, assign event names or make analytical conclusions. It is a forensic data provider, not a detection engine, and the analyst makes the judgement. Context such as code-signing details describes the evidence and does not interpret it.
+**Collect evidence, do not interpret it.**
+Modules parse and collect only. Kangal does not infer intent, assign event names or make analytical conclusions. Kangal is a forensic data provider. It is not a detection engine. The analyst makes the judgement. Context such as code-signing details describes the evidence and does not interpret it.
 
 **Parse defensively.**
 Parsers inspect the structure of each artifact at run time. Schema changes, macOS version differences and malformed data do not stop collection. Parsers do not depend on fixed artifact layouts, because these layouts change between macOS versions.
@@ -68,7 +68,7 @@ Kangal collects and parses artifacts. These items are out of scope:
 
 - Bit-for-bit disk imaging or memory capture
 - Endpoint distribution and execution. MDM or EDR tools do this.
-- SIEM integration. Kangal sends records to a log agent, such as the Datadog Agent.
+- Security information and event management (SIEM) integration. Kangal sends records to a log agent, such as the Datadog Agent.
 - Event interpretation. Kangal does not assign event names or make analytical conclusions.
 
 ## Start here

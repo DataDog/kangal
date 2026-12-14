@@ -10,7 +10,7 @@
 
 ### Evidence context
 
-Sudo logs each command that it runs, and each rejection or error, as a Unified Log entry.[^1][^2][^3] A record shows what sudo logged. The Unified Log keeps entries for a limited time, so no sudo record does not prove that sudo did not run a command.
+Sudo logs each command that it runs, and each rejection or error, as a Unified Log entry.[^1][^2][^3] A record shows what sudo logged. The Unified Log keeps entries for a limited time, so the absence of a sudo record does not prove that sudo did not run a command.
 
 ### What Kangal collects
 
@@ -18,7 +18,7 @@ Kangal reads sudo entries from the shared Unified Log source.[^1][^2] It emits o
 
 ## Record kinds
 
-`data.evidence_kind` names the kind, except status uses `record_kind`. Run-level `collection_meta` records are separate.
+`data.evidence_kind` names the kind. The status record uses `record_kind` instead. Run-level `collection_meta` records are separate.
 
 ### `sudo_command`
 
@@ -46,7 +46,7 @@ The module writes one standard status record as its last record. See [Status rec
 
 This module adds the sudo counts: `sudo_routed_count`, `sudo_commands_emitted`, `sudo_unparsed_count`, `sudo_malformed_emitted`, `sudo_gap_errors`, `sudo_notices_emitted`, `sudo_exits_emitted`, `sudo_attached_count`, `sudo_orphaned_count`, `sudo_reassembled_count` and `sudo_pending_bound_count`.
 
-The Field reference describes each counter.
+The [field reference](#field-reference) describes each counter.
 
 Read `collection_status` first. If `termination` is `completed` and `partial` is `false`, the module read the log source. If `partial` is `true`, check `source_errors` and the log keys. If `termination` is `cancelled` or `failed`, the run ended early. A failed Unified Log source has no `collection_error` record, and a cancellation is not a failed source.
 
@@ -59,9 +59,9 @@ Each entry keeps its full text.
 
 An acquire or `Consume` handle error sets `termination` to `failed`. The module returns the error to Kangal. The log summary keys are absent in both cases. After an acquire error, the `query_scope`, `query_end` and `invocation` keys are absent too.
 
-With `query_scope` `sudo_commands` alone, a completed run with no sudo records shows `routed_trailers` of 1 and `routed_entries` of 0. That is a recorded empty window. A broad or combined query routes no trailer to this module, so zero sudo records alone do not show an empty window.
+With `query_scope` `sudo_commands` alone, a completed run with no sudo records shows `routed_trailers` of 1 and `routed_entries` of 0. These values show a recorded empty window. A broad or combined query routes no trailer to this module, so zero sudo records alone do not show an empty window.
 
-The shared provider cannot always tell whether an undecodable line was sudo evidence. A gap control is a signal that the provider sends instead of the line. It carries no data and produces no record. Only a consumer with the `sudo_commands` interest gets a gap control. A consumer with only the `all` or `connected_devices` interest gets none. The line reaches this module as the table shows, according to `query_scope`.
+The shared provider cannot always tell whether an undecodable line was sudo evidence. A gap control is a signal that the provider sends instead of the line. It carries no data and produces no record. Only a consumer with the `sudo_commands` interest gets a gap control. A consumer with only the `all` or `connected_devices` interest gets none. The table shows how the line reaches this module for each `query_scope`.
 
 | Query | Undecodable line | Who keeps the raw line |
 |---|---|---|
@@ -84,7 +84,7 @@ The module has the limits below. Each limit shows in the output when it acts.
 
 | Limit | Value | Effect when reached |
 |---|---|---|
-| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits a large record into chunks. This includes the status record. |
+| Encoded record size | 920 KiB | The module does not cut the record. The output writer splits a large record into chunks. This rule also applies to the status record. |
 | Continuation window | 2 seconds of log time | The module completes the held notice with `window_gap`. A later part is orphaned. |
 | Held notices | 32 | The module completes the oldest notice early, with `pending_bound`. It counts the event in `sudo_pending_bound_count`. |
 | Tracked executions | 1024 processes | The module forgets the oldest process. A later exit event of that process becomes an execution with `exit_trailer_ambiguous`. |
@@ -183,13 +183,13 @@ Kind of a sudo record. See Record kinds.
 
 **Source:** Derived
 
-`true` for the last three causes under `data.parse_ambiguous` and for an orphaned continuation. A message that did not parse is not partial evidence by itself: the record keeps the raw message.
+`true` for the last three causes under `data.parse_ambiguous` and for an orphaned continuation. A message that did not parse is not partial evidence by itself, because the record keeps the raw message.
 
 ### `data.sudo_routed_count`
 
 **Source:** Unified Log provider
 
-Status: Items routed to this module: entries, trailers and malformed lines. Gap controls are not counted.
+Status: Items routed to this module: entries, trailers and malformed lines. The count does not include gap controls.
 
 ### `data.sudo_commands_emitted`
 
@@ -207,7 +207,7 @@ Status: Executions that did not parse. Each record keeps the raw message, so thi
 
 **Source:** Derived
 
-Status: `sudo_log_line` records that keep the complete raw line. It does not set `partial`.
+Status: `sudo_log_line` records that keep the complete raw line. This count does not set `partial`.
 
 ### `data.sudo_gap_errors`
 
@@ -394,15 +394,15 @@ The last three causes also set `evidence_partial: true`, whatever the number of 
 
 **Source:** Derived
 
-Sudo records: Repeated keys. Only the first value is kept. Present with `parse_ambiguous` when a key repeats.
+Sudo records: Repeated keys. The module keeps only the first value. Present with `parse_ambiguous` when a key repeats.
 
 ### `data.exit_trailer_ambiguous`
 
 **Source:** Derived
 
-Sudo records: The command ends like an exit event that nothing corroborated. This includes an exit of a process beyond the 1024-process limit. A `sudo_notice` whose command ends like an exit event can also carry it.
+Sudo records: The command ends like an exit event that nothing corroborated. This includes an exit of a process beyond the 1024-process limit. A `sudo_notice` whose command ends like an exit event can also have this field.
 
-A command that ends in `; SIGNAL=` or `; EXIT=` is an exit event only when the same process logged that exact command earlier. The module tracks the latest command of at most 1024 processes. Otherwise the module keeps the notice as an execution and sets `exit_trailer_ambiguous`. This includes an exit event of a process that the module no longer tracks.
+A command that ends in `; SIGNAL=` or `; EXIT=` is an exit event only when the same process logged that exact command earlier. The module tracks the latest command of at most 1024 processes. Otherwise, the module keeps the notice as an execution and sets `exit_trailer_ambiguous`. This includes an exit event of a process that the module no longer tracks.
 
 ### `data.reassembly_completed_by`
 
@@ -410,7 +410,7 @@ A command that ends in `; SIGNAL=` or `; EXIT=` is an exit event only when the s
 
 Sudo records: `next_notice`, `window_gap`, `pending_bound` or `source_end`. Present when the module held the notice.
 
-Sudo logs each command in a documented format.[^3][^4] Sudo splits a notice longer than 960 bytes into parts. The module assumes this default `syslog_maxlen`. With a different value in sudoers, the `space` and `unknown` join marks can be wrong. The module holds a notice until the first of these events:
+Sudo logs each command in a documented format.[^3][^4] Sudo splits a notice longer than 960 bytes into parts. The module assumes this default `syslog_maxlen`. If sudoers sets a different value, the `space` and `unknown` join marks can be wrong. The module holds a notice until the first of these events:
 
 - the next notice from the same process
 - a gap of more than two seconds in log time
@@ -419,7 +419,7 @@ Sudo logs each command in a documented format.[^3][^4] Sudo splits a notice long
 
 The module then reassembles the parts and records the event in `reassembly_completed_by`. It keeps every part as a `sudo_command_continuation` record. A part with no held notice is orphaned. A notice with no process identity is never held. The module emits it as logged.
 
-A split notice without process identity is emitted part by part. A `COMMAND=` value in one part can be the only command seen.
+The module emits a split notice without process identity part by part. A `COMMAND=` value in one part can be the only command seen.
 
 ### `data.command_reassembled`
 
@@ -461,19 +461,19 @@ SHA-256 of the complete reassembled message. Included for a notice with more tha
 
 **Source:** Derived
 
-Sudo records: Reassembled message. Only when a split notice did not parse.
+Sudo records: Reassembled message. Present only when a split notice did not parse.
 
 ### `data.reassembly_gap_suspected`
 
 **Source:** Derived
 
-Sudo records: Present only on a reassembled notice. A gap control or malformed line arrived while the notice was held, or the source ended in failure or cancellation.
+Sudo records: Present only on a reassembled notice. A gap control or malformed line arrived while the module held the notice, or the source ended in failure or cancellation.
 
 ### `data.cwd_boundary_uncertain`
 
 **Source:** Derived — order of `PWD` and subsequent fields
 
-`true` when the command path is relative and a field other than `USER` follows `PWD`. An unescaped working directory can contain ` ; KEY=` and make an incorrect field boundary. The module then does not resolve the command against `cwd`. The record has no `command_path_resolved`. Included only when true.
+`true` when the command path is relative and a field other than `USER` follows `PWD`. An unescaped working directory can contain ` ; KEY=` and make an incorrect field boundary. In that case, the module does not resolve the command against `cwd`. The record has no `command_path_resolved`. Included only when true.
 
 ### `data.continues`
 
@@ -532,10 +532,10 @@ Reason that a continuation is orphaned. An orphan also has `evidence_partial: tr
 
 ## Join with tcc_grants
 
-Join the records at query time. Use these rules.
+Join the records at query time. Use these rules:
 
 - Use only records that have `evidence_kind` `sudo_command` and no `parse_error`. An unparsed entry also has `evidence_kind` `sudo_command`, but it has `parse_error` and does not show a command run. Exit and rejection records do not show a command run.
-- Do not use a record that has `parse_ambiguous`, `process_image_unverified` or a `sudo_fields.CHROOT` value. A forged line can cause these.
+- Do not use a record that has `parse_ambiguous`, `process_image_unverified` or a `sudo_fields.CHROOT` value. A forged line can cause these values.
 - Join `command_path`, `command_path_decoded` or `command_path_resolved` to `client` of a [`tcc_grants`](../system/tcc_grants.md) `tcc_grant` record that has `client_type` 1. Use `command_path_decoded` when the path has a space.
 - Compare only absolute paths that have no `..` component.
 - Join `username` only when it is not empty. A `sudo_log_line` record has an empty `username`.

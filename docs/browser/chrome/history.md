@@ -24,16 +24,16 @@ Kangal reads inner-joined `visits` and `urls` rows from Chrome-family profiles a
 
 ## Tables used
 
-This collector reads from the following tables in `History`:
+The collector reads these tables in `History`:
 
 - `urls` (alias `u`)
   - Canonical URL row for a visited resource
-  - All columns are dynamically collected and prefixed with `u_` in the output
+  - Kangal collects all columns dynamically and adds the `u_` prefix in the output
 - `visits` (alias `v`)
   - Individual visit entries and visit metadata
-  - All columns are dynamically collected and prefixed with `v_` in the output
+  - Kangal collects all columns dynamically and adds the `v_` prefix in the output
 
-Join performed: `visits.url = urls.id` to produce a complete record with both URL and visit information.
+Kangal joins on `visits.url = urls.id`, so each record has both URL and visit information.
 
 ## Record kinds
 
@@ -50,18 +50,20 @@ database that Kangal could not stat, copy, open or query.
 ### `excluded_entry`
 
 One record for each symlinked profile directory. Kangal does not follow
-profile symlinks, so the profile is out of scope by design. There is also one
+profile symlinks, so the profile is out of scope by design. Kangal also writes one
 record for each artifact path that is a symbolic link: the History database or one of its `-wal`, `-shm` and `-journal` sidecars. Refer to
 [`excluded_entry` records](#excluded_entry-records) in the field reference.
 
-A path that macOS protects also gets an `excluded_entry` record. Kangal uses the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects) after EPERM at these steps:
+Kangal also writes an `excluded_entry` record for a path that macOS protects. After EPERM at these steps, Kangal applies the rules in [Paths that macOS protects](../../output/status-record.md#paths-that-macos-protects):
 
 - The listing of a Chrome variant directory, for example `~/Library/Application Support/Google/Chrome`. `data.read_error` is `profile_discovery: <error>`.
 - The `lstat` of the `Preferences` entry of a profile. `data.read_error` is `profile_discovery: <error>`.
 
 `data.path` is the denied path. When Kangal cannot read the file flags of that path and the home has the `UF_DATAVAULT` flag, `data.path` is the home. A data vault counts in `data_vaults_excluded`. Another protected path counts in `protected_by_macos_excluded`. `data.reason` gives the rule.
 
-`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
+`data.uf_datavault` is `true` or `false`. It is `null` when Kangal could not read the file flags, and `data.uf_datavault_error` then gives the cause. `username` is the user of the home, as on the other records of the module.
+
+A protected path does not set `partial`. It has no `collection_error` record and no `source_errors` entry.
 
 Without root or Full Disk Access, EPERM stays a `collection_error` record. That record has `data.uf_datavault_error` when Kangal could not read the flags. A listing that fails after the open also stays a `collection_error` record.
 
@@ -72,7 +74,7 @@ The last record of the module. Refer to
 
 ## Data formatting
 
-The collector applies special formatting to certain data types:
+The collector formats these data types:
 
 - **Binary data**: Exported as objects containing:
   - `hex`: Hexadecimal representation
@@ -84,34 +86,43 @@ The collector applies special formatting to certain data types:
   and `base64`, with `length=0`. Empty non-null bytes have empty strings and
   `length=0`.
   
-- **Timestamps** (e.g., `v_visit_time`): Exported as objects containing:
+- **Timestamps** (for example `v_visit_time`): Exported as objects containing:
   - `value`: Original Chrome epoch timestamp (microseconds since 1601-01-01)
   - `formatted`: RFC3339Nano UTC timestamp. A time outside the years 0-9999 has a null `formatted` and `formatted_error: "out of range"`.
   
 - **Transition** (`v_transition`): Exported as an object containing:
   - `value`: Integer value
-  - `hex`: Hexadecimal representation (e.g., `0x10000001`)
+  - `hex`: Hexadecimal representation (for example `0x10000001`)
   - `core_type`: Decoded transition type (see [Transition types](#transition-types))
   - `qualifiers`: Array of strings, or null when no recognised flags are set
 
-  The transition object is created only for integer source values. Other source
+  Kangal creates the transition object only for integer source values. Other source
   types are unchanged. Unknown core types use `unknown(N)`.
 
 **Joined visit rows collection conditions**
 
 One record contains a visit joined to its URL row and `data.chrome_profile`.
 A failed source becomes a `collection_error` record, and collection continues
-with the next profile. An absent History database counts in
-`artifacts_excluded`. A database without usable `urls` and `visits` tables
-becomes a source issue of kind `unsupported_schema`. A row that cannot be
-scanned counts in `row_scan_errors`. When evidence is missing, the status
+with the next profile.
+
+An absent History database counts in `artifacts_excluded`. A database without
+usable `urls` and `visits` tables becomes a source issue of kind
+`unsupported_schema`. A row that SQLite cannot scan counts in `row_scan_errors`. When evidence is missing, the status
 record has `partial: true`.
 
 Discovery uses standard Chrome-family roots and requires `Preferences`. An unreadable
 root becomes a `collection_error` record, and a linked profile directory
 becomes an `excluded_entry` record. Custom paths are outside this search.
 
-Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. This is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file. A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it. A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded: the database gives a `stage` failure whose error text has `opened_file_mismatch`, and the sidecar gives a `sidecar_copy` issue. A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue. A sidecar that exists, is not a symbolic link, but does not copy adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
+Database staging copies the database and its `-wal`, `-shm` and `-journal` sidecars one after another. The result is not an atomic snapshot. Kangal opens each source file without following a symbolic link, and creates each copy as a new file.
+
+A symbolic link at the database path or at a sidecar is excluded by design, also when its target does not exist. It gives an `excluded_entry` record and does not set `partial`. Kangal does not copy a sidecar link, and reads the database without it.
+
+A database or a sidecar that becomes a symbolic link or another file after the `Lstat` is not excluded. The database gives a `stage` failure whose error text has `opened_file_mismatch`. The sidecar gives a `sidecar_copy` issue.
+
+A symbolic link that changes after the `Lstat`, before Kangal reads its target, is not excluded either. At the database path, it gives a `stat` failure whose error text has `opened_file_mismatch`. At a sidecar, it gives a `sidecar_copy` issue.
+
+A sidecar that exists and is not a symbolic link, but does not copy, adds to `sidecar_copy_errors` and gives a `sidecar_copy` issue. Both set `partial`, because the copy can then miss rows.
 
 No current live-test field inventory is available. This reference uses source
 and tests. No current live provenance record is available for this example.
@@ -134,7 +145,7 @@ Module name
 
 **Source:** Kangal collection context
 
-Collection identifier; can be empty without that context
+Collection identifier. Can be empty without that context.
 
 ### `hostname`
 
@@ -146,9 +157,9 @@ Collected host name
 
 **Source:** Home directory
 
-User name associated with the source path; does not identify the actor
+User name for the source path. It does not identify the actor.
 
-The username is extracted from the home directory path containing the Chrome History file. For example, if the database is located at `/Users/john.doe/Library/Application Support/Google/Chrome/Default/History`, the username is set to `john.doe`.
+Kangal takes the username from the home directory path that contains the Chrome History file. For example, if the database is at `/Users/john.doe/Library/Application Support/Google/Chrome/Default/History`, the username is `john.doe`.
 
 ### `collected`
 
@@ -180,7 +191,7 @@ Kangal version, or `dev`
 
 Evidence and source context
 
-Below, key fields are documented as subsections. Note that **all columns** from both tables are dynamically collected, so additional fields may appear in the output depending on the Chrome schema version.
+The subsections below document the key fields. Kangal collects all columns from both tables dynamically, so other fields can appear in the output, depending on the Chrome schema version.
 
 SQLite columns can have values that differ from their declared type. Other source values can stay a string,
 number, null, or binary object. Columns missing from the source schema are not included.
@@ -188,17 +199,17 @@ Other source columns keep their source names. These rules also apply to
 unknown source columns.
 
 Other `urls` and `visits` columns keep their names with `u_` and `v_`
-prefixes. Kangal includes them if they exist in the source schema. This includes legacy
-columns; it does not require current Chromium to define every old column.
+prefixes. Kangal includes them if they exist in the source schema. This rule includes legacy
+columns. Current Chromium does not have to define every old column.
 
 ### `data.chrome_profile`
 
 **Source:** Derived — Preferences JSON file
 
-The collector creates this object; it is not a copy of a source object.
+The collector builds this object. It is not a copy of a source object.
 
-The collector does not add empty optional strings. Unreadable or invalid `Preferences` leaves
-only `directory` and `browser`. Saved account metadata does not identify the
+The collector does not add empty optional strings. When `Preferences` is unreadable or invalid,
+the object has only `directory` and `browser`. Saved account metadata does not identify the
 person who caused an event.
 
 ### `data.chrome_profile.directory`
@@ -217,7 +228,7 @@ Chrome-family browser name
 
 **Source:** `Preferences.profile.name`; fallback `account_info[0].full_name`
 
-Nonempty profile display name; can exist without an account
+Nonempty profile display name. Can exist without an account.
 
 ### `data.chrome_profile.email`
 
@@ -235,19 +246,19 @@ Nonempty saved Google account ID
 
 **Source:** History - `urls.id`
 
-Primary key for the URL entry. Used as foreign key by `visits.url` to join visits to URLs.[^3]
+Primary key for the URL entry. `visits.url` uses it as a foreign key to join visits to URLs.[^3]
 
 ### `data.u_url`
 
 **Source:** History - `urls.url`
 
-Full URL of the visited resource. Can be used to establish what URL/IP Address that was accessed.
+Full URL of the visited resource. Use it to find which URL or IP address the browser accessed.
 
 ### `data.u_title`
 
 **Source:** History - `urls.title`
 
-Page title captured for this URL. May be updated on subsequent visits.[^3]
+Page title captured for this URL. Chrome can update it on later visits.[^3]
 
 ### `data.u_visit_count`
 
@@ -272,24 +283,24 @@ Chrome epoch timestamp (microseconds since 1601-01-01) of the most recent visit 
 - `value`: Original Chrome epoch timestamp
 - `formatted`: RFC3339Nano UTC timestamp
 
-Set to `null` when the original value is 0.
+`null` when the original value is 0.
 
 The timestamp object members exist only when the timestamp object exists.
-For `u_last_visit_time`, integer zero becomes null; non-integer values stay
+For `u_last_visit_time`, integer zero becomes null. Non-integer values stay
 unchanged. The `v_visit_time` fallback differs as described above.
 
 ### `data.u_hidden`
 
 **Source:** History - `urls.hidden`
 
-Stored flag for hiding this URL from autocomplete. It is not a person or
-intent indicator.[^3]
+Stored flag that hides this URL from autocomplete. It does not indicate a person or
+an intent.[^3]
 
 ### `data.v_id`
 
 **Source:** History - `visits.id`
 
-Primary key for a specific visit entry. Stable handle to correlate visit relationships such as `from_visit`.[^2]
+Primary key for a specific visit entry. Use this stable handle to correlate visit relationships such as `from_visit`.[^2]
 
 ### `data.v_url`
 
@@ -309,9 +320,9 @@ Chrome epoch timestamp (microseconds since 1601-01-01). Exported as an object co
 For a nonzero integer, the formatted timestamp also supplies `event_time`. Zero
 or any non-integer source value produces `data.v_visit_time=null` and
 `event_time=1601-01-01T00:00:00Z`. The parser overwrites a malformed raw value.
-The description stays `browser visit time`. This is a conversion fallback,
-not evidence of a visit in 1601. A visit time after the year 9999 cannot be
-encoded: `event_time` is then the collection time, with `event_time_desc`
+The description stays `browser visit time`. This value is a conversion fallback,
+not evidence of a visit in 1601. Kangal cannot encode a visit time after the
+year 9999. In that case, `event_time` is the collection time, with `event_time_desc`
 `collection time; browser visit time is outside the years 0-9999`.
 
 ### `data.v_from_visit`
@@ -319,9 +330,9 @@ encoded: `event_time` is then the collection time, with `event_time_desc`
 **Source:** History - `visits.from_visit`
 
 Local referring or redirecting visit ID. Zero means no recorded local referring
-visit; it does not prove direct entry or typing. Inspect `v_external_referrer_url`
-for a referrer without a visit row. Originator IDs refer to another device and
-must not be joined directly to local visit IDs.[^2]
+visit. It does not prove direct entry or typing. Inspect `v_external_referrer_url`
+for a referrer without a visit row. Originator IDs refer to another device. Do not
+join them directly to local visit IDs.[^2]
 
 ### `data.v_transition`
 
@@ -334,13 +345,13 @@ Bitfield encoding how the user navigated to this URL. Exported as an object cont
 - `core_type`: Decoded transition type (link, typed, bookmark, etc.)
 - `qualifiers`: Array of applicable qualifier flags
 
-See [Transition types](#transition-types) and [Transition qualifiers](#transition-qualifiers) for complete decoding reference.
+For the complete decoding reference, see [Transition types](#transition-types) and [Transition qualifiers](#transition-qualifiers).
 
 ### `data.v_segment_id`
 
 **Source:** History - `visits.segment_id`
 
-References the segments table for grouping related visits. Used internally by Chrome for visit clustering.
+Refers to the segments table, which groups related visits. Chrome uses it internally for visit clustering.
 
 ### `data.v_visit_duration`
 
@@ -355,13 +366,13 @@ during the visit. Duration alone does not show focus.[^2]
 
 <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
 
-Boolean indicating if this visit contributed to omnibox (address bar) typed score. Used for autocomplete ranking.[^2]
+Boolean that shows if this visit contributed to the omnibox (address bar) typed score. Chrome uses it for autocomplete ranking.[^2]
 
 ### `data.v_opener_visit`
 
 **Source:** History - `visits.opener_visit`
 
-ID of the visit that opened this page (e.g., via window.open or target="_blank"). Different from `from_visit` which tracks navigation origin.[^2]
+ID of the visit that opened this page (for example, through window.open or target="_blank"). Different from `from_visit`, which tracks the navigation origin.[^2]
 
 ### `data.v_originator_cache_guid`
 
@@ -415,7 +426,7 @@ received here or a local visit sent to sync.[^2]
 <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
 
 Stored flag for consideration in New Tab Page Most Visited tiles. Other
-requirements apply; this flag does not prove that a tile was shown.[^2]
+requirements apply. This flag does not prove that Chrome showed a tile.[^2]
 
 ### `data.v_publicly_routable`
 
@@ -423,7 +434,7 @@ requirements apply; this flag does not prove that a tile was shown.[^2]
 
 <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span>
 
-Legacy source field with an unresolved version-specific meaning. The field
+Legacy source field. Its meaning depends on the version and is not resolved. The field
 name alone does not prove network reachability. Further research is needed.
 
 ### `event_time`
@@ -431,32 +442,32 @@ name alone does not prove network reachability. Further research is needed.
 **Source:** Derived — `visits.visit_time`
 
 Time from a nonzero integer `visits.visit_time`. Otherwise it is the 1601
-conversion fallback described under `data.v_visit_time`. It is not collection
-time and does not show a visit in 1601.
+conversion fallback described under `data.v_visit_time`. This value is not the
+collection time and does not show a visit in 1601.
 
 ### `event_time_desc`
 
 **Source:** Derived
 
-Label describing `event_time` (always set to "browser visit time" for Chrome history records).
+Label for `event_time`. Always "browser visit time" for Chrome history records.
 
 ### `data.v_app_id`
 
 **Source:** `History.visits.app_id`
 
-Saved app package name for an Android Custom Tab, when known; does not show a local macOS app launch[^2]
+Saved app package name for an Android Custom Tab, when known. It does not show a local macOS app launch.[^2]
 
 ### `data.v_external_referrer_url`
 
 **Source:** `History.visits.external_referrer_url`
 
-Referrer URL without a corresponding visit row; use when a local referring visit is absent[^2]
+Referrer URL without a corresponding visit row. Use it when a local referring visit is absent.[^2]
 
 ### `data.v_visited_link_id`
 
 **Source:** `History.visits.visited_link_id`
 
-Link to VisitedLinkDatabase; several visits can share this ID[^2]
+Link to VisitedLinkDatabase. Several visits can share this ID.[^2]
 
 ### `data.v_visit_time.value`
 
@@ -504,19 +515,19 @@ Decoded label for the low eight bits, or `unknown(N)` for an unknown core type.
 
 **Transition types**
 
-Chrome encodes how a user navigated to a URL in the lower 8 bits of the `transition` field. The collector decodes these into strings.[^1]
+Chrome encodes how a user navigated to a URL in the lower 8 bits of the `transition` field. The collector decodes these bits into strings.[^1]
 
 | Value | Core Type | Description |
 |-------|-----------|-------------|
 | 0 | `link` | User clicked a link |
-| 1 | `typed` | Typed URL or another explicit navigation action; not proof of literal typing[^1] |
-| 2 | `auto_bookmark` | User navigated via a bookmark or similar UI element |
-| 3 | `auto_subframe` | Subframe navigation not requested by user (e.g., ad frames) |
+| 1 | `typed` | Typed URL or another explicit navigation action. Not proof of literal typing[^1] |
+| 2 | `auto_bookmark` | User navigated through a bookmark or similar UI element |
+| 3 | `auto_subframe` | Subframe navigation that the user did not request (for example, ad frames) |
 | 4 | `manual_subframe` | User explicitly requested subframe navigation |
-| 5 | `generated` | URL was generated (e.g., from typing a search query) |
-| 6 | `auto_toplevel` | Page was auto-loaded (e.g., homepage on startup) |
+| 5 | `generated` | Chrome generated the URL (for example, from a typed search query) |
+| 6 | `auto_toplevel` | Chrome loaded the page automatically (for example, the homepage on startup) |
 | 7 | `form_submit` | User submitted a form |
-| 8 | `reload` | Reload, session restore, or undo tab close; not proof of a manual reload[^1] |
+| 8 | `reload` | Reload, session restore, or undo tab close. Not proof of a manual reload[^1] |
 | 9 | `keyword` | URL generated from a keyword search |
 | 10 | `keyword_generated` | URL generated from a keyword search with replacement |
 
@@ -524,13 +535,13 @@ Chrome encodes how a user navigated to a URL in the lower 8 bits of the `transit
 
 **Source:** Recognised high bits
 
-Decoded high-bit flags; null when no recognised flags exist.
+Decoded high-bit flags. Null when no recognised flags exist.
 
 <span id="transition-qualifiers"></span>
 
 **Transition qualifiers**
 
-Higher bits of the `transition` field encode additional navigation context as flags:
+The higher bits of the `transition` field encode more navigation context as flags:
 
 | Flag | Hex Value | Qualifier | Description |
 |------|-----------|-----------|-------------|
@@ -538,7 +549,7 @@ Higher bits of the `transition` field encode additional navigation context as fl
 | Forward/Back | `0x01000000` | `forward_back` | User used forward/back buttons |
 | From Address Bar | `0x02000000` | `from_address_bar` | User started navigation from address bar |
 | Home Page | `0x04000000` | `home_page` | Navigation to homepage |
-| From API | `0x08000000` | `from_api` | Navigation initiated via API |
+| From API | `0x08000000` | `from_api` | Navigation started through an API |
 | Chain Start | `0x10000000` | `chain_start` | First navigation in a redirect chain |
 | Chain End | `0x20000000` | `chain_end` | Last navigation in a redirect chain |
 | Client Redirect | `0x40000000` | `client_redirect` | Client-side redirect (JavaScript, meta refresh) |
@@ -548,7 +559,7 @@ Higher bits of the `transition` field encode additional navigation context as fl
 
 **Source:** Source BLOB bytes
 
-JSON string conversion; not a lossless byte encoding
+JSON string conversion. Not a lossless byte encoding.
 
 ### `data.<BLOB column>.hex`
 
@@ -607,7 +618,7 @@ read the link target.
 | `data.record_kind` | `excluded_entry` |
 | `data.path` | Path of the symbolic link |
 | `data.reason` | `symlink not followed` |
-| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target; when Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
+| `data.file` | The [file metadata object](../../output/record-schema.md#file-metadata-object) of the link, from its `lstat`, not of its target. Its `symlink_target` is the link target. When Kangal cannot read it, `symlink_target` is `null` and `symlink_target_error` gives the error |
 | `data.chrome_profile` | `directory` and `browser` of the profile |
 
 ### `collection_status`
@@ -636,8 +647,8 @@ This module adds:
 
 This illustrative example uses anonymised account and collection values.
 No current live provenance record is available for this example. These values do not
-describe a real user or device. Public extension and protocol identifiers are kept
-where they explain the format.
+describe a real user or device. The example keeps public extension and protocol
+identifiers where they explain the format.
 
 ```json
 {

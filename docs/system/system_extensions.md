@@ -10,11 +10,11 @@
 
 ### Evidence context
 
-System extensions provide services such as network, endpoint-security, and driver functions outside the kernel. Database state and installed bundles are different evidence. Neither proves execution or maliciousness.[^1][^2]
+System extensions provide services such as network, endpoint-security, and driver functions outside the kernel. Database state and installed bundles are separate types of evidence. Neither proves execution or maliciousness.[^1][^2]
 
 ### What Kangal collects
 
-Kangal reads the system-extension database and compares it with bundles in the staged roots. It keeps full source entries, file metadata, executable hashes, and signing or policy results. A missing or unreadable database can make every discovered bundle look like an orphan; read database errors before you interpret this mismatch.[^source]
+Kangal reads the system-extension database and compares it with bundles in the staged roots. It keeps full source entries, file metadata, executable hashes, and signing or policy results. A missing or unreadable database can make every discovered bundle look like an orphan. Read database errors before you interpret this mismatch.[^source]
 
 ## Record kinds
 
@@ -22,11 +22,11 @@ The discriminator is `data.record_kind`.
 
 ### `system_extension`
 
-One database member, including a malformed member kept as source evidence.
+One database member. Kangal also keeps a malformed member as source evidence.
 
 ### `staged_bundle_orphan`
 
-One disk bundle with no matching collected database entry. Database collection failure can also cause this mismatch.
+One disk bundle with no matching collected database entry. A failure of database collection can also cause this mismatch.
 
 ### `database_file`
 
@@ -55,10 +55,18 @@ This module adds:
 
 ## Data formatting
 
-- **Plist:** decoded with `howett.net/plist` into maps and arrays, then normalized to a JSON-safe form. `[]byte` blobs (e.g. `additionalLaunchdPlistEntries`) become a `{sha1, hex, base64, length}` map; `time.Time` values become RFC3339Nano UTC strings. A NaN or infinite real becomes its text, for example `NaN` or `+Inf`. Maps and slices are walked in full.
+- **Plist:** Kangal decodes it with `howett.net/plist` into maps and arrays, then normalises it to a JSON-safe form.
+  `[]byte` blobs (for example `additionalLaunchdPlistEntries`) become a `{sha1, hex, base64, length}` map.
+  `time.Time` values become RFC3339Nano UTC strings. A NaN or infinite real becomes its text, for example `NaN` or `+Inf`.
+  Kangal walks maps and slices in full.
 - **Signing:** `binary.signing` exposes `signed`, `authorities`, `identifier`, `team_id`, and `source`. `binary.notarization` exposes `assessment_status`, `assessment_target`, `source`, `error`, and `notarized` only for a determinate assessment.
-- **Categories:** the raw Apple category strings are kept in `categories`; `extension_types` holds the friendly suffixes (e.g. `network_extension`) with the `com.apple.system_extension.` prefix stripped.
-- **Activation state:** the raw `state` string is preserved in `activation_state`; `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it. Kangal writes a derived field only when the state determines it (the sparse-record convention). For a state with no enabled or disabled disposition, such as a terminated extension, Kangal does not write `enabled`. Kangal writes `pending` only when it is true.
+- **Categories:** `categories` keeps the raw Apple category strings.
+  `extension_types` holds the friendly suffixes (for example `network_extension`), without the `com.apple.system_extension.` prefix.
+- **Activation state:** `activation_state` keeps the raw `state` string.
+  The `activated`, `enabled`, `terminated`, and `pending` booleans are best-effort decodings of it.
+  Kangal writes a derived field only when the state determines it (the sparse-record convention).
+  For a state with no enabled or disabled disposition, such as a terminated extension, Kangal does not write `enabled`.
+  Kangal writes `pending` only when it is true.
 
 ## Field reference
 
@@ -73,7 +81,7 @@ UTC RFC3339Nano time. No rule proves extension installation or execution.
 | Database entries and `database_file` | Database birth time, else modification time. `file creation time` or `file modification time`. |
 | Orphan with successful `Lstat` | Bundle's own birth time, else modification time. The same two file-time descriptions. |
 | Orphan stat failure | Database birth time, else modification time. The same two file-time descriptions. |
-| No database metadata for that fallback | Collection-time placeholder in `noDBMeta.ModTime`. The value of `event_time_desc` is `file modification time`. This is not an observed file time. |
+| No database metadata for that fallback | Collection-time placeholder in `noDBMeta.ModTime`. The value of `event_time_desc` is `file modification time`. This value is not an observed file time. |
 | `collection_error` | Collection time. `collection_time (source error)`. |
 | Final status | Collection time. `collection_time (status record)`. |
 
@@ -93,19 +101,19 @@ Time-source label from the `event_time` table.
 
 **Source:** Database `identifier` or orphan basename
 
-Database `identifier` or orphan bundle basename. Always on extension/orphan records.
+Database `identifier` or orphan bundle basename. Always present on extension and orphan records.
 
 ### `data.unique_id`
 
 **Source:** Database `uniqueID` or orphan parent-directory name
 
-Database `uniqueID` or orphan parent directory name. Always on extension/orphan records.
+Database `uniqueID` or orphan parent directory name. Always present on extension and orphan records.
 
 ### `data.team_id`
 
 **Source:** Database `teamID` or signing fallback
 
-Database `teamID`, or signing team fallback. Always on database entries, possibly empty. On orphans only when available.
+Database `teamID`, or signing team fallback. Always present on database entries, possibly empty. On orphans, present only when available.
 
 ### `data.team_id_source`
 
@@ -135,7 +143,7 @@ True when the non-empty database state contains `terminated`, without a case dis
 
 **Source:** Database `state`
 
-Only when state contains an enabled/disabled disposition.
+Only when the state contains an enabled or disabled disposition.
 
 ### `data.pending`
 
@@ -171,13 +179,13 @@ Category strings without the `com.apple.system_extension.` prefix. Database entr
 
 **Source:** Database `originPath`
 
-Database `originPath`. Always on database entries, possibly empty.
+Database `originPath`. Always present on database entries, possibly empty.
 
 ### `data.owning_application`
 
 **Source:** Database entry or staged bundle observation
 
-Container path, origin path, or references. Only when any exist. See Owning application.
+Container path, origin path, or references. Only when one of them exists. See Owning application.
 
 ### `data.staged_bundle_url`
 
@@ -201,7 +209,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Database entry or staged bundle observation
 
-`true` when no bundle path resolves or bundle stat fails. Otherwise omitted.
+`true` when no bundle path resolves or the bundle stat fails. Otherwise omitted.
 
 ### `data.staged_bundle_error`
 
@@ -213,7 +221,7 @@ Bundle stat or metadata-service diagnostic. Only on error.
 
 **Source:** Database entry or staged bundle observation
 
-Executable could not be resolved. Only on that error.
+Kangal could not resolve the executable. Only on that error.
 
 ### `data.binary`
 
@@ -225,7 +233,7 @@ Executable path, signing, bundle assessment and errors. Only when an executable 
 
 **Source:** `fstat` of the descriptor that the shared SHA-1 service opened
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. `sha1` in the object is the SHA-1 of the executable, only after a successful digest. Present when `data.binary` is present.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. `sha1` in the object is the SHA-1 of the executable. It is present only after a successful digest. Present when `data.binary` is present.
 
 ### `data.anomalous`
 
@@ -248,7 +256,7 @@ Heuristic reasons, included when non-empty. They do not prove maliciousness, exe
 
 Apple suppression compares every reported signing authority with
 `Apple Mac OS Application Signing` and `Software Signing`. An exact match
-suppresses the team-ID and signature reasons. The comparison does not check only
+suppresses the team-ID and signature reasons. The comparison is not limited to
 the leaf certificate. `Apple Root CA` and `Developer ID Certification Authority`
 do not match. Signing display does not verify the signature.[^source]
 
@@ -266,19 +274,19 @@ Database summary. Only database extension records.
 
 **Source:** Full normalised database member
 
-Full normalised source entry. Malformed member becomes `{unexpected_entry: <value>}`. Only database entries. Unknown source keys are kept. Dates use UTC RFC3339Nano. Nested byte values use objects with `sha1`, `hex`, `base64`, and byte `length`; other source values, including null, are kept.
+Full normalised source entry. A malformed member becomes `{unexpected_entry: <value>}`. Only database entries. Kangal keeps unknown source keys. Dates use UTC RFC3339Nano. Nested byte values use objects with `sha1`, `hex`, `base64`, and byte `length`. Kangal keeps other source values, including null.
 
 ### `data.canonical_source_path`
 
 **Source:** Database entry or staged bundle observation
 
-Resolved source path, with original path fallback. Only extension/orphan records.
+Resolved source path, with the original path as fallback. Only extension and orphan records.
 
 ### `data.staged`
 
 **Source:** Database entry or staged bundle observation
 
-Orphan path contains a `.staging` component. Only orphans.
+The orphan path contains a `.staging` component. Only orphans.
 
 ### `data.source_mismatch_reason`
 
@@ -326,25 +334,25 @@ Nonempty source reference list, with malformed members.
 
 **Source:** Database source entry
 
-Source `appIdentifier`. Included on dictionary references; can be empty.
+Source `appIdentifier`. Included on dictionary references. Can be empty.
 
 ### `data.owning_application.references[].app_ref`
 
 **Source:** Database source entry
 
-Source `appRef`. Included on dictionary references; can be empty.
+Source `appRef`. Included on dictionary references. Can be empty.
 
 ### `data.owning_application.references[].team_id`
 
 **Source:** Database source entry
 
-Source `teamID`. Included on dictionary references; can be empty.
+Source `teamID`. Included on dictionary references. Can be empty.
 
 ### `data.owning_application.references[].raw`
 
 **Source:** Database source entry
 
-Full normalised source dictionary. Only dictionary references. Unknown source keys are kept with the same date/byte normalisation as `data.extension`.
+Full normalised source dictionary. Only dictionary references. Kangal keeps unknown source keys, with the same date and byte normalisation as `data.extension`.
 
 ### `data.owning_application.references[].parse_error`
 
@@ -404,7 +412,7 @@ Source `bootUUID`. Only when nonempty.
 
 **Source:** System-extension database
 
-Full normalised policies. Only when nonempty. Unknown source keys are kept. Dates and byte values use the same normalisation as `data.extension`.
+Full normalised policies. Only when nonempty. Kangal keeps unknown source keys. Dates and byte values use the same normalisation as `data.extension`.
 
 ### `data.binary.path`
 
@@ -428,7 +436,7 @@ Executable digest failure, when non-empty.
 
 **Source:** Shared executable and bundle-assessment services
 
-Executable signing-display result. Included in the binary object; display alone does not verify a signature.
+Executable signing-display result. Included in the binary object. The display alone does not verify a signature.
 
 ### `data.binary.notarization`
 
@@ -524,7 +532,7 @@ Database decode diagnostic. Only `database_file` records.
 
 **Source:** Database or directory collection result
 
-All database bytes on a decode error. Only `database_file` records; a read failure gives a `collection_error` record. See Binary values.
+All database bytes on a decode error. Only `database_file` records. A read failure gives a `collection_error` record. See Binary values.
 
 ### `data.raw_db.sha1`
 
@@ -553,10 +561,10 @@ Number of bytes. Always.
 ## Example output
 
 This synthetic selected-field excerpt uses anonymous identifiers. It does not
-describe a real user or device. Some source and metadata fields are omitted. The `logical_size` and `sha1` values of `binary_file` and `database.file` describe the UTF-8 strings
+describe a real user or device. It omits some source and metadata fields. The `logical_size` and `sha1` values of `binary_file` and `database.file` describe the UTF-8 strings
 `synthetic executable sample` and `synthetic database sample`. They do not describe an
 executable or a database. The launchd data is a valid synthetic plist. Signing and
-notarization fields show sample states only. This is not captured output.
+notarization fields show sample states only. The excerpt is not captured output.
 No status record from the same run is available.
 
 ```json

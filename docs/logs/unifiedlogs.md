@@ -15,17 +15,17 @@
 
 ### Evidence context
 
-The Unified Logging System keeps messages selected by applications and macOS. It does not record all activity. Debug and info messages can be absent from storage, and privacy controls can hide values. No matching entry does not prove that an activity did not occur.[^1][^3]
+The Unified Logging System keeps the messages that applications and macOS select. It does not record all activity. Debug and info messages can be absent from storage, and privacy controls can hide values. The absence of a matching entry does not prove that an activity did not occur.[^1][^3]
 
 ### What Kangal collects
 
-Kangal reads retained entries through `log show` and keeps every decoded source field. A shared query can also supply Connected Devices. The query ends at the first whole second at or after the collection snapshot; this can include less than one second after the snapshot.
+Kangal reads retained entries through `log show` and keeps every decoded source field. A shared query can also supply Connected Devices. The query ends at the first whole second at or after the collection snapshot. Thus the query can include less than one second after the snapshot.
 
-Kangal reads each source line whole, with no size limit. The query has no provider-specific timeout. A slow consumer can delay it; source and output failures can prevent full delivery.
+Kangal reads each source line whole, with no size limit. The query has no provider-specific timeout. A slow consumer can delay it. Source and output failures can prevent full delivery.
 
 ## Record kinds
 
-Every record carries `data.record_kind`. Consumers filter on it.
+Every record has `data.record_kind`. Filter on it.
 
 ### `log_entry`
 
@@ -33,7 +33,7 @@ One unified-log entry with all fields from `log show`. A line that does not pars
 
 ### `stream_trailer`
 
-The source end-of-stream summary from `log show`, with `finished` and `count`. Use this summary for the completeness cross-check, not as a log event.
+The source end-of-stream summary from `log show`, with `finished` and `count`. Use this summary for the completeness cross-check. Do not use it as a log event.
 
 ### `collection_error`
 
@@ -53,7 +53,7 @@ The last record of the run uses the standard fields of the [status record](../ou
 
 The status record also has the shared Unified Log key set:
 
-- `invocation`: a human-readable flattened form of the shared `log` command, including its effective fixed `--end` boundary. Arguments that contain spaces are not shell quoted, so this field is not a replayable command line.
+- `invocation`: a human-readable flattened form of the shared `log` command, including its effective fixed `--end` boundary. Kangal does not shell-quote arguments that contain spaces, so this field is not a replayable command line.
 - `query_scope`: the planned source scope, `all`.
 - `query_end`: the UTC whole-second query boundary. It identifies the same instant as `--end` in `invocation`.
 - `source_lines_read`, `source_entries`, `source_malformed`, `source_trailers`: source items, decoded entries, malformed items, and trailer objects from the one command. For this full-log route, each source counter usually equals its routed counter.
@@ -65,14 +65,14 @@ The status record also has the shared Unified Log key set:
 - `backpressure_duration_ms`: the time that the provider waited for capacity, in milliseconds.
 - `stderr`: the full command stderr, without leading and trailing white space. A permission error can show here.
 
-A failed stream phase goes to `source_errors["unified_log"]` as `<phase>: <error>` (`acquire`, `prepare`, `start`, `read`, `wait`, or `consume`). When the parsed entry count differs from `source_reported_count`, `source_issues` has an entry of kind `count_mismatch`; entries can be lost or counted twice. A trailer count that is not an integer becomes an entry of kind `reported_count_unparsed` with the raw value and type.
+A failed stream phase goes to `source_errors["unified_log"]` as `<phase>: <error>` (`acquire`, `prepare`, `start`, `read`, `wait`, or `consume`). When the parsed entry count differs from `source_reported_count`, `source_issues` has an entry of kind `count_mismatch`. Entries can be lost or counted twice. A trailer count that is not an integer becomes an entry of kind `reported_count_unparsed` with the raw value and type.
 
 ## Data formatting
 
-- **Passthrough fields**: Every field `log show` emits for an entry is copied into `data` under its original (camelCase) name. The set of fields varies by entry type and macOS version; the collector imposes no fixed schema.
-- **Large integers**: Numeric fields are decoded with integer-precision preservation (`json.Number`), so identifiers such as `traceID` (which can exceed 2⁶³) are never rounded by floating-point coercion.
-- **Timestamps**: The entry's original `timestamp` string (e.g. `2026-05-25 18:59:16.270141+0200`) is preserved verbatim in `data.timestamp`, and the canonical `event_time` is the same instant normalized to UTC RFC3339Nano.
-- **Nested structures**: Compound fields such as `backtrace` are preserved with their full nested structure (`backtrace.frames[].imageOffset`, `imageUUID`).
+- **Passthrough fields**: Kangal copies every field that `log show` emits for an entry into `data`, under its original (camelCase) name. The set of fields changes with the entry type and the macOS version. The collector imposes no fixed schema.
+- **Large integers**: Kangal decodes numeric fields with integer precision (`json.Number`). Thus floating-point conversion never rounds identifiers such as `traceID`, which can exceed 2⁶³.
+- **Timestamps**: Kangal keeps the original `timestamp` string of the entry (for example `2026-05-25 18:59:16.270141+0200`) verbatim in `data.timestamp`. The canonical `event_time` is the same instant, normalised to UTC RFC3339Nano.
+- **Nested structures**: Kangal keeps compound fields such as `backtrace` with their full nested structure (`backtrace.frames[].imageOffset`, `imageUUID`).
 
 ## Field reference
 
@@ -82,7 +82,7 @@ Source fields keep their camelCase names and source values, including unexpected
 
 **Source:** Derived — entry `timestamp`
 
-The instant the log entry was recorded, parsed from the entry's `timestamp` field and normalized to UTC. If an entry has no parseable timestamp, `event_time` falls back to the collection time and `event_time_desc` says so; the original string remains in `data.timestamp`.
+The time when the log entry was recorded. Kangal parses it from the `timestamp` field of the entry and normalises it to UTC. If an entry has no parseable timestamp, `event_time` falls back to the collection time, and `event_time_desc` says so. The original string stays in `data.timestamp`.
 
 ### `event_time_desc`
 
@@ -100,43 +100,43 @@ Label for `event_time`. Parsed entries use `"log entry timestamp"`. An entry wit
 
 **Source:** `log show` — `timestamp`
 
-Original timestamp string for the entry, including the wall-clock offset of the host at the time (e.g. `+0200`). Preserved verbatim alongside the UTC-normalized `event_time`.
+Original timestamp string for the entry, including the wall-clock offset of the host at the time (for example `+0200`). Kangal keeps it verbatim, next to the UTC-normalised `event_time`.
 
 ### `data.eventMessage`
 
 **Source:** `log show` — `eventMessage`
 
-The fully formatted, human-readable log message — the primary content of the entry.
+The fully formatted, human-readable log message. This is the primary content of the entry.
 
 ### `data.formatString`
 
 **Source:** `log show` — `formatString`
 
-The `printf`-style format template the message was rendered from (e.g. `corerepaird has started: %s`). Useful for grouping semantically identical events whose `eventMessage` differs only in arguments.
+The `printf`-style format template of the message (for example `corerepaird has started: %s`). Use it to group semantically identical events whose `eventMessage` differs only in arguments.
 
 ### `data.eventType`
 
 **Source:** `log show` — `eventType`
 
-The kind of event, e.g. `logEvent`, `activityCreateEvent`, `signpostEvent`, `timesyncEvent`, `stateEvent`, `traceEvent`.
+The kind of event, for example `logEvent`, `activityCreateEvent`, `signpostEvent`, `timesyncEvent`, `stateEvent`, `traceEvent`.
 
 ### `data.messageType`
 
 **Source:** `log show` — `messageType`
 
-Severity/level of a log event: `Default`, `Info`, `Debug`, `Error`, or `Fault`. (Absent for non-`logEvent` types.).
+Severity or level of a log event: `Default`, `Info`, `Debug`, `Error`, or `Fault`. Absent for types other than `logEvent`.
 
 ### `data.subsystem`
 
 **Source:** `log show` — `subsystem`
 
-The reverse-DNS subsystem that emitted the entry (e.g. `com.apple.corerepair`). A primary pivot for filtering activity by component.
+The reverse-DNS subsystem that emitted the entry (for example `com.apple.corerepair`). A primary pivot to filter activity by component.
 
 ### `data.category`
 
 **Source:** `log show` — `category`
 
-The subsystem-defined category for the entry (e.g. `device`, `query`). Sub-classifies entries within a subsystem.
+The subsystem-defined category for the entry (for example `device`, `query`). It sub-classifies entries within a subsystem.
 
 ### `data.processID`
 
@@ -148,19 +148,19 @@ PID of the process that logged the entry.
 
 **Source:** `log show` — `processImagePath`
 
-On-disk path of the process executable that logged the entry — key attribution evidence.
+On-disk path of the process executable that logged the entry. This is key attribution evidence.
 
 ### `data.processImageUUID`
 
 **Source:** `log show` — `processImageUUID`
 
-UUID of the process's Mach-O image, tying the entry to a specific binary build.
+UUID of the Mach-O image of the process. It ties the entry to a specific binary build.
 
 ### `data.senderImagePath`
 
 **Source:** `log show` — `senderImagePath`
 
-Path of the image (often a library/framework) that contained the logging call site. It may differ from `processImagePath` when the log originates in a loaded dylib.
+Path of the image (often a library or framework) that contained the logging call site. It can differ from `processImagePath` when the log comes from a loaded dylib.
 
 ### `data.senderImageUUID`
 
@@ -178,55 +178,55 @@ Offset of the logging call site within the sender image.
 
 **Source:** `log show` — `threadID`
 
-Identifier of the thread that logged the entry. Preserved as an exact integer.
+Identifier of the thread that logged the entry. Kangal keeps it as an exact integer.
 
 ### `data.traceID`
 
 **Source:** `log show` — `traceID`
 
-Trace identifier for the entry. A large 64-bit value, preserved with full precision.
+Trace identifier for the entry. A large 64-bit value, which Kangal keeps with full precision.
 
 ### `data.machTimestamp`
 
 **Source:** `log show` — `machTimestamp`
 
-The Mach absolute (continuous) timestamp counter value for the entry — a monotonic value useful for precise relative ordering within a boot session.
+The Mach absolute (continuous) timestamp counter value for the entry. This monotonic value gives a precise relative order within a boot session.
 
 ### `data.activityIdentifier`
 
 **Source:** `log show` — `activityIdentifier`
 
-Identifier of the activity the entry belongs to, used to correlate related entries.
+Identifier of the activity that the entry belongs to. Use it to correlate related entries.
 
 ### `data.parentActivityIdentifier`
 
 **Source:** `log show` — `parentActivityIdentifier`
 
-Identifier of the parent activity, allowing reconstruction of nested activity trees.
+Identifier of the parent activity. Use it to reconstruct nested activity trees.
 
 ### `data.bootUUID`
 
 **Source:** `log show` — `bootUUID`
 
-UUID identifying the boot session in which the entry was recorded. Distinguishes entries across reboots.
+UUID of the boot session in which the entry was recorded. It distinguishes entries across reboots.
 
 ### `data.backtrace`
 
 **Source:** `log show` — `backtrace`
 
-Optional captured backtrace, preserved as a nested object (`frames[].imageOffset`, `frames[].imageUUID`). Present mainly for faults and some diagnostics.
+Optional captured backtrace, kept as a nested object (`frames[].imageOffset`, `frames[].imageUUID`). Present mainly for faults and some diagnostics.
 
 ### `data.source`
 
 **Source:** `log show` — `source`
 
-Source-location information for the call site when available (frequently `null`).
+Source-location information for the call site, when available (frequently `null`).
 
 ### `data.timezoneName`
 
 **Source:** `log show` — `timezoneName`
 
-Timezone name associated with the entry's timestamp, when reported by `log`.
+Timezone name of the entry timestamp, when `log` reports it.
 
 ### `data.userID`
 
@@ -238,7 +238,7 @@ UID associated with the logging context, when present.
 
 **Source:** Derived — captured on parse failure
 
-Present only on a `log_entry` whose NDJSON line could not be parsed. Holds a best-effort string rendering of the raw line (invalid UTF-8 may be replaced during JSON serialization). For the exact raw bytes, see `data.raw_line_b64`. Accompanied by `data.parse_error`.
+Present only on a `log_entry` whose newline-delimited JSON (NDJSON) line Kangal could not parse. Holds a best-effort string form of the raw line. JSON serialisation can replace invalid UTF-8. For the exact raw bytes, see `data.raw_line_b64`. The record also has `data.parse_error`.
 
 ### `data.raw_line_b64`
 
@@ -251,24 +251,24 @@ lossless.
 
 **Source:** Derived
 
-Why the source line could not become a decoded item. This is the JSON decode
+The reason that the source line could not become a decoded item. This is the JSON decode
 error for invalid NDJSON. It pairs with `raw_line` and `raw_line_b64`.
 
 ### `data.finished`
 
 **Source:** `log show` — `finished`
 
-Flag from the end-of-stream summary indicating the log query completed.
+Flag from the end-of-stream summary. It shows that the log query completed.
 
 ### `data.count`
 
 **Source:** `log show` — `count`
 
-The number of entries `log show` reports it emitted. Kangal compares it with the parsed entry count.
+The number of entries that `log show` reports that it emitted. Kangal compares it with the parsed entry count.
 
 ## Retention period
 
-The unified log is a fixed-size ring buffer; entries are evicted as the store fills, so retention is activity-dependent — commonly several days to a few weeks on a busy host, longer on an idle one. There is no guaranteed retention window, and kangal collects the retained entries exposed by `log show`.
+The unified log is a fixed-size ring buffer. Entries leave the store as it fills, so retention depends on activity. Retention is commonly several days to a few weeks on a busy host, and longer on an idle one. There is no guaranteed retention window. Kangal collects the retained entries that `log show` exposes.
 
 ## Example output
 

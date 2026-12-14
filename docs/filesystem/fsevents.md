@@ -21,7 +21,7 @@ FSEvents journals contain paths, event identifiers and change flags.[^1][^3] The
 
 ### What Kangal collects
 
-Kangal reads journals from live, mounted local volumes. It emits events, source structure and diagnostics without reading the files named by events. Large journals can produce millions of records.
+Kangal reads journals from live, mounted local volumes. It emits events, source structure and diagnostics. It does not read the files that events name. Large journals can produce millions of records.
 
 ## Record kinds
 
@@ -51,7 +51,7 @@ A page with an unsupported signature, with all of its raw bytes. The parser deco
 
 ### `excluded_entry`
 
-A candidate store path that the module does not collect by design. The path does not exist, or it is an alias of a store that the module already collected. An alias has the same device and inode. `path` is the path and `reason` tells why. It does not set `partial`.
+A candidate store path that the module does not collect by design. The path does not exist, or it is an alias of a store that the module already collected. An alias has the same device and inode. `path` is the path and `reason` tells why. The record does not set `partial`.
 
 ### `collection_error`
 
@@ -73,13 +73,13 @@ Each failed source gets an entry in `source_errors`, under `mount_enumeration` o
 
 ## Data formatting
 
-- **Integers:** DLS header and record integers are decoded little-endian. `event_id_hex` preserves each 64-bit event ID as an exact fixed-width string. `dls3_trailing` is one little-endian `uint32`.
+- **Integers:** Kangal decodes DLS header and record integers as little-endian. `event_id_hex` preserves each 64-bit event ID as an exact fixed-width string. `dls3_trailing` is one little-endian `uint32`.
 - **Flags:** `event_flags` contains the original `uint32`, decoded reason names, decoded object types, and unknown bits as a numeric mask. The numeric values remain authoritative.[^3]
 - **Gzip headers:** `header.flags`, `header.mtime`, `header.extra_flags`, and `header.os` preserve the exact source header values as unsigned integers. Optional extra bytes use base64.
 - **Binary data:** Diagnostics keep the length and SHA-256 of their raw bytes. `raw_b64` holds the bytes when Kangal can read them. Invalid UTF-8 path bytes use `length`, uppercase `hex`, and `base64`.
-- **Paths:** Valid UTF-8 is emitted unchanged. Invalid UTF-8 is rendered with replacement characters in `path` while the original bytes remain in `path_raw`.
-- **Times:** Filesystem times use RFC3339 UTC strings with fractional seconds when available. Approximate dates use `YYYY-MM-DD` and are never marked exact.
-- **Traversal:** Stores and journals are deterministic within one run. Records are not globally sorted by event ID across volumes.
+- **Paths:** Kangal emits valid UTF-8 unchanged. For invalid UTF-8, `path` shows replacement characters, and `path_raw` keeps the original bytes.
+- **Times:** Filesystem times use RFC3339 UTC strings with fractional seconds when available. Approximate dates use `YYYY-MM-DD`. Kangal never marks them as exact.
+- **Traversal:** The traversal of stores and journals is deterministic within one run. Kangal does not sort records globally by event ID across volumes.
 
 ## Field reference
 
@@ -105,7 +105,7 @@ The store, store entry, or journal associated with the record.
 
 **Source:** Not available in FSEvents
 
-Always empty for module records. A DLS3 trailing field is not used as actor attribution because its semantics are disputed by existing parsers.[^4][^5]
+Always empty for module records. Kangal does not use the DLS3 trailing field as actor attribution, because existing parsers disagree on its semantics.[^4][^5]
 
 ### `data.record_kind`
 
@@ -139,9 +139,9 @@ Volume root associated with the store. Use it with `volume_uuid` because event I
 
 **Source:** `.fseventsd/fseventsd-uuid`
 
-Validated string identifying the FSEvents stream. This is the FSEvents UUID, not a claim that it is the filesystem's volume UUID. A changed FSEvents UUID means stored event IDs must not be treated as belonging to the same continuing stream.[^8]
+Validated string that identifies the FSEvents stream. This value is the FSEvents UUID. Kangal does not claim that it is the filesystem's volume UUID. If the FSEvents UUID changes, do not treat the stored event IDs as part of the same continuing stream.[^8]
 
-The field appears on store entries, store summaries, gzip members, events, pages, and parser diagnostics. It is empty if the UUID was absent, unreadable, malformed, or not yet known when the entry was emitted. `store_open_error` and `source_error` records do not have it. Do not merge unrelated records merely because both have an empty UUID.
+The field appears on store entries, store summaries, gzip members, events, pages, and parser diagnostics. It is empty if the UUID was absent, unreadable, malformed, or not yet known when the entry was emitted. `store_open_error` and `source_error` records do not have it. Do not merge unrelated records only because both have an empty UUID.
 
 ### `data.no_log`
 
@@ -153,7 +153,7 @@ The field appears on store entries, store summaries, gzip members, events, pages
 
 **Source:** Derived — store entry name
 
-For `volume_store` records, identifies `store_summary`, `store_open_error`, `source_error`, `fseventsd_uuid`, `no_log`, or `unrecognized_entry`. A `source_error` record keeps the file metadata of a failed store, UUID file, or journal; its `read_error` is `<stage>: <error text>`, and a `collection_error` record follows it.
+For `volume_store` records, identifies `store_summary`, `store_open_error`, `source_error`, `fseventsd_uuid`, `no_log`, or `unrecognized_entry`. A `source_error` record keeps the file metadata of a failed store, UUID file, or journal. Its `read_error` is `<stage>: <error text>`, and a `collection_error` record follows it.
 
 ### `data.entries_seen`
 
@@ -171,19 +171,19 @@ Number of entries admitted as journal candidates after type and filename checks.
 
 **Source:** `.fseventsd/fseventsd-uuid`
 
-Canonical UUID text when validation succeeds. It appears only on the `volume_store` record whose `entry_kind` is `fseventsd_uuid`; associated records use `volume_uuid`.
+Canonical UUID text when validation succeeds. It appears only on the `volume_store` record whose `entry_kind` is `fseventsd_uuid`. Associated records use `volume_uuid`.
 
 ### `data.uuid_candidate`
 
 **Source:** Raw UUID-file text, trimmed at its edges
 
-Candidate text retained even when malformed. Check `valid` before using it as a correlation key.
+Kangal keeps the candidate text, also when it is malformed. Check `valid` before you use it as a correlation key.
 
 ### `data.valid`
 
 **Source:** Derived — UUID syntax and complete-read result
 
-`true` only when the companion file was completely read as UTF-8 and contains one canonical UUID.
+`true` only when Kangal read the whole companion file as UTF-8 and the file contains one canonical UUID.
 
 **Source filesystem metadata**
 
@@ -191,7 +191,11 @@ Candidate text retained even when malformed. Check `valid` before using it as a 
 
 **Source:** `lstat(2)` / `fstatat(2)` / `fstat(2)` of the store, store entry or journal
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the record's source file. On `volume_store` records it describes the store directory or the store entry; on `gzip_member`, `journal_page` and parser-diagnostic records it describes the journal. `fsevent` records do not have it: one journal holds thousands of events with the same journal facts, so Kangal writes them once, on the journal's `gzip_member` and `journal_page` records. A journal that Kangal rejected or could not read has no such records; its object is on its `volume_store` record (`entry_kind: source_error`). To see the journal facts of an event, match its `source_path` with those records. The event's `event_time` is the journal modification time. It is metadata of the collected store file, not of the historical file named in an FSEvent.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the record's source file. On `volume_store` records, it describes the store directory or the store entry. On `gzip_member`, `journal_page` and parser-diagnostic records, it describes the journal.
+
+`fsevent` records do not have it. One journal holds thousands of events with the same journal facts, so Kangal writes these facts once, on the journal's `gzip_member` and `journal_page` records. A journal that Kangal rejected or could not read has no such records. Its object is on its `volume_store` record (`entry_kind: source_error`). To see the journal facts of an event, match its `source_path` with those records.
+
+The event's `event_time` is the journal modification time. This time is metadata of the collected store file, not of the historical file named in an FSEvent.
 
 `source` tells which stat gave the values:
 
@@ -199,11 +203,11 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 - `fstatat`: a store entry that Kangal does not open (`no_log`, an unrecognized entry, or a journal or UUID file rejected before the open). The stat does not follow a symbolic link.
 - `lstat`: a store path that Kangal could not open, or that is a symbolic link or not a directory.
 
-Anchor discovery and event emission are separate reads of the same journal snapshot. A concurrent same-size, same-mtime in-place rewrite could therefore produce mismatched anchor context; Kangal emits `journal_changed_during_read` when size, modification time, device, or inode changes between the reads. Kangal compares `device` and `inode` to reject source substitution and duplicate stores.
+Anchor discovery and event emission are separate reads of the same journal snapshot. Thus, a concurrent in-place rewrite with the same size and mtime could give mismatched anchor context. Kangal emits `journal_changed_during_read` when the size, modification time, device, or inode changes between the reads. Kangal compares `device` and `inode` to reject source substitution and duplicate stores.
 
-`symlink_target` is the target text of a listed symbolic link; Kangal does not open the target. When Kangal could not read the target text, `symlink_target` is `null` and `symlink_target_error` has the error. Store-entry failures count in `store_errors`; rejected journal symlinks count in `journal_errors`.
+`symlink_target` is the target text of a listed symbolic link. Kangal does not open the target. When Kangal could not read the target text, `symlink_target` is `null` and `symlink_target_error` has the error. Store-entry failures count in `store_errors`. Rejected journal symlinks count in `journal_errors`.
 
-`uid`, `gid`, `owner_user` and `owner_group` describe the store file, not the owner of the historical event path or the actor who changed it. The owner names come from the collecting host at collection time and are not proof of historical ownership.
+`uid`, `gid`, `owner_user` and `owner_group` describe the store file, not the owner of the historical event path or the actor who changed it. The owner names come from the collecting host at collection time. They do not prove historical ownership.
 
 **Journal provenance**
 
@@ -211,7 +215,7 @@ Anchor discovery and event emission are separate reads of the same journal snaps
 
 **Source:** `.fseventsd` journal entry
 
-Absolute journal source path on page and parser-diagnostic records, as a string (the same value as `data.file.path`). The key was `journal_file`; a key that ends in `_file` is a file metadata object, so this path string ends in `_path`. A `fsevent` uses top-level `source_path`. A `gzip_member` uses top-level `source_path` and `data.file.path`.
+Absolute journal source path on page and parser-diagnostic records, as a string (the same value as `data.file.path`). The previous key name was `journal_file`. A key that ends in `_file` is a file metadata object, so this path string ends in `_path`. A `fsevent` uses top-level `source_path`. A `gzip_member` uses top-level `source_path` and `data.file.path`.
 
 ### `data.journal_name`
 
@@ -259,13 +263,13 @@ Decompressed byte length of a `gzip_member`. Empty members have length zero. Pag
 
 **Source:** Derived — source gzip trailer verification or DLS page read result
 
-On `gzip_member`, `true` means that decompression reached and verified the member trailer. `false` means the member ended with a gzip error, including truncation or a bad checksum. On `journal_page`, `true` means that all bytes declared by the DLS page header were available. Neither use certifies complete volume history.
+On `gzip_member`, `true` means that decompression reached and verified the member trailer. `false` means the member ended with a gzip error, including truncation or a bad checksum. On `journal_page`, `true` means that all bytes declared by the DLS page header were available. Neither value proves complete volume history.
 
 ### `data.header`
 
 **Source:** Source gzip header
 
-Decoded gzip header fields. Included on every `gzip_member`; optional header values follow the source flags.
+Decoded gzip header fields. Included on every `gzip_member`. Optional header values follow the source flags.
 
 ### `data.header.flags`
 
@@ -321,13 +325,13 @@ Zero-based page index inside the decompressed journal stream.
 
 **Source:** DLS magic
 
-Integer `1`, `2`, or `3` for signatures `1SLD`, `2SLD`, or `3SLD`. `0` means Kangal could not identify a supported layout from the signature. It does not identify a specific future version. Such a page gets an `unsupported_page` diagnostic rather than decoded events. If the declared page size is less than 12 bytes, Kangal does the size check first and writes a `malformed_record` diagnostic with stage `page_size` instead.
+Integer `1`, `2`, or `3` for signatures `1SLD`, `2SLD`, or `3SLD`. `0` means Kangal could not identify a supported layout from the signature. It does not identify a specific future version. Such a page gets an `unsupported_page` diagnostic and no decoded events. If the declared page size is less than 12 bytes, Kangal does the size check first and writes a `malformed_record` diagnostic with stage `page_size` instead.
 
 ### `data.magic`
 
 **Source:** DLS header bytes 0–3
 
-Four-byte page signature rendered as ASCII text, e.g. `1SLD`.[^3]
+Four-byte page signature shown as ASCII text, for example `1SLD`.[^3]
 
 ### `data.unknown_header_value`
 
@@ -373,7 +377,7 @@ The status can count one source defect twice if both reads find it. Use `parser_
 
 Zero-based byte offset of this event in the full decompressed journal stream. It is not relative to the page or compressed file.
 
-For independent verification, work from a preserved copy of the same journal. Decompress it, then read the half-open range `[record_offset, record_offset + record_length)`. If working from an isolated page, subtract that page's `decompressed_offset` first. Compare the decoded bytes with the event fields. Kangal calculates these positions while parsing; it does not run a second independent verifier or export all original journal bytes. A later live copy may no longer match.
+For independent verification, work from a preserved copy of the same journal. Decompress it, then read the half-open range `[record_offset, record_offset + record_length)`. If you work from an isolated page, first subtract that page's `decompressed_offset`. Compare the decoded bytes with the event fields. Kangal calculates these positions during the parse. It does not run a second independent verifier or export all original journal bytes. A later live copy may no longer match.
 
 ### `data.record_length`
 
@@ -387,13 +391,13 @@ Byte length of this event, including the path, its NUL terminator and the fixed 
 
 Exact `0x`-prefixed string with 16 uppercase hexadecimal digits. Use it for ordering within one volume stream. It is not a timestamp.[^2][^3] Different volume histories can contain the same ID. A changed stream UUID invalidates continuity with previously stored IDs.[^8]
 
-Group by stream identity before comparing IDs. Preserve host, collection, top-level `source_path`, and `record_offset` as provenance. Kangal does not detect cross-volume or cross-collection ID collisions. Do not deduplicate all output by `event_id_hex` alone, or assume IDs must be consecutive.
+Group by stream identity before you compare IDs. Preserve host, collection, top-level `source_path`, and `record_offset` as provenance. Kangal does not detect cross-volume or cross-collection ID collisions. Do not deduplicate all output by `event_id_hex` alone. Do not assume that IDs must be consecutive.
 
 ### `data.path`
 
 **Source:** DLS NUL-terminated path bytes
 
-Volume-relative path recorded by `fseventsd`. Invalid UTF-8 uses replacement characters only in this display field; consult `path_raw` for exact bytes.
+Volume-relative path recorded by `fseventsd`. Invalid UTF-8 uses replacement characters only in this display field. Refer to `path_raw` for the exact bytes.
 
 Path of a failed source on `collection_error`, or of an excluded store path on `excluded_entry`. Event paths use the DLS source field documented above.
 
@@ -408,19 +412,19 @@ Present only for invalid UTF-8. `data.path_raw.length` is an integer byte count.
 
 **Source:** Derived — UTF-8 validation failure
 
-Human-readable **string**, not a boolean. Present only when path bytes are invalid UTF-8. It explains why `path_raw` is present and the display `path` contains replacement characters.
+Human-readable string, not a boolean. Present only when path bytes are invalid UTF-8. It explains why `path_raw` is present and the display `path` contains replacement characters.
 
 ### `data.event_flags`
 
 **Source:** Source DLS event flags
 
-Raw flags and decoded reason/object-type labels. Included on every `fsevent`; unknown bits remain in `unknown_value`.
+Raw flags and decoded reason/object-type labels. Included on every `fsevent`. Unknown bits remain in `unknown_value`.
 
 ### `data.event_flags.value`
 
 **Source:** DLS 32-bit flag field
 
-Original little-endian unsigned value. Preserve it when sharing evidence because decoded names can evolve with format research.[^3]
+Original little-endian unsigned value. Keep it when you share evidence, because decoded names can change with format research.[^3]
 
 ### `data.event_flags.reasons`
 
@@ -458,11 +462,11 @@ One little-endian unsigned 32-bit value. Existing parsers disagree on its meanin
 
 **Source:** Derived — event-ID anchors and journal modification time
 
-Estimated date range and its method, confidence and uncertainty. Included on every `fsevent`; it is not an exact operation time.
+Estimated date range and its method, confidence and uncertainty. Included on every `fsevent`. It is not an exact operation time.
 
-Strings containing inclusive UTC calendar dates inferred from the nearest anchor IDs on either side of this event. The range includes the earliest and latest dates retained by either selected anchor. An exact ID match uses only that anchor's date range. With only one neighboring anchor, Kangal uses its date range; with no anchors, it uses the current journal's modification date for both bounds. If dates run backwards between anchors, Kangal orders the dates for display.
+Strings containing inclusive UTC calendar dates inferred from the nearest anchor IDs on either side of this event. The range includes the earliest and latest dates retained by either selected anchor. An exact ID match uses only that anchor's date range. With only one neighbouring anchor, Kangal uses its date range. With no anchors, it uses the current journal's modification date for both bounds. If dates run backwards between anchors, Kangal orders the dates for display.
 
-For the same ID, dates from recognized paths take precedence over journal modification dates. When those path dates disagree, normalization retains their earliest and latest dates instead of selecting one path. Matching path dates do not cause a conflict.
+For the same ID, dates from recognized paths take precedence over journal modification dates. When those path dates disagree, normalisation keeps their earliest and latest dates. It does not select one path. Matching path dates do not cause a conflict.
 
 The method is based on FSEventsParser's date-enrichment approach.[^4] These are estimated dates, not guaranteed bounds. Journal metadata and dated filenames can be changed, and a date in a filename is not an operation timestamp.
 
@@ -494,7 +498,9 @@ If the two selected anchors have different method names, Kangal joins them with 
 
 For a successfully opened journal, Kangal uses the modification time from the verified open file. It retains this metadata when the journal supplies a `previous_journal_mtime` anchor to the next journal. It does not revert to the earlier discovery-time modification date.
 
-A journal supplies that anchor only after its read and post-read metadata check succeed. If entry inspection, opening, or identity verification fails, or the post-read check fails or detects a change, Kangal clears the previous-journal anchor. A rejected 16-hex-name entry keeps its place in journal order as a gap; it is not opened or counted as an admitted journal. The next journal can still use its own modification date and recognized dated paths. Kangal does not reuse an older journal's date across the rejected journal. Events already emitted before a post-read failure remain in the output; check the associated diagnostic before using their date estimates.
+A journal supplies that anchor only after its read and post-read metadata check succeed. If entry inspection, opening, or identity verification fails, or the post-read check fails or detects a change, Kangal clears the previous-journal anchor.
+
+A rejected 16-hex-name entry keeps its place in journal order as a gap. Kangal does not open it or count it as an admitted journal. The next journal can still use its own modification date and recognised dated paths. Kangal does not reuse an older journal's date across the rejected journal. Events already emitted before a post-read failure remain in the output. Check the associated diagnostic before you use their date estimates.
 
 Recognized dated-path families include `private/var/log/asl/`, `private/var/log/DiagnosticMessages/`, `private/var/log/com.apple.clouddocs.asl/`, `private/var/audit/`, and `mobile/Library/Logs/CrashReporter/DiagnosticLogs/`. Kangal also recognizes `private/var/log/powermanagement/`. It does not use arbitrary dates found anywhere in a path.
 
@@ -508,13 +514,13 @@ String `low` when a selected anchor contains conflicting path dates. Otherwise, 
 
 **Source:** Derived — conflicting dated paths for the same event ID
 
-Boolean present only as `true` when at least one selected anchor has different recognized path dates for the same ID. The estimate includes the full retained date range and uses `low` confidence. If the field is absent, the selected anchors have no such conflict; this does not prove that all dates in the journal agree. Reversed dates at different IDs do not set this flag.
+Boolean present only as `true` when at least one selected anchor has different recognized path dates for the same ID. The estimate includes the full retained date range and uses `low` confidence. If the field is absent, the selected anchors have no such conflict. The absence does not prove that all dates in the journal agree. Reversed dates at different IDs do not set this flag.
 
 ### `data.approximate_time.uncertainty_days`
 
 **Source:** Derived — FSEventsParser date heuristic
 
-Inclusive calendar-day width from `start_date` through `end_date`, with a minimum of `1` for same-day bounds. This exposes a wide anchor window programmatically; it does not make either bound an exact source timestamp.[^4]
+Inclusive calendar-day width from `start_date` through `end_date`, with a minimum of `1` for same-day bounds. This value makes a wide anchor window visible to programs. It does not make either bound an exact source timestamp.[^4]
 
 ### `data.approximate_time.exact`
 
@@ -534,7 +540,12 @@ Present on parser diagnostics. `anchor_discovery` identifies the first read, whi
 
 **Source:** Derived — collection or parser operation
 
-Machine-readable parser failure boundary on `malformed_record` and `unsupported_page` records. On `collection_error` records, the stage is the start of `error`, before the first `: `. The mount and store collection stages are `getfsstat` (mount enumeration), `store_lstat`, `store_symlink`, `store_type`, `store_open`, `store_readdir`, `no_log_stat`, and `unrecognized_entry_stat`. The UUID file collection stages are `uuid_lstat`, `uuid_type`, `uuid_open`, `uuid_integrity`, `uuid_read`, `uuid_post_stat`, and `uuid_changed_during_read`. The journal collection stages are `journal_lstat`, `journal_type`, `journal_name`, `journal_open`, `journal_integrity`, `journal_post_stat`, and `journal_changed_during_read`. Parser stages are `gzip_header`, `gzip_stream`, `dls_header`, `page_size`, `page_magic`, `page_payload`, `unparsed_tail`, `record_path`, and `record_suffix`.
+Machine-readable parser failure boundary on `malformed_record` and `unsupported_page` records. On `collection_error` records, the stage is the start of `error`, before the first `: `. The stages are:
+
+- Mount and store collection: `getfsstat` (mount enumeration), `store_lstat`, `store_symlink`, `store_type`, `store_open`, `store_readdir`, `no_log_stat`, and `unrecognized_entry_stat`.
+- UUID file collection: `uuid_lstat`, `uuid_type`, `uuid_open`, `uuid_integrity`, `uuid_read`, `uuid_post_stat`, and `uuid_changed_during_read`.
+- Journal collection: `journal_lstat`, `journal_type`, `journal_name`, `journal_open`, `journal_integrity`, `journal_post_stat`, and `journal_changed_during_read`.
+- Parser: `gzip_header`, `gzip_stream`, `dls_header`, `page_size`, `page_magic`, `page_payload`, `unparsed_tail`, `record_path`, and `record_suffix`.
 
 ### `data.error`
 
@@ -552,7 +563,7 @@ Read-error message on a `volume_store` record when entry metadata is available b
 
 **Source:** Derived — UUID validation
 
-Present on the `fseventsd_uuid` record when the module read the whole UUID file, but the content is not one canonical UUID. The raw bytes stay in `raw_b64`, so this is not an error. The status counts it in [`uuid_unparsed_count`](#datauuid_unparsed_count).
+Present on the `fseventsd_uuid` record when the module read the whole UUID file, but the content is not one canonical UUID. The raw bytes stay in `raw_b64`, so this condition is not an error. The status counts it in [`uuid_unparsed_count`](#datauuid_unparsed_count).
 
 ### `data.evidence_partial`
 
@@ -564,7 +575,7 @@ Present on the `fseventsd_uuid` record when the module read the whole UUID file,
 
 **Source:** Derived — no-follow identity checks
 
-List such as `device_changed`, `inode_changed`, `mode_changed`, `uid_changed`, `gid_changed`, `size_changed`, `opened_source_not_regular`, `opened_source_not_directory`, or `source_is_symlink`. The source is not parsed when these checks fail.
+List such as `device_changed`, `inode_changed`, `mode_changed`, `uid_changed`, `gid_changed`, `size_changed`, `opened_source_not_regular`, `opened_source_not_directory`, or `source_is_symlink`. When these checks fail, Kangal does not parse the source.
 
 ### `data.raw_length`
 
@@ -574,9 +585,11 @@ Number of bytes captured by the diagnostic or UUID read.
 
 For DLS diagnostics, the evidence starts at the diagnostic's `decompressed_offset`. UUID evidence refers to bytes read from the companion file.
 
-Kangal reads the whole UUID file. A file that is not one canonical UUID is not accepted as a stream identity, but its length, hash, and bytes stay in the record.
+Kangal reads the whole UUID file. Kangal does not accept a file that is not one canonical UUID as a stream identity. Its length, hash, and bytes stay in the record.
 
-For `gzip_header` and `gzip_stream`, the evidence is the whole compressed journal. The parser can stop before it reads the whole journal, so Kangal reads the whole journal again from the same open file. Then `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes. If that read fails, the record keeps the bytes that the read got before the failure. If the read got no bytes, `raw_length` is the number of bytes that the parser consumed, and the record has no `raw_sha256` and no `raw_b64`. The record has `evidence_partial: true`. The status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means no bytes were captured; it does not prove the source was empty.
+For `gzip_header` and `gzip_stream`, the evidence is the whole compressed journal. The parser can stop before it reads the whole journal, so Kangal reads the whole journal again from the same open file. Then `raw_length` equals `file.logical_size`, `raw_sha256` is the whole-file hash, and `raw_b64` holds all of the journal bytes.
+
+If that read fails, the record keeps the bytes that the read got before the failure. If the read got no bytes, `raw_length` is the number of bytes that the parser consumed, and the record has no `raw_sha256` and no `raw_b64`. The record has `evidence_partial: true`. The status gets a `malformed_record_raw_truncated` issue with the read error. A zero length means that Kangal captured no bytes. It does not prove that the source was empty.
 
 For `unparsed_tail`, the evidence starts immediately after a terminal undersized DLS page header. Kangal stops DLS interpretation because no safe next-page boundary is known, but it continues through the source gzip members. The diagnostic keeps all of the remaining decompressed bytes. It does not claim that a valid-looking later page was safely resynchronized or parsed.
 
@@ -594,13 +607,13 @@ Base64 string of all of the bytes counted by [`data.raw_length`](#dataraw_length
 
 **Collection status**
 
-These fields are on the `collection_status` record. They describe this module's run, not macOS activity. Count fields are integers. The summary helps identify collection gaps without reading every event. It does not replace individual diagnostics or establish complete historical coverage.
+These fields are on the `collection_status` record. They describe this module's run, not macOS activity. Count fields are integers. The summary helps you find collection gaps without reading every event. It does not replace individual diagnostics or establish complete historical coverage.
 
 ### `data.discovery_errors`
 
 **Source:** Derived — local-mount enumeration failures
 
-Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths returned by discovery. Inspect the `collection_error` record with `source: mount_enumeration` for details. A failed enumeration also sets `source_errors["mount_enumeration"]`. If Kangal collected no events, this counter also causes the zero-event `note`.
+Number of errors reported while finding candidate stores. A nonzero value means discovery was incomplete, even if some stores produced events. Collection continues with the paths that discovery returned. Inspect the `collection_error` record with `source: mount_enumeration` for details. A failed enumeration also sets `source_errors["mount_enumeration"]`. If Kangal collected no events, this counter also causes the zero-event `note`.
 
 ### `data.store_candidates_count`
 
@@ -612,13 +625,13 @@ Number of paths in [`data.store_paths`](#datastore_paths), including absent or i
 
 **Source:** Derived — fixed paths plus Darwin local-mount snapshot
 
-Ordered candidate paths for `.fseventsd` directories, after path deduplication. A candidate can be absent or inaccessible; this list does not prove readable stores.
+Ordered candidate paths for `.fseventsd` directories, after path deduplication. A candidate can be absent or inaccessible. This list does not prove readable stores.
 
 ### `data.stores_found_count`
 
 **Source:** Derived — store discovery
 
-Number of stores opened after identity checks. An existing store that cannot be opened adds an error instead.
+Number of stores opened after identity checks. An existing store that Kangal cannot open adds an error instead.
 
 ### `data.stores_absent_excluded`
 
@@ -636,7 +649,7 @@ Number of store aliases left out after device/inode comparison. The first path o
 
 **Source:** Derived — store and companion failures
 
-Number of store, UUID, or store-entry errors surfaced during collection. A failed store, UUID file, or store entry also has an entry in `source_errors` under its path. A UUID file with valid read but invalid content is not an error; see [`uuid_unparsed_count`](#datauuid_unparsed_count). This includes failed symlink target-text reads. One entry can contribute more than one error, such as a failed target-text read and rejection of a UUID symlink.
+Number of store, UUID, or store-entry errors surfaced during collection. A failed store, UUID file, or store entry also has an entry in `source_errors` under its path. A UUID file with valid read but invalid content is not an error. See [`uuid_unparsed_count`](#datauuid_unparsed_count). The count includes failed symlink target-text reads. One entry can contribute more than one error, such as a failed target-text read and rejection of a UUID symlink.
 
 ### `data.store_entries_count`
 
@@ -650,7 +663,7 @@ Number of directory entries listed across the collected stores.
 
 Number of listed entries with unrecognised names.
 
-Recognized names are `fseventsd-uuid`, `no_log`, and 16-hex-digit journal names. An unexpected `notes.txt`, backup filename, or directory with another name is an unrecognized entry. Kangal emits its metadata as `volume_store` with `entry_kind: unrecognized_entry`; it does not parse the contents. A 16-hex-named entry of the wrong file type instead produces a journal-type diagnostic.
+Recognized names are `fseventsd-uuid`, `no_log`, and 16-hex-digit journal names. An unexpected `notes.txt`, backup filename, or directory with another name is an unrecognized entry. Kangal emits its metadata as `volume_store` with `entry_kind: unrecognized_entry`. It does not parse the contents. A 16-hex-named entry of the wrong file type instead produces a journal-type diagnostic.
 
 ### `data.journals_found_count`
 
@@ -712,7 +725,7 @@ Counts emitted events with non-zero unknown flag bits.
 
 **Source:** Derived — per-journal enrichment pass
 
-Integer count of date anchors retained after per-journal normalization, summed across processed journals. Each anchor pairs one ID with an inferred date or a retained range of conflicting path dates for `approximate_time`. Conflicting dates for one ID still count as one anchor. This is not an event count or a list of timestamps. The same boundary can contribute to neighboring journals; do not read this as a count of globally unique dates or as a confidence score.
+Integer count of date anchors retained after per-journal normalization, summed across processed journals. Each anchor pairs one ID with an inferred date or a retained range of conflicting path dates for `approximate_time`. Conflicting dates for one ID still count as one anchor. This is not an event count or a list of timestamps. The same boundary can contribute to neighbouring journals. Do not read this value as a count of globally unique dates or as a confidence score.
 
 ### `data.event_time_semantics`
 
@@ -744,7 +757,7 @@ The status can count one source defect twice if both reads find it. Use `parser_
 
 **Source:** Derived — traversal contract
 
-Always `false`. Sort downstream by `volume_uuid` and `event_id_hex` when volume-stream ordering is needed.
+Always `false`. When you need volume-stream ordering, sort downstream by `volume_uuid` and `event_id_hex`.
 
 ### `data.malformed_truncated_skipped`
 
@@ -769,15 +782,15 @@ Present when no events were emitted and errors, malformed records, or unsupporte
 **Source:** Module output
 
 `data.file`, `data.header`, `data.event_flags`, and `data.approximate_time` are objects.
-Their fields and source conditions are listed above. A field for another record kind is not present.
+The sections above list their fields and source conditions. A field for another record kind is not present.
 
-Choose `data.record_kind` before interpreting a field. For example, `data.events` is an integer count on a page record; individual event objects have `record_kind: fsevent`. The reference uses the current output names. It does not introduce aliases such as `events_size` or `malformed_records_count`.
+Choose `data.record_kind` before you interpret a field. For example, `data.events` is an integer count on a page record. Individual event objects have `record_kind: fsevent`. The reference uses the current output names. It does not introduce aliases such as `events_size` or `malformed_records_count`.
 
 ## Retention period
 
 Do not assume a fixed retention window. Apple describes retained history as advisory: changes can be combined, events can be dropped, and root can purge records up to an event ID.[^2] A `no_log` marker disables logging for that volume.[^1] Deleted paths can remain in the retained history.[^1]
 
-**This module cannot determine whether a purge occurred or when the last purge happened from one collection.** It emits no purge record or purge timestamp. Missing IDs alone do not prove deletion of history. A changed FSEvents UUID across independent observations signals a different stream, but does not distinguish purging from reformatting, ID wrap, or other stream changes.[^8]
+**From one collection, this module cannot determine whether a purge occurred or when the last purge happened.** It emits no purge record or purge timestamp. Missing IDs alone do not prove deletion of history. A changed FSEvents UUID across independent observations signals a different stream, but does not distinguish purging from reformatting, ID wrap, or other stream changes.[^8]
 
 `journal_changes_count` has a narrower meaning: journal metadata changed while Kangal read it. It is not a historical purge detector. A zero value does not establish uninterrupted retention. To investigate possible history loss, preserve previous collections and compare stream identity and retained ranges with independent host evidence.
 

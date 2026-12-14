@@ -10,31 +10,45 @@
 
 ### Evidence context
 
-The OpenAI Codex CLI, the IDE extension and the desktop app write their agent data to `~/.codex`.[^1] Each session has one rollout file. A rollout holds one JSON object for each line. The lines show the prompts, the model output, the commands that the model proposed, and the approval and sandbox settings in each turn.[^2][^3] The prompt history file holds the prompt text with the time that Codex saved it.[^4] The session index file holds the name of each thread with the time that Codex wrote the name.[^12] The `threads` table of the state database is an index that Codex builds from the rollouts. The state database schema is in the source code of Codex.[^5]
+The OpenAI Codex CLI, the IDE extension and the desktop app write their agent data to `~/.codex`.[^1] Each session has one rollout file. A rollout holds one JSON object for each line. The lines show the prompts, the model output, the commands that the model proposed, and the approval and sandbox settings in each turn.[^2][^3]
+
+The prompt history file holds the prompt text with the time that Codex saved it.[^4] The session index file holds the name of each thread with the time that Codex wrote the name.[^12] The `threads` table of the state database is an index that Codex builds from the rollouts. The state database schema is in the source code of Codex.[^5]
 
 Rollouts contain tool output and pasted text. They can contain secrets. Codex creates them with mode 0644, so other users on the host can read them.[^6] A rollout line records what Codex logged. It does not prove that a command ran or who typed a prompt.
 
 ### What Kangal collects
 
-Kangal reads the fixed `.codex` directory in the home of each user. It emits one record for each line of each `.jsonl` file under `sessions/` and `archived_sessions/`, one record for each line of `history.jsonl` and of `session_index.jsonl`, and one record for each row of the `threads` table. It emits one `jsonl_file` record for each JSONL file, after the last line of that file. It emits one `state_database` record for each state database that it copied, after the `thread` records of that database. Kangal keeps every line and every row whole. Kangal does not cap the size of a line, and it adds no key inside a line. The output writer splits a record that is larger than 920 KiB into linked chunks without loss.
+Kangal reads the fixed `.codex` directory in the home of each user. It emits these records:
 
-Kangal does not read other files in `.codex`. It writes an `excluded_entry` record for each of them, with the path and a reason, and it does not open them. This includes `auth.json`, `config.toml`, `hooks.json`, `rules/`, `skills/`, `AGENTS.md`, and the other SQLite databases. Kangal does not follow the `CODEX_HOME` setting, so a Codex home outside `~/.codex` is not collected. Kangal does not decode `.jsonl.zst` rollouts. Codex creates them only when an experimental setting is on.[^7] Kangal counts them, and the run is partial.
+- One record for each line of each `.jsonl` file under `sessions/` and `archived_sessions/`.
+- One record for each line of `history.jsonl` and of `session_index.jsonl`.
+- One record for each row of the `threads` table.
+- One `jsonl_file` record for each JSONL file, after the last line of that file.
+- One `state_database` record for each state database that Kangal copied, after the `thread` records of that database.
+
+Kangal keeps every line and every row whole. Kangal does not cap the size of a line, and it adds no key inside a line. The output writer splits a record that is larger than 920 KiB into linked chunks without loss.
+
+Kangal does not read other files in `.codex`. It writes an `excluded_entry` record for each of them, with the path and a reason, and it does not open them. These files include `auth.json`, `config.toml`, `hooks.json`, `rules/`, `skills/`, `AGENTS.md`, and the other SQLite databases.
+
+Kangal does not follow the `CODEX_HOME` setting, so Kangal does not collect a Codex home outside `~/.codex`.
+
+Kangal does not decode `.jsonl.zst` rollouts. Codex creates them only when an experimental setting is on.[^7] Kangal counts them, and the run is partial.
 
 How to read the records:
 
-- **Non-interactive use.** `session_meta.payload.source` of `exec` and `turn_context.payload.approval_policy` of `never`, with a full-access sandbox, can show a session that ran with the guardrails off. They are not proof of misuse.
+- **Non-interactive use.** `session_meta.payload.source` of `exec` and `turn_context.payload.approval_policy` of `never`, with a full-access sandbox, can show a session that ran with the guardrails off. These values are not proof of misuse.
 - **Proposed or run.** A `function_call` line is a command that the model proposed. A hook can change the command before it runs.[^9] Use the matching output line, and other host evidence, to decide if it ran.
 - **Missing threads.** When a user deletes a thread, Codex removes the rollout, the index entries, and the `threads` row.[^10] A `history_entry` with a `session_id` that has no rollout can show a deleted thread. A `session_index_entry` with an `id` that has no rollout can also show a deleted thread.
-- **Wiped threads.** Look at the `state_database` record. A `row_count` of 0, with a recent `file.modified_time`, on a host where Codex was used, can show that a person or a tool removed the rows of the `threads` table. Compare it with the rollouts and with `history.jsonl`. In WAL mode, SQLite writes changes to the `-wal` file first. The modification time of the database file changes only when SQLite moves the changes into the database file.
+- **Wiped threads.** Look at the `state_database` record. A `row_count` of 0, with a recent `file.modified_time`, on a host where Codex was used, can show that a person or a tool removed the rows of the `threads` table. Compare the record with the rollouts and with `history.jsonl`. In WAL mode, SQLite writes changes to the `-wal` file first. The modification time of the database file changes only when SQLite moves the changes into the database file.
 - **Trimmed history.** `history.max_bytes` trims the oldest lines, and a setting can turn history off.[^4]
 
 Known gaps:
 
-- A Codex home outside `~/.codex` (the `CODEX_HOME` setting) is not collected.
-- `.jsonl.zst` rollouts are counted and not decoded.
-- The module does not read the other SQLite databases, the `thread_history` store, or the logs database. The desktop app files under `~/Library` are not read.
-- A symbolic link at any level is not followed. This includes a `.codex` that is a link.
-- A line that Codex appends during collection is not read. The SHA-1 and the length describe the bytes at the open.
+- Kangal does not collect a Codex home outside `~/.codex` (the `CODEX_HOME` setting).
+- Kangal counts `.jsonl.zst` rollouts and does not decode them.
+- The module does not read the other SQLite databases, the `thread_history` store, or the logs database. Kangal does not read the desktop app files under `~/Library`.
+- Kangal does not follow a symbolic link at any level, including a `.codex` that is a link.
+- Kangal does not read a line that Codex appends during collection. The SHA-1 and the length describe the bytes at the open.
 - The state database copy is not atomic. A write that Codex makes during the copy can leave the copy and its `-wal` file out of step.
 - Configuration, hooks, rules, skills, and credential files are out of scope for this module.
 
@@ -44,7 +58,9 @@ Known gaps:
 |---|---|
 | `threads` | One `thread` record for each row, with every column. |
 
-Kangal copies the database and its `-wal`, `-shm` and `-journal` files to a private directory, and it reads only the copy. A sidecar file that is a symbolic link is not followed and not copied. It has an `excluded_entry` record, and Kangal reads the database without it. Each `thread` record and the `state_database` record of that database then have [`data.sidecars_not_used`](#datasidecars_not_used). The copy is not an atomic snapshot. Codex can write to the database while Kangal copies it. The module does not read other tables.
+Kangal copies the database and its `-wal`, `-shm` and `-journal` files to a private directory, and it reads only the copy. The module does not read other tables. The copy is not an atomic snapshot. Codex can write to the database while Kangal copies it.
+
+Kangal does not follow or copy a sidecar file that is a symbolic link. The sidecar file has an `excluded_entry` record, and Kangal reads the database without it. Each `thread` record and the `state_database` record of that database then have [`data.sidecars_not_used`](#datasidecars_not_used).
 
 ## Record kinds
 
@@ -66,7 +82,7 @@ One row of the `threads` table. `source_type` is `state_database`. The `thread` 
 
 ### `state_database`
 
-One state database that Kangal copied. `source_type` is `state_database`. Kangal emits this record after the `thread` records of the database, also when the `threads` table has no rows. It has the path, the file metadata, the SHA-1 and the length of each file that Kangal copied, and [`data.row_count`](#datarow_count). A database that Kangal copied and could not read has `read_error` and `evidence_partial`, and no `row_count`.
+One state database that Kangal copied. `source_type` is `state_database`. Kangal emits this record after the `thread` records of the database, even when the `threads` table has no rows. It has the path, the file metadata, the SHA-1 and the length of each file that Kangal copied, and [`data.row_count`](#datarow_count). A database that Kangal copied and could not read has `read_error` and `evidence_partial`, and no `row_count`.
 
 ### `jsonl_file`
 
@@ -94,7 +110,7 @@ One source that failed as a whole. See the [status record](../../output/status-r
 - A home directory that Kangal could not inspect or open.
 - The `.codex` directory, or a directory under it, that Kangal could not inspect, open or list.
 - A file or a directory entry that Kangal could not inspect, or a symbolic link that changed before Kangal read its target.
-- A state database that Kangal could not copy. The record has the SHA-1 and the length keys of each file that Kangal copied in full, also when the copy of a different file failed. The error names each file that Kangal could not copy. See [`data.database_sha1`](#datadatabase_sha1-datadatabase_original_length-datawal_sha1-datawal_original_length-datashm_sha1-datashm_original_length-datajournal_sha1-datajournal_original_length).
+- A state database that Kangal could not copy. The record has the SHA-1 and the length keys of each file that Kangal copied in full, even when the copy of a different file failed. The error names each file that Kangal could not copy. See [`data.database_sha1`](#datadatabase_sha1-datadatabase_original_length-datawal_sha1-datawal_original_length-datashm_sha1-datashm_original_length-datajournal_sha1-datajournal_original_length).
 - The `dscl` or the `/Users` discovery step.
 
 `source` is the path, `dscl`, or `/Users`.
@@ -118,9 +134,14 @@ The issue kinds are `read` and `compressed_rollout`, which set `partial`, and th
 - **Source lines are verbatim.** `entry` is the decoded line. Kangal decodes numbers with `json.Number`, so a large integer keeps all its digits. Kangal adds no key inside `entry`. A line that forges a Kangal key, such as `record_kind`, stays inside `entry`.
 - **A line that does not decode** has `parse_error`, `raw_line_base64`, `raw_line_sha1` and `raw_line_original_length`. `raw_line` holds the printable text when the line is valid UTF-8. A line with a second JSON value after the first one does not decode. A line that is not valid UTF-8 does not decode, because the JSON decoder would replace the invalid bytes. A line with the value `null` or an array decodes, and `entry` holds that value. These lines do not set `partial`, because the record keeps all the bytes.
 - **Thread values.** `thread` holds each column as SQLite returned it. A blob, and text that is not valid UTF-8, become a base64 string in `thread`. A NaN or an infinite number becomes its text. `thread_values` gives the details of each such value, keyed by the JSON Pointer of the column. Each entry has `value_type`, and `sha1` and `original_length` for bytes, or `error` set to `out of range` for a number. NULL stays `null`.
-- **Timestamps** follow the `_time` and `_raw` convention. `_time` is UTC in RFC 3339 format. `_raw` keeps the source value. A rollout `timestamp` is a UTC string with milliseconds. A history `ts` is Unix seconds. A session index `updated_at` is an RFC 3339 string. Kangal reads it as a rollout `timestamp`. A thread column is Unix seconds, or Unix milliseconds when the name ends in `_ms`. A time outside the years 0 to 9999 in UTC has `_raw` and `<name>_error` set to `out of range`, and no `_time`. A rollout `timestamp` with an offset, such as `9999-12-31T23:59:59-05:00`, can be in that range as written and outside it in UTC. File times are Unix nanoseconds in `_raw`.
+- **Timestamps** follow the `_time` and `_raw` convention. `_time` is UTC in RFC 3339 format. `_raw` keeps the source value. A time outside the years 0 to 9999 in UTC has `_raw` and `<name>_error` set to `out of range`, and no `_time`. The source formats are:
+    - A rollout `timestamp` is a UTC string with milliseconds. A rollout `timestamp` with an offset, such as `9999-12-31T23:59:59-05:00`, can be in that range as written and outside it in UTC.
+    - A history `ts` is Unix seconds.
+    - A session index `updated_at` is an RFC 3339 string. Kangal reads it as a rollout `timestamp`.
+    - A thread column is Unix seconds, or Unix milliseconds when the name ends in `_ms`.
+    - File times are Unix nanoseconds in `_raw`.
 - **Local time.** The date folders and the time in a rollout file name are in local time, not UTC. Kangal does not read them as times. Use the line `timestamp`.
-- **Output volume.** Rollouts can be hundreds of megabytes, and one line can be several megabytes. Plan storage for this. Kangal reads one line at a time. The read buffer is 1 MiB. A longer line is read in parts and joined into one copy. Peak memory is a small multiple of the longest line, plus the 1 MiB read buffer, because Kangal keeps the parts, the joined line, the decoded value and the record of one line.
+- **Output volume.** Rollouts can be hundreds of megabytes, and one line can be several megabytes. Plan storage for this. Kangal reads one line at a time. The read buffer is 1 MiB. Kangal reads a longer line in parts and joins the parts into one copy. Peak memory is a small multiple of the longest line, plus the 1 MiB read buffer. The reason is that, for one line, Kangal keeps the parts, the joined line, the decoded value and the record.
 - **Secrets.** Rollouts, history and thread rows contain prompt text and tool output verbatim. They can contain secret values.
 
 ## Field reference
@@ -181,7 +202,7 @@ The physical line, counted from 1. Blank lines count. Use it with `sed -n '<numb
 
 **Source:** Rollout file name
 
-The thread UUID in `rollout-<time>-<uuid>.jsonl`. Rollout records only. It is not present when the file name has another form. The file is still collected. It joins every line of the file to its thread.
+The thread UUID in `rollout-<time>-<uuid>.jsonl`. Rollout records only. The field joins every line of the file to its thread. It is not present when the file name has another form. Kangal still collects the file.
 
 ### `data.rollout_id_from_path`
 
@@ -193,13 +214,21 @@ The part after `_` in the file name. Present only for a rollout that Codex wrote
 
 **Source:** The JSON line, as Codex wrote it
 
-The whole line. Kangal keeps the keys of the source and adds none. Current rollout lines have `timestamp`, `ordinal`, `type`, `payload` and, for some `response_item` lines, `metadata`.[^2] The `type` values include `session_meta`, `turn_context`, `response_item`, `event_msg`, `compacted` and `token_usage_record`. `session_meta.payload` can hold `id`, `cwd`, `originator`, `cli_version`, `source`, `model_provider` and `git`.[^3] A `source` of `exec` can show non-interactive use. `turn_context.payload` can hold `approval_policy`, the sandbox settings, and `model`.[^3] A `function_call` is what the model proposed. The matching `function_call_output` is a recorded claim. Neither proves that the command ran as written. Child and subagent rollouts, and `compacted` records, can repeat much of the parent thread. Kangal does not remove duplicates. A history `entry` has `session_id`, `ts` and `text`.[^4] A session index `entry` has `id`, `thread_name` and `updated_at`.[^12] The module keeps any other source key.
+The whole line. Kangal keeps the keys of the source and adds none.
+
+Current rollout lines have `timestamp`, `ordinal`, `type`, `payload` and, for some `response_item` lines, `metadata`.[^2] The `type` values include `session_meta`, `turn_context`, `response_item`, `event_msg`, `compacted` and `token_usage_record`. `session_meta.payload` can hold `id`, `cwd`, `originator`, `cli_version`, `source`, `model_provider` and `git`.[^3] A `source` of `exec` can show non-interactive use. `turn_context.payload` can hold `approval_policy`, the sandbox settings, and `model`.[^3]
+
+A `function_call` is what the model proposed. The matching `function_call_output` is a recorded claim. Neither proves that the command ran as written.
+
+Child and subagent rollouts, and `compacted` records, can repeat much of the parent thread. Kangal does not remove duplicates.
+
+A history `entry` has `session_id`, `ts` and `text`.[^4] A session index `entry` has `id`, `thread_name` and `updated_at`.[^12] The module keeps any other source key.
 
 ### `data.timestamp_time`, `data.timestamp_raw`, `data.timestamp_error`
 
 **Source:** `entry.timestamp` of a rollout line
 
-`timestamp_time` is the parsed time in UTC. `timestamp_raw` is the source value. `timestamp_error` is the reason when the value is not a string or does not parse, or `out of range` when the time in UTC is outside the years 0 to 9999. In that case there is no `timestamp_time`. A line with no `timestamp`, or a `null` one, has none of the three keys.
+`timestamp_time` is the parsed time in UTC. `timestamp_raw` is the source value. `timestamp_error` is the reason when the value is not a string or does not parse, or `out of range` when the time in UTC is outside the years 0 to 9999. In that case, the record has no `timestamp_time`. A line with no `timestamp`, or a `null` one, has none of the three keys.
 
 ### `data.updated_at_time`, `data.updated_at_raw`, `data.updated_at_error`
 
@@ -211,7 +240,7 @@ The same rules as for [`data.timestamp_time`](#datatimestamp_time-datatimestamp_
 
 **Source:** `entry.ts` of a history line
 
-`ts_time` is the time in UTC. `ts_raw` is the source number. `ts_error` is the reason when `ts` is not an integer or is outside the years 0 to 9999 (`out of range`). A `ts` with the value `null` is not a number, so the record has `ts_raw` set to `null` and `ts_error`. This is different from a rollout `timestamp`, where `null` gives none of the three keys. A line with no `ts` has none of the three keys.
+`ts_time` is the time in UTC. `ts_raw` is the source number. `ts_error` is the reason when `ts` is not an integer or is outside the years 0 to 9999 (`out of range`). A `ts` with the value `null` is not a number, so the record has `ts_raw` set to `null` and `ts_error`. A rollout `timestamp` is different: there, `null` gives none of the three keys. A line with no `ts` has none of the three keys.
 
 ### `data.parse_error`
 
@@ -241,13 +270,13 @@ Only when the row has a value that JSON cannot carry. See Data formatting.
 
 **Source:** The column with the same name, without `_time`
 
-The time in UTC. A `_raw` key next to it keeps the integer from the database. When the value is out of range, there is an `_error` key set to `out of range` and no `_time` key. When the value is not an integer, for example text, a real number or bytes, `_raw` has the value as in `thread`, `_error` is `the value is not an integer`, and there is no `_time` key. A real number that is infinite has `_error` set to `out of range`. A column that is `NULL` or not in the table has none of these keys.
+The time in UTC. A `_raw` key next to it keeps the integer from the database. When the value is out of range, the record has an `_error` key set to `out of range` and no `_time` key. When the value is not an integer, for example text, a real number or bytes, `_raw` has the value as in `thread`. `_error` is then `the value is not an integer`, and the record has no `_time` key. A real number that is infinite has `_error` set to `out of range`. A column that is `NULL` or not in the table has none of these keys.
 
 ### `data.database_sha1`, `data.database_original_length`, `data.wal_sha1`, `data.wal_original_length`, `data.shm_sha1`, `data.shm_original_length`, `data.journal_sha1`, `data.journal_original_length`
 
 **Source:** The staged copy of each database file
 
-On `thread` and `state_database` records. The SHA-1 and the length of the bytes that Kangal copied. A sidecar file that does not exist, or that is a symbolic link, has no keys. Use them to match the copy with the file on the host. The `collection_error` record of a failed database also has the keys of each file that Kangal copied in full. A file that Kangal could not copy has no keys, and the error names it.
+On `thread` and `state_database` records. The SHA-1 and the length of the bytes that Kangal copied. A sidecar file that does not exist, or that is a symbolic link, has no keys. Use the keys to match the copy with the file on the host. The `collection_error` record of a failed database also has the keys of each file that Kangal copied in full. A file that Kangal could not copy has no keys, and the error names it.
 
 ### `data.sidecars_not_used`
 
@@ -271,7 +300,13 @@ On `state_database` records. The number of rows that Kangal read from the `threa
 
 **Source:** `fstat` of the open file
 
-`jsonl_file` and `state_database` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the file. On a `jsonl_file` record, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read. `logical_size` is the size at the open; Kangal reads up to this size, so a line that Codex appends after the open is not read. When the open failed, the object comes from the `fstatat` that Kangal made before the open, and `source` is `fstatat`. On a `state_database` record, the object describes the database file at the copy. `uid` and `owner_user` are context only. They do not set `username`. `modified_time` is the last write, `changed_time` the last change of the inode, and `birth_time` the creation time on APFS. `sha1` in the object is the same value as `content_sha1` (`jsonl_file`) or `database_sha1` (`state_database`), only after a whole read or copy.
+`jsonl_file` and `state_database` records. The [file metadata object](../../output/record-schema.md#file-metadata-object) of the file.
+
+On a `jsonl_file` record, `source` is `fstat`: the object describes the descriptor whose bytes Kangal read. `logical_size` is the size at the open. Kangal reads up to this size, so Kangal does not read a line that Codex appends after the open. When the open failed, the object comes from the `fstatat` that Kangal made before the open, and `source` is `fstatat`.
+
+On a `state_database` record, the object describes the database file at the copy.
+
+`uid` and `owner_user` are context only. They do not set `username`. `modified_time` is the last write, `changed_time` the last change of the inode, and `birth_time` the creation time on APFS. `sha1` in the object is the same value as `content_sha1` (`jsonl_file`) or `database_sha1` (`state_database`), only after a whole read or copy.
 
 ### `data.content_sha1`
 
@@ -289,13 +324,17 @@ Per file. `line_count` is the number of physical lines, and it matches `wc -l` e
 
 **Source:** The failed open or read
 
-On a `jsonl_file` record when Kangal could not open the file, or the file changed before the open, or the read stopped. The lines that Kangal emitted before the failure stay. On a `state_database` record when Kangal copied the database and could not read the `threads` table, for example because the table does not exist or the copy is not a valid database. The `thread` records that Kangal emitted before the failure stay. The rows that Kangal did not read are not in the output, so `evidence_partial` is `true`. The status has `read_errors` and an issue of kind `read`.
+On a `jsonl_file` record when Kangal could not open the file, or the file changed before the open, or the read stopped. The lines that Kangal emitted before the failure stay.
+
+On a `state_database` record when Kangal copied the database and could not read the `threads` table, for example because the table does not exist or the copy is not a valid database. The `thread` records that Kangal emitted before the failure stay. The rows that Kangal did not read are not in the output, so `evidence_partial` is `true`. The status has `read_errors` and an issue of kind `read`.
 
 ### `data.path`, `data.reason`, `data.symlink_target`, `data.symlink_target_error`
 
 **Source:** Kangal
 
-On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed. The `excluded_entry` record of a home that macOS protects also has `read_error` and `uf_datavault`. `read_error` is `<stage>: <error>`, where the stage is `lstat` or `open`. After a failed open, the record also has `file`, the [file metadata object](../../output/record-schema.md#file-metadata-object) of the `lstat` of the home. When Kangal could not read the file flags, the record has `uf_datavault_error`, and `uf_datavault` is `null`. When EPERM on a home stays a failure, its `collection_error` record has `uf_datavault_error` if Kangal could not read the file flags.
+On `excluded_entry` records. `symlink_target` is the target that Kangal read without following the link. `symlink_target_error` replaces it when the read of the link failed.
+
+The `excluded_entry` record of a home that macOS protects also has `read_error` and `uf_datavault`. `read_error` is `<stage>: <error>`, where the stage is `lstat` or `open`. After a failed open, the record also has `file`, the [file metadata object](../../output/record-schema.md#file-metadata-object) of the `lstat` of the home. When Kangal could not read the file flags, the record has `uf_datavault_error`, and `uf_datavault` is `null`. When EPERM on a home stays a failure, its `collection_error` record has `uf_datavault_error` if Kangal could not read the file flags.
 
 ### `data.accounts_excluded`
 
@@ -411,7 +450,7 @@ The lines that did not decode and that a record keeps as raw bytes. It does not 
 
 **Source:** Derived
 
-The rollout lines that have no `timestamp` key, or a `timestamp` that is `null`. A legacy file has many. These lines use the collection time as `event_time`. A line with a `timestamp` that Kangal cannot use has `timestamp_error`, and this counter does not count it. History lines are not counted. It does not set `partial`.
+The rollout lines that have no `timestamp` key, or a `timestamp` that is `null`. A legacy file has many such lines. These lines use the collection time as `event_time`. A line with a `timestamp` that Kangal cannot use has `timestamp_error`, and this counter does not count it. This counter does not count history lines. It does not set `partial`.
 
 ### `data.read_errors`
 
@@ -427,11 +466,13 @@ The `.jsonl.zst` rollouts. Kangal does not decode them. It sets `partial`, and e
 
 ## Retention period
 
-A user, or the `codex delete` command, removes a thread.[^10] Codex moves the rollout of an archived thread to `archived_sessions/`.[^11] `history.jsonl` is trimmed by `history.max_bytes`.[^4] <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span> This page does not state whether Codex removes old rollouts by itself.
+A user, or the `codex delete` command, removes a thread.[^10] Codex moves the rollout of an archived thread to `archived_sessions/`.[^11] `history.max_bytes` trims `history.jsonl`.[^4] <span class="chip chip--warning" style="background-color:#c25100;color:#ffffff;font-weight:700;">Further research needed</span> This page does not state whether Codex removes old rollouts by itself.
 
 ## Example output
 
-The examples are records from a unit-test fixture, not from a live host. The paths, names and identifiers are invented. The `thread` record has only five columns, and the status record is from a run that had no other files. A run on a live host has more columns and keys. The `file` objects have the keys and value types of a live run of this version; `accessed_time` repeats the fixture modification time. Further research needed: a live record for each kind.
+The examples are records from a unit-test fixture, not from a live host. The paths, names and identifiers are invented. The `thread` record has only five columns, and the status record is from a run that had no other files. A run on a live host has more columns and keys.
+
+The `file` objects have the keys and value types of a live run of this version. `accessed_time` repeats the fixture modification time. Further research needed: a live record for each kind.
 
 A `transcript_entry` record for a `turn_context` line.
 

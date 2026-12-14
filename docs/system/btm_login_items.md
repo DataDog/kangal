@@ -68,7 +68,12 @@ A BTM store record also has `data.uf_datavault_error` when the error is EPERM an
 
 One record for each candidate store path that does not exist. Most homes have no legacy store. No evidence is missing. `data.path` gives the path, and `data.reason` is `absent`. The record uses the collection time as `event_time`.
 
-A path that macOS protects also gets an `excluded_entry` record. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path that macOS protects also gets an `excluded_entry` record. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects):
+
+| Path | `data.reason` | Counter |
+|---|---|---|
+| A path with the `UF_DATAVAULT` flag: a data vault | "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it" | `data_vaults_excluded` |
+| A path with no flag, when Kangal runs as root with Full Disk Access: protected by macOS | "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it" | `protected_by_macos_excluded` |
 
 Kangal applies these rules at these steps:
 
@@ -98,29 +103,28 @@ A failed GeneratedUID-to-account-name lookup adds an issue of kind `enrichment` 
 
 ## Data formatting
 
-- **BTM archive:** decoded with `howett.net/plist` into maps and arrays. UID references are preserved with `uid` and `class_name` metadata where possible.
+- **BTM archive:** Kangal decodes the archive with `howett.net/plist` into maps and arrays. Where possible, Kangal keeps UID references with `uid` and `class_name` metadata.
 - **Bookmarks:** top-level `bookmark` contains `path`, `paths`, `length`, `sha1`, and `base64`.
-- **Signing:** when a login item path can be resolved, the collector uses the
-  collection-scoped code-signing service and exposes `code_signing`. A valid
-  absolute canonical `executable_path` is assessed first. Otherwise, the
-  collector falls back to the primary item path. For an app bundle, the shared
-  bundle-metadata service safely resolves the executable from
-  `Contents/Info.plist` and rejects an unsafe `CFBundleExecutable` value.
-  Repeated file requests share bounded work only inside the current
-  collection. `team_id` comes from the BTM record itself on modern records
-  (`team_id_source: btm_record`); when absent it is backfilled from code-signing
-  metadata (`team_id_source: codesign`).
-- **Fallback records:** legacy fallback records and modern structural errors use `source_type: btm_unreconciled_object`. Use the source path and version fields to identify the store.
+- **Signing:** when Kangal can resolve a login item path, it uses the
+  collection-scoped code-signing service and writes the result to `code_signing`.
+  Kangal assesses a valid absolute canonical `executable_path` first. Otherwise,
+  it uses the primary item path. For an app bundle, the shared bundle-metadata
+  service safely resolves the executable from `Contents/Info.plist` and rejects
+  an unsafe `CFBundleExecutable` value. Repeated file requests share bounded
+  work only inside the current collection. On modern records, `team_id` comes
+  from the BTM record (`team_id_source: btm_record`). When the record has no
+  team ID, Kangal uses the code-signing metadata (`team_id_source: codesign`).
+- **Fallback records:** legacy fallback records and modern structural errors use `source_type: btm_unreconciled_object`. To identify the store, use the source path and version fields.
 
 Forensic considerations:
 
-- The source BTM files are never modified.
+- Kangal never modifies the source BTM files.
 - Legacy `container` and both schemas' `item` hold archive object snapshots. Modern `container` is a string. `archive` holds a file summary.
-- **Legacy** records use the deepest/last `.app` path from the bookmark blob for `path` and keep all candidates in `bookmark.paths`.
-  The name uses the path basename without `.app`. **Modern** records first use the item's `NSURL` for `path`.
-  An empty source name uses the path basename without `.app`.
-- Kangal derives `enabled`/`enabled_state`/`autorun` from BTM `userElection` (legacy) or the `disposition` bitfield (modern). Kangal keeps the native value. Unknown legacy elections have no `enabled`, `autorun`, or `enabled_source`.
-- The same physical item commonly appears once per versioned system file. Records are **not** deduplicated; use `btm_store_version` to filter to the live store (highest version present).
+- Legacy records use the deepest/last `.app` path from the bookmark blob for `path` and keep all candidates in `bookmark.paths`.
+  The name is the path basename without `.app`. Modern records use the item's `NSURL` for `path` first.
+  When the source name is empty, the name is the path basename without `.app`.
+- Kangal derives `enabled`/`enabled_state`/`autorun` from BTM `userElection` (legacy) or the `disposition` bitfield (modern), and keeps the native value. Unknown legacy elections have no `enabled`, `autorun`, or `enabled_source`.
+- The same physical item usually appears once in each versioned system file. Kangal does not remove duplicate records. To filter to the live store, use `btm_store_version` (the highest version present).
 
 ## Field reference
 
@@ -177,7 +181,7 @@ The failure text of the failed source, as `<stage>: <error>`. For `dscl`, the st
 - `decode`: Kangal cannot decode the output.
 - `list GeneratedUID`: the GeneratedUID list failed.
 
- For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
+For `/Users`, the stage is `list`. For a BTM store, the stage is `lstat` or `read`. For a `dscl` failure, the text can include the `dscl` standard error. Included only on `collection_error` records.
 
 The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in quotes. Other bytes follow `stderr_base64:` as base64.
 
@@ -191,13 +195,13 @@ The text keeps all of the standard error. Valid UTF-8 text follows `stderr:` in 
 
 **Source:** BTM archive or Kangal derivation
 
-Canonical BTM file path. Kangal includes this field on parsed records. Kangal does not include this field on `file` errors.
+Canonical BTM file path. Kangal includes this field on parsed records, but not on `file` errors.
 
 ### `data.source_home`
 
 **Source:** BTM archive or Kangal derivation
 
-Target user home. Kangal includes this field only when the target has a home. It is also on a BTM store `collection_error` record. It is also on the `excluded_entry` record of a store that macOS protects.
+Target user home. Kangal includes this field only when the target has a home. The field is also on a BTM store `collection_error` record and on the `excluded_entry` record of a store that macOS protects.
 
 ### `data.btm_store_version`
 
@@ -239,7 +243,7 @@ Item participation. False on unresolved references and container-only records. K
 
 **Source:** BTM archive or Kangal derivation
 
-Derived identifier/UID match key. Kangal does not include this field when no usable identifier exists. This does not remove duplicate records.
+Derived identifier/UID match key. Kangal does not include this field when no usable identifier exists. Kangal does not use this key to remove duplicate records.
 
 ### `data.source_mismatch_reason`
 
@@ -329,7 +333,7 @@ Derived enabled state. Kangal does not include this field for unknown legacy ele
 
 **Source:** BTM archive or Kangal derivation
 
-Same value and field condition as `enabled`. This is BTM state, not proof of execution.
+Same value and field condition as `enabled`. The value is BTM state. It does not prove execution.
 
 ### `data.enabled_source`
 
@@ -467,25 +471,25 @@ Item snapshot. Kangal includes this field on modern items and legacy records wit
 
 **Source:** BTM archive or Kangal derivation
 
-Archive summary. Kangal includes this field on parsed records and on the `file` record of a parsed store. Kangal does not include this field on file errors.
+Archive summary. Kangal includes this field on parsed records and on the `file` record of a parsed store, but not on file errors.
 
 ### `data.archive.object_count`
 
 **Source:** BTM archive or Kangal derivation
 
-Number of archive objects. Always in summary.
+Number of archive objects. Always in `archive`.
 
 ### `data.archive.file_sha1`
 
 **Source:** BTM archive or Kangal derivation
 
-SHA-1 of BTM file bytes. Always in summary.
+SHA-1 of BTM file bytes. Always in `archive`.
 
 ### `data.archive.file_length`
 
 **Source:** BTM archive or Kangal derivation
 
-BTM file byte count. Always in summary.
+BTM file byte count. Always in `archive`.
 
 ### `data.archive.archiver`
 
@@ -602,7 +606,7 @@ The resolved object of the UID, at any depth. It is absent when the object has i
 
 **Source:** BTM archive or Kangal derivation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the BTM store, from its `lstat`. On parsed records and on `file` records. Also on the `collection_error` record of a store that Kangal can `lstat` but cannot read. It is also on the `excluded_entry` record of a store that macOS protects at the read.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the BTM store, from its `lstat`. On parsed records and `file` records. Also on the `collection_error` record of a store that Kangal can `lstat` but cannot read, and on the `excluded_entry` record of a store that macOS protects at the read.
 
 ### `data.file.symlink_target` and `data.file.symlink_target_error`
 
@@ -698,7 +702,7 @@ Why Kangal did not read the store content. See [`file`](#file) for the causes. O
 
 **Source:** Kangal derivation
 
-`true` when a read stops after some bytes: the record keeps only these bytes. Only on `collection_error` records of stage `read`.
+`true` when a read stops after some bytes. The record then keeps only these bytes. Only on `collection_error` records of stage `read`.
 
 ### `data.raw_btm_prefix_sha1`
 
@@ -843,8 +847,7 @@ Original bytes in base64.
 
 These selected-field excerpts use example identifiers. No current live or fixture provenance record is available for these examples.
 They do not include `collection_id`, `canonical_source_path`, `file`, `archive`, and `item`.
-The legacy excerpt also does not include `container`, `source_home`, and `team_id_source: codesign`. The legacy bookmark bytes contain two synthetic paths for the path parser. They
-are not a macOS bookmark. The length and SHA-1 match these bytes.
+The legacy excerpt also does not include `container`, `source_home`, and `team_id_source: codesign`. The legacy bookmark bytes contain two synthetic paths for the path parser. They are not a macOS bookmark. The length and SHA-1 match these bytes.
 
 ### Modern system store (`btm_system_store`)
 

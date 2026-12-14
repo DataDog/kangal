@@ -14,7 +14,7 @@ Shell startup files can hold commands for persistence. File content does not pro
 
 ### What Kangal collects
 
-Kangal reads system and user startup candidates and follows selected static references without executing commands. It does not model shell conditionals or inherited environment state. Kangal reads each file whole. It has no limit on the depth or the number of references. Each path goes into the queue one time only, so a cycle of references stops. A chain of links whose paths keep growing stops at the system link limit (`ELOOP`) or the path length limit, as a read error.
+Kangal reads system and user startup candidates. It follows selected static references and does not execute commands. It does not model shell conditionals or inherited environment state. Kangal reads each file whole. It has no limit on the depth or the number of references. Each path goes into the queue one time only, so a cycle of references stops. A chain of links whose paths keep growing stops at the system link limit (`ELOOP`) or the path length limit, as a read error.
 
 The separate `ZDOTDIR` lookup reads the whole regular file. It follows dotfile symlinks that point to regular files. Kangal emits a `collection_error` record with the stage `zdotdir_lookup` for a device or a FIFO. Kangal keeps the previous directory for that lookup and does not parse incomplete bytes.
 
@@ -26,7 +26,7 @@ The discriminator is `data.record_kind`.
 
 ### `file`
 
-One startup candidate or referenced file. Some paths have a file record although Kangal did not read them. This is a file that Kangal could not stat or read. Such a record has `read_error` and `evidence_partial: true`.
+One startup candidate or referenced file. A file that Kangal could not stat or read also has a file record. Such a record has `read_error` and `evidence_partial: true`.
 
 ### `collection_error`
 
@@ -49,7 +49,7 @@ A path that macOS protects also gets an `excluded_entry` record. Kangal uses the
 - The no-follow `lstat` of a candidate file directly in a home that is not searchable. `path` is the home, and `read_error` is `lstat: <error>`. Kangal reads the file flags of the home. The record also has `unchecked_files` and `home_user`, as the `collection_error` record of such a home has.
 - The `ZDOTDIR` lookup read of the `.zshenv` file of a home. When the home is also not searchable, Kangal writes only the record of the home. That record then has `zdotdir_lookup_error`. Otherwise `path` is the `.zshenv` file, and `read_error` is `zdotdir_lookup: <error>`. When Kangal cannot read the file flags of the file and the home has the `UF_DATAVAULT` flag, `path` is the home.
 
-A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. When Kangal runs as root with Full Disk Access, a path with no flag is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
 The record also has `uf_datavault`. When Kangal could not read the file flags, `uf_datavault` is `null` and the record has `uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue. In all other cases, EPERM stays a failure and sets `partial`. When Kangal could not read the file flags, the `collection_error` record then has `uf_datavault_error`.
 
@@ -76,8 +76,8 @@ The `source_issues` kinds of this module are the home discovery kinds (see [Home
 
 ## Data formatting
 
-- **File content** (`data.content_*`): present whenever content was successfully read. `content_sha1` and `content_size` accompany the content; records where content is intentionally not read (`read_error` set) carry no `content_*` fields. A read that fails after some bytes keeps them in the `content_*` prefix fields. UTF-8 content (the normal case) is emitted verbatim in `content_raw`; non-UTF-8 content as `content_base64` with `content_binary: true`. A read that completes keeps the whole file.
-- **Timestamps**: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
+- File content (`data.content_*`): present when Kangal read the content. `content_sha1` and `content_size` come with the content. Records where Kangal does not read the content by design (`read_error` set) have no `content_*` fields. When a read fails after some bytes, Kangal keeps those bytes in the `content_*` prefix fields. Kangal emits UTF-8 content (the normal case) verbatim in `content_raw`. It emits non-UTF-8 content as `content_base64` with `content_binary: true`. A read that completes keeps the whole file.
+- Timestamps: `event_time` is RFC3339Nano UTC. `data.file` is the [file metadata object](../output/record-schema.md#file-metadata-object), with `<name>_time` and `<name>_time_raw` for each file time.
 
 ## Field reference
 
@@ -233,13 +233,13 @@ Paths from source directives and environment assignments. A path does not prove 
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-On file records, directives with unknown targets; each object has `directive`, `reason`, and `kind`. The status gives the count in `unresolved_references_count`. An unresolved reference does not prove that the target exists.
+On file records, directives with unknown targets. Each object has `directive`, `reason`, and `kind`. The status gives the count in `unresolved_references_count`. An unresolved reference does not prove that the target exists.
 
 ### `data.content_raw`
 
 **Source:** Shell startup candidate, static reference, or collection result
 
-Captured UTF-8 content. Used instead of base64; not included on read failure.
+Captured UTF-8 content. Used instead of base64. Not included on read failure.
 
 ### `data.content_base64`
 
@@ -281,7 +281,7 @@ Reason content is unavailable. Included on failure. A stat failure, a read failu
 
 **Source:** Collection result
 
-Only the `collection_error` record of a home that is not searchable, or the `excluded_entry` record of a home that macOS protects, has this field. The candidate startup paths of the home that Kangal did not check, including the paths under `ZDOTDIR`. List of strings.
+The candidate startup paths of the home that Kangal did not check, including the paths under `ZDOTDIR`. List of strings. Only the `collection_error` record of a home that is not searchable, or the `excluded_entry` record of a home that macOS protects, has this field.
 
 ### `data.read_error`, `data.uf_datavault`, `data.uf_datavault_error`, `data.zdotdir_lookup_error` on `excluded_entry`
 
@@ -501,11 +501,11 @@ Reference kind. File records only.
 
 ## Retention period
 
-Shell startup files persist on disk indefinitely until removed or edited. There is no automatic expiry; their content (and modification time) is the artifact.
+Shell startup files stay on disk until someone removes or edits them. They do not expire automatically. Their content and modification time are the artifact.
 
 ## Example output
 
-**Example provenance:** Illustrative record; provenance is unverified. The content shows a referenced file. This is not evidence from a verified live run.
+**Example provenance:** Illustrative record. Its provenance is unverified. The content shows a referenced file. This is not evidence from a verified live run.
 
 ```json
 {

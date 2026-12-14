@@ -36,7 +36,7 @@ The last record of the collection. The [status record](../output/status-record.m
 
 ## Data formatting
 
-- **Text fields** (`user`, `line`, `host`): the text before the first NUL byte of the field. When the text is not correct UTF-8, Kangal writes `<name>_base64` and does not write `<name>`. If a byte after the first NUL byte is not zero, Kangal writes the bytes from the first NUL byte to the end of the field, including that NUL byte, in `<name>_residue_base64`.
+- **Text fields** (`user`, `line`, `host`): the text before the first NUL byte of the field. When the text is not correct UTF-8, Kangal writes `<name>_base64` and does not write `<name>`. If a byte after the first NUL byte is not zero, Kangal writes `<name>_residue_base64`. This field holds the bytes from the first NUL byte to the end of the field, including that NUL byte.
 - **Bytes of the slot**: `entry_base64` holds all 628 bytes of the slot. `entry_sha1` is the SHA-1 of these bytes, and `entry_original_length` is their number. `user_base64`, `user_residue_base64`, `id_base64`, `line_base64`, `line_residue_base64`, `host_base64`, `host_residue_base64`, `alignment_padding_base64` and `reserved_base64` are parts of the same slot. These fields have no `_sha1` or `_original_length` field. Use `entry_sha1` and `entry_original_length` to identify all of their bytes.
 - **Time values**: `entry_time` is UTC RFC 3339 from `ut_tv`. `ut_tv` contains Unix seconds as a signed 32-bit value, and microseconds. `entry_time_raw` and `entry_time_usec_raw` keep the source values. The seconds value has 32 bits. Thus a value after 2038 can show as a date before 1970.
 - **Type codes**: `ut_type` keeps the code and `ut_type_label` gives the `<utmpx.h>` name.[^1]
@@ -241,13 +241,13 @@ The cause when Kangal could not decode all of the slot. The slot has less than 6
 
 **Source:** Derived — the number of bytes read, or the `fstat` size
 
-The file length at collection time. Usually it is the number of bytes that Kangal read. If Kangal could not read all of the file, it is the higher of 2 values. These values are the number of bytes that Kangal read, and `st_size` from `fstat`. Kangal counts the slots that it did not read in `entries_skipped`.
+The file length at collection time. Usually this length is the number of bytes that Kangal read. If Kangal could not read all of the file, the length is the higher of 2 values: the number of bytes that Kangal read, and `st_size` from `fstat`. Kangal counts the slots that it did not read in `entries_skipped`.
 
 ### `data.file`
 
 **Source:** `fstat` of the descriptor that Kangal read, and the SHA-1 of all file bytes
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the utmpx file. `source` is `fstat`. `sha1` is the SHA-1 of all the bytes that Kangal read. Kangal does not write `sha1` when Kangal could not read all of the file. On a usual system, `mode` is `33188` (octal `0100644`), `uid` is `0` (`root`) and `gid` is `1` (`daemon`). A different `mode`, owner or `inode` in a subsequent collection can show that a person or program changed the file, or put a different file at the path. Each `utmpx_entry` record has a copy of the same object.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the utmpx file. `source` is `fstat`. `sha1` is the SHA-1 of all the bytes that Kangal read. Kangal does not write `sha1` when it could not read all of the file. On a usual system, `mode` is `33188` (octal `0100644`), `uid` is `0` (`root`) and `gid` is `1` (`daemon`). A different `mode`, owner or `inode` in a subsequent collection can show that a person or program changed the file, or put a different file at the path. Each `utmpx_entry` record has a copy of the same object.
 
 ### `data.source`
 

@@ -10,17 +10,19 @@
 
 ### Evidence context
 
-Pluggable Authentication Modules (PAM) decide how macOS checks a user for `sudo`, `su`, `sshd`, `login`, the screen saver and other services. A policy file lists rules for a service. Each rule names a PAM module, which is a Mach-O file that OpenPAM loads. A changed rule or a planted module can bypass authentication or steal passwords. This is MITRE ATT&CK technique T1556.003.[^1][^2]
+Pluggable Authentication Modules (PAM) decide how macOS checks a user for `sudo`, `su`, `sshd`, `login`, the screen saver and other services. A policy file lists rules for a service. Each rule names a PAM module, which is a Mach-O file that OpenPAM loads. A changed rule or a planted module can bypass authentication or steal passwords. These changes are MITRE ATT&CK technique T1556.003.[^1][^2]
 
-OpenPAM looks for the policy of a service in seven places and uses the first file that has rules for the service. The managed path comes first. It can hide `/private/etc/pam.d`.[^2] Since macOS 14, the stock `sudo` file starts with `auth include sudo_local`. The file `sudo_local` is not part of the system image and survives updates, so it is a place for local changes, for example Touch ID for `sudo`.[^3]
+OpenPAM looks for the policy of a service in seven places and uses the first file that has rules for the service. The managed path comes first and can hide `/private/etc/pam.d`.[^2] Since macOS 14, the stock `sudo` file starts with `auth include sudo_local`. The file `sudo_local` is not part of the system image and survives updates, so it is a place for local changes, for example Touch ID for `sudo`.[^3]
 
 ### What Kangal collects
 
-Kangal reads every entry of each policy directory and each `pam.conf` file that exists. It keeps the full bytes. It splits the text into logical lines the way OpenPAM does, and it emits one record for each rule. For each module name in a rule, it finds the file that OpenPAM would load. Kangal also lists every file in the module directories, also when no rule uses it. For each module file, it adds the SHA-1 and the code-signing data.
+Kangal reads every entry of each policy directory and each `pam.conf` file that exists. It keeps the full bytes. It splits the text into logical lines the way OpenPAM does, and it emits one record for each rule. For each module name in a rule, it finds the file that OpenPAM would load. Kangal also lists every file in the module directories, even when no rule uses it. For each module file, it adds the SHA-1 and the code-signing data.
 
-Kangal reads the files on disk. It does not show which process loaded a module. It does not compute the effective chain of a service: it does not expand `include` rules, use the `other` service, or decide which file wins. Use `policy_search_rank` and `include_target` for that. Kangal does not follow symbolic links. A module that exists only in the dyld shared cache has `module_resolution_state: not_found`. All 19 stock modules were on disk on the tested host (macOS 26.7.2).
+Kangal reads the files on disk. It does not show which process loaded a module. It does not compute the effective chain of a service. It does not expand `include` rules, use the `other` service, or decide which file wins. To find the effective chain, use `policy_search_rank` and `include_target`.
 
-Kangal keeps module arguments and raw lines as they are. Policy files are readable by all local users, and the stock arguments contain no secrets. A third-party module can use an argument that holds a secret. Kangal does not change or hide it.
+Kangal does not follow symbolic links. A module that exists only in the dyld shared cache has `module_resolution_state: not_found`. All 19 stock modules were on disk on the tested host (macOS 26.7.2).
+
+Kangal keeps module arguments and raw lines as they are. All local users can read policy files, and the stock arguments contain no secrets. A third-party module can use an argument that holds a secret. Kangal does not change or hide such an argument.
 
 ### Sources
 
@@ -40,7 +42,7 @@ A `pam_d` root is a directory. Each entry is a service, and the file name is the
 
 ### Requirements
 
-Root is not necessary on the tested host. A user without privileges read `/private/etc/pam.d`, `/usr/lib/pam` and every module file, and ran the code-signing check. The managed path can need root on other hosts. When Kangal cannot open or list an existing root or module directory, the run is partial. A root or module directory with a symbolic link in its path is excluded and does not make the run partial. A path that does not exist is not an error.
+Root is not necessary on the tested host. A user without privileges read `/private/etc/pam.d`, `/usr/lib/pam` and every module file, and ran the code-signing check. The managed path can need root on other hosts. When Kangal cannot open or list an existing root or module directory, the run is partial. Kangal excludes a root or module directory with a symbolic link in its path. This exclusion does not make the run partial. A path that does not exist is not an error.
 
 Full Disk Access was not necessary on the tested host.
 
@@ -50,7 +52,13 @@ Full Disk Access was not necessary on the tested host.
 - **`include`.** An `include` rule pulls in the rules of another service through the same search order. On a stock host, `sudo` includes `sudo_local`. Follow `include_target` to the `pam_policy_file` of that service. A new `include` of a service that is not part of the system is a lead.
 - **`parse_error`.** OpenPAM fails the whole service when one line is not valid. Stock files have no parse error.
 - **Modules outside `/usr/lib/pam`.** A rule with `module_in_standard_directory: false` loads code from a place that root can change, for example `/usr/local/lib/pam`. An absolute module path in `/usr/lib/pam` has `module_in_standard_directory: true`. The stock rules use bare names, so an absolute path is unusual but is not a lead alone.
-- **Signing.** Read `signing.error` first. When it is present, the check failed, and `signing.signed` and `signing.adhoc` are absent. A referenced module with `platform_signed: false`, `signing.adhoc: true` or `signing.signed: false` is not an Apple platform module. `platform_signed` comes from `codesign --verify -R=anchor apple`, not from the authority names. A self-signed certificate can have the name `Software Signing`. `platform_signature_status` tells the two cases apart: `invalid` is a file that was changed after it was signed, and `non_apple` is a valid signature without the Apple anchor. A module with `signing.signed: false` and `signing.adhoc: false` has no signature, and it has no `platform_signed`. Apple Silicon requires a signature, so a planted module is often ad hoc signed. A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
+- **Signing.** Read `signing.error` first. When it is present, the check failed, and `signing.signed` and `signing.adhoc` are absent.
+    - A referenced module with `platform_signed: false`, `signing.adhoc: true` or `signing.signed: false` is not an Apple platform module.
+    - `platform_signed` comes from `codesign --verify -R=anchor apple`, not from the authority names. A self-signed certificate can have the name `Software Signing`.
+    - `platform_signature_status` tells the two cases apart: `invalid` is a file that was changed after it was signed, and `non_apple` is a valid signature without the Apple anchor.
+    - A module with `signing.signed: false` and `signing.adhoc: false` has no signature, and it has no `platform_signed`.
+    - Apple Silicon requires a signature, so a planted module is often ad hoc signed.
+    - A signature does not stop a module from loading, because OpenPAM can clear library validation and try again.[^2]
 - **`referenced: false`.** A module in a module directory that no rule uses was staged or is unused. Compare the hash with a known good host.
 - **`sudo_local`.** An active `auth sufficient pam_tid.so` line enables Touch ID for `sudo`. Compare `sudo_local` with `sudo_local.template`. A different `sufficient` module in `sudo_local` that succeeds skips the password check for `sudo`.
 - **Control flags that skip checks.** A rule such as `auth sufficient pam_permit.so` lets a user pass without a password. Compare each such rule with the stock files of the same macOS version. Some stock rules are of this type: `su` has `auth sufficient pam_rootok.so`, which lets root run `su` without a password.
@@ -82,23 +90,23 @@ The discriminator is `data.record_kind`.
 
 ### `pam_policy_file`
 
-One record for each entry of each `pam_d` directory and one for each existing `pam_conf` file. The record has all entries: hidden files, editor backups and `sudo_local.template` too. A symbolic link, a directory or another entry that is not a file has a record with its metadata and no content. Kangal does not read through the link and does not enter the directory.
+One record for each entry of each `pam_d` directory and one for each existing `pam_conf` file. Kangal emits a record for every entry, including hidden files, editor backups and `sudo_local.template`. A symbolic link, a directory or another entry that is not a file has a record with its metadata and no content. Kangal does not read through the link and does not enter the directory.
 
 ### `pam_rule`
 
-One record for each logical line of a regular policy file that has text and is not only a comment. A line that OpenPAM rejects still has a record. It has `parse_error`.
+One record for each logical line of a regular policy file that has text and is not only a comment. A line that OpenPAM rejects still has a record, with `parse_error`.
 
 ### `pam_module`
 
-One record for each different module path. The set of paths is every `module_resolved_path` of the rules, the candidate of each `observe_error`, and every entry in the module directories. A record that a rule and a listing both find is one record.
+One record for each different module path. The set of paths is every `module_resolved_path` of the rules, the candidate of each `observe_error`, and every entry in the module directories. When a rule and a listing both find a path, Kangal emits one record for it.
 
 ### `excluded_entry`
 
-One record for a policy root or a module directory with a symbolic link in the path. Kangal does not follow the link. [`data.path`](#datapath) gives the path, [`data.reason`](#datareason) gives the reason, and [`data.symlink_component`](#datasymlink_component) and [`data.symlink_target`](#datasymlink_target) give the link. The record adds to `symlinks_excluded`. A root or directory that does not exist has no record. It adds to `artifacts_excluded`.
+One record for a policy root or a module directory with a symbolic link in the path. Kangal does not follow the link. [`data.path`](#datapath) gives the path, [`data.reason`](#datareason) gives the reason, and [`data.symlink_component`](#datasymlink_component) and [`data.symlink_target`](#datasymlink_target) give the link. The record adds to `symlinks_excluded`. A root or directory that does not exist has no record and adds to `artifacts_excluded`.
 
 ### `collection_error`
 
-One record for a root or a module directory that exists and that Kangal cannot open or list. [`data.source`](#datasource) and [`data.path`](#datapath) give the path. [`data.error`](#dataerror) gives the error text. The text starts with the stage: `open` or `list`. A policy file that exists but cannot be read is not a `collection_error`. It is a `pam_policy_file` record with `read_error`.
+One record for a root or a module directory that exists and that Kangal cannot open or list. [`data.source`](#datasource) and [`data.path`](#datapath) give the path. [`data.error`](#dataerror) gives the error text. The text starts with the stage: `open` or `list`. A policy file that exists but that Kangal cannot read does not give a `collection_error`. It gives a `pam_policy_file` record with `read_error`.
 
 ### `collection_status`
 
@@ -189,13 +197,13 @@ On `excluded_entry`: the symbolic link in the path of the policy root or the mod
 
 **Source:** Root list
 
-The root that holds the file. For a `pam_conf` root, this is the file itself.
+The root that holds the file. For a `pam_conf` root, the root is the file itself.
 
 ### `data.policy_search_rank`
 
 **Source:** Root list
 
-The OpenPAM search order, with 1 first. A file with a lower rank hides a file with a higher rank for the same service when it has rules for it. Kangal does not decide which file wins.
+The OpenPAM search order, with 1 first. When a file with a lower rank has rules for a service, it hides a file with a higher rank for the same service. Kangal does not decide which file wins.
 
 ### `data.policy_style`
 
@@ -219,7 +227,7 @@ On `excluded_entry`: the text of the symbolic link in [`data.symlink_component`]
 
 **Source:** `stat`
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`; Kangal does not follow it or read the target. A module link whose `readlink` failed has `symlink_target: null` and `symlink_target_error` with the `readlink` error text, or `"not read"` when Kangal did not try a `readlink`. A module file with a SHA-1 has `sha1` in the object, the same value as `data.sha1`. `source` is:
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the policy file or the module file. A symbolic link has `object_type: symlink` and its link text in `symlink_target`. Kangal does not follow the link or read the target. A module link whose `readlink` failed has `symlink_target: null` and `symlink_target_error` with the `readlink` error text, or `"not read"` when Kangal did not try a `readlink`. A module file with a SHA-1 has `sha1` in the object, the same value as `data.sha1`. `source` is:
 
 - `fstatat` for a policy file: the `lstat` of the entry in the open root folder. A policy link whose `readlink` failed has `symlink_target_error` with the `readlink` error and `read_error`. A policy link that is a different link after the `lstat` has `symlink_target: null`, `symlink_target_error: "changed after lstat"`, `read_error` and `integrity_issues`.
 - `fstat` for a module file: the descriptor that the shared SHA-1 service opened. This is also the source when the check of the service after the open failed.
@@ -242,7 +250,7 @@ Included only when the read fails after some bytes. `content_base64` holds the b
 
 **Source:** Read result
 
-`true` when the number of bytes that Kangal read is not the size from the `lstat` before the read: the file changed after the `lstat`. The content keys hold all the bytes that Kangal read. This does not set `evidence_partial`, and it is not an issue. The key is absent when the sizes are the same.
+`true` when the number of bytes that Kangal read is not the size from the `lstat` before the read: the file changed after the `lstat`. The content keys hold all the bytes that Kangal read. This key does not set `evidence_partial`, and it is not an issue. The key is absent when the sizes are the same.
 
 ### `data.rule_count`
 
@@ -284,13 +292,13 @@ The first physical line of the rule, counted from 1, and the number of physical 
 
 **Source:** Policy file bytes
 
-The physical lines of the rule exactly as read, without the last line feed. These are the original text with its case and its comments.
+The physical lines of the rule exactly as read, without the last line feed. This text keeps its original case and its comments.
 
 ### `data.logical_line`
 
 **Source:** Derived: OpenPAM line reader
 
-The text that OpenPAM tokenizes. A `#` starts a comment anywhere in a line. Kangal removes the comment, trims the line, replaces each run of white space with one space and joins the continuation lines. White space is space, tab, line feed, vertical tab, form feed and carriage return.
+The text that OpenPAM tokenises. A `#` starts a comment anywhere in a line. Kangal removes the comment, trims the line, replaces each run of white space with one space and joins the continuation lines. White space is space, tab, line feed, vertical tab, form feed and carriage return.
 
 ### `data.nul_in_line`
 
@@ -344,13 +352,15 @@ The reason that OpenPAM rejects the line: an invalid facility, an invalid contro
 
 **Source:** OpenPAM search rules
 
-The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. Kangal removes `//` and `/./` from an absolute name first. `/etc`, `/tmp` and `/var` are symbolic links to `/private`, so an absolute name under them uses the `/private` form, for example `/private/var/tmp/pam_x.so` for `/var/tmp/pam_x.so`. `module` keeps the name as written. The key is absent for a relative name and for an absolute name with `..`.
+The paths that OpenPAM tries, in order. A bare name uses the module directories in order. For each directory, it tries the name with `.2` added and then the name alone. An absolute name tries `<name>.2` and then `<name>`. Kangal removes `//` and `/./` from an absolute name first.
+
+`/etc`, `/tmp` and `/var` are symbolic links to `/private`, so an absolute name under them uses the `/private` form, for example `/private/var/tmp/pam_x.so` for `/var/tmp/pam_x.so`. `module` keeps the name as written. The key is absent for a relative name and for an absolute name with `..`.
 
 ### `data.module_resolved_path`
 
 **Source:** First candidate that exists
 
-The first candidate that the SHA-1 service finds. A symbolic link counts. It joins to `pam_module.path`. Absent when no candidate is found.
+The first candidate that the SHA-1 service finds. A symbolic link counts. The field joins to `pam_module.path`. Absent when no candidate is found.
 
 ### `data.module_resolution_state`
 
@@ -370,13 +380,13 @@ The first candidate that the SHA-1 service finds. A symbolic link counts. It joi
 
 **Source:** SHA-1 service
 
-The error text of an `observe_error`. This is enrichment, so it does not set `partial`.
+The error text of an `observe_error`. The lookup is enrichment, so the error does not set `partial`.
 
 ### `data.module_symlink_component`
 
 **Source:** SHA-1 service
 
-The symbolic link in the folders above the candidate, as a path. It is present only when `module_resolution_state` is `symlink_component`. This is not an enrichment failure.
+The symbolic link in the folders above the candidate, as a path. It is present only when `module_resolution_state` is `symlink_component`. This state is not an enrichment failure.
 
 ### `data.module_symlink_target`
 
@@ -418,25 +428,43 @@ A list of `{policy_path, line_number, service}` objects, one for each rule that 
 
 **Source:** Shared SHA-1 service
 
-The SHA-1 of the whole module file. A symbolic link and a directory or other entry that is not a file have none. `sha1_error` has the error text of a failed lookup or hash. It does not set `partial`.
+The SHA-1 of the whole module file. A symbolic link and a directory or other entry that is not a file have none. `sha1_error` has the error text of a failed lookup or hash. The error does not set `partial`.
 
 ### `data.signing`
 
 **Source:** `codesign` display through the shared code-signing service
 
-An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate. `signed` and `adhoc` are absent when the check failed, because a failed check does not show that the file has no signature. A file with no signature has `signed: false` and `adhoc: false`, and has no `error`. Apple platform modules have no `team_id`. A symbolic link and a directory or other entry that is not a file have no `signing`. A failed check has `error` and does not set `partial`.
+An object with `signed`, `adhoc`, `authorities`, `identifier`, `team_id`, `source` and `error`. `authorities`, `identifier`, `team_id`, `source` and `error` are present only when they have a value. `adhoc` is `true` for an ad hoc signature, which has no certificate.
+
+`signed` and `adhoc` are absent when the check failed, because a failed check does not show that the file has no signature. A file with no signature has `signed: false` and `adhoc: false`, and has no `error`.
+
+Apple platform modules have no `team_id`. A symbolic link and a directory or other entry that is not a file have no `signing`. A failed check has `error` and does not set `partial`.
 
 ### `data.platform_signed`
 
 **Source:** `codesign --verify -R=anchor apple` through the shared code-signing service
 
-`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing` (exact match), and the file has a valid signature that satisfies `codesign --verify -R=anchor apple`. The authority names come from `codesign --display` and the chain is not validated there, so a self-signed certificate can have one of these names. Such a file is `false`. It is present only when the check returned authorities. This is data, not a verdict. A third-party module is `false`. When the Apple anchor check failed, for example on a timeout, the key is absent and `platform_signature_status` is `unknown`. The `collection_status` record then has an issue of kind `enrichment` and counts the failure in `enrichment_failed_count`. The failure does not set `partial`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
+`true` when the first authority is `Apple Software Signing`, `macOS Software Signing` or `Software Signing` (exact match), and the file has a valid signature that satisfies `codesign --verify -R=anchor apple`. The authority names come from `codesign --display`, which does not validate the chain, so a self-signed certificate can have one of these names. Such a file is `false`.
+
+The key is present only when the check returned authorities. The value is data, not a verdict. A third-party module is `false`. A module with an ad hoc signature or with no signature has no authorities, so the key is absent. Use `signing.signed` and `signing.adhoc` for these modules.
+
+When the Apple anchor check failed, for example on a timeout, the key is absent and `platform_signature_status` is `unknown`. The `collection_status` record then has an issue of kind `enrichment` and counts the failure in `enrichment_failed_count`. The failure does not set `partial`.
 
 ### `data.platform_signature_status`, `data.platform_signature_diagnostic`, `data.platform_signature_error`
 
 **Source:** `codesign --verify -R=anchor apple` through the shared code-signing service
 
-The result of the Apple anchor check for a module with a platform leaf name. `platform_signature_status` is `apple` (valid signature with the Apple anchor), `non_apple` (valid signature without the Apple anchor), `invalid` (the code or the signature was changed after signing, or a sealed resource is missing or invalid) or `unsigned`. When the check failed, for example on a timeout or on a file that changed during the check, the status is `unknown`. `platform_signature_diagnostic` is the `codesign` output for a result other than `apple`, and also the output that Kangal read before a failed check. It is present only when `codesign` gave output. `platform_signature_error` is present only when the check failed, and has the error. A failed check does not set `partial` or `evidence_partial`, and the `collection_status` record has an issue of kind `enrichment`. The keys are present only for a module with a platform leaf name. They are absent for a leaf name that is not a platform name, because Kangal does not run the check.
+The result of the Apple anchor check for a module with a platform leaf name. `platform_signature_status` is one of these values:
+
+- `apple`: a valid signature with the Apple anchor.
+- `non_apple`: a valid signature without the Apple anchor.
+- `invalid`: the code or the signature was changed after signing, or a sealed resource is missing or invalid.
+- `unsigned`.
+- `unknown`: the check failed, for example on a timeout or on a file that changed during the check.
+
+`platform_signature_diagnostic` is the `codesign` output for a result other than `apple`, and also the output that Kangal read before a failed check. It is present only when `codesign` gave output. `platform_signature_error` is present only when the check failed, and has the error.
+
+A failed check does not set `partial` or `evidence_partial`, and the `collection_status` record has an issue of kind `enrichment`. The keys are present only for a module with a platform leaf name. They are absent for a leaf name that is not a platform name, because Kangal does not run the check.
 
 ### `data.policy_roots_count`
 
@@ -448,13 +476,13 @@ The number of policy roots. It is 7 in production.
 
 **Source:** Open result
 
-The policy roots and the module directories that do not exist. This does not set `partial`.
+The policy roots and the module directories that do not exist. This count does not set `partial`.
 
 ### `data.symlinks_excluded`
 
 **Source:** Open result
 
-The policy roots and the module directories with a symbolic link in the path. Each one has an `excluded_entry` record with `symlink_component` and `symlink_target`. Kangal does not follow the link, by design. This does not set `partial`.
+The policy roots and the module directories with a symbolic link in the path. Each one has an `excluded_entry` record with `symlink_component` and `symlink_target`. Kangal does not follow the link, by design. This count does not set `partial`.
 
 ### `data.policy_files_emitted`
 
@@ -472,19 +500,19 @@ The `pam_rule` records.
 
 **Source:** Parser
 
-The rules with `parse_error`. Kangal keeps their raw lines. This does not set `partial`.
+The rules with `parse_error`. Kangal keeps their raw lines. This count does not set `partial`.
 
 ### `data.policy_symlinks_count`
 
 **Source:** `lstat`
 
-The policy entries that are symbolic links. Kangal does not read the target, by design. This does not set `partial`.
+The policy entries that are symbolic links. Kangal does not read the target, by design. This count does not set `partial`.
 
 ### `data.policy_non_regular_count`
 
 **Source:** `lstat`
 
-The policy entries that are directories, FIFOs, sockets or other entries that are not files. Kangal does not enter them. This does not set `partial`.
+The policy entries that are directories, FIFOs, sockets or other entries that are not files. Kangal does not enter them. This count does not set `partial`.
 
 ### `data.policy_read_errors`
 
@@ -635,7 +663,7 @@ An excerpt of the `pam_module` record that the rule above resolves to, from a la
 }
 ```
 
-The `collection_status` record of the same run, as a user without privileges. All 26 files of `/private/etc/pam.d` and all 19 modules were read. The other six roots and `/usr/local/lib/pam` do not exist on this host.
+The `collection_status` record of the same run, as a user without privileges. Kangal read all 26 files of `/private/etc/pam.d` and all 19 modules. The other six roots and `/usr/local/lib/pam` do not exist on this host.
 
 ```json
 {

@@ -16,7 +16,7 @@ A Spotlight importer bundle contains code and metadata for document search metad
 
 Kangal reads matching entries in the listed built-in, all-user, and discovered local-user roots. It keeps full readable plists, source metadata, executable hashes, and assessment results. It does not read linked bundle targets or search arbitrary application bundles. For missing, malformed, or changed sources, Kangal emits status or evidence with gaps. Application-embedded handlers and modern extensions are outside these roots. Gatekeeper execute rejection does not prove a missing historical notarisation ticket.[^3][^4]
 
-Collection is live. Path checks cannot exclude every replace-and-restore race. Current live-test notes are unavailable; field checks use source and tests, and live completeness is unknown.
+Collection is live. Path checks cannot exclude every replace-and-restore race. Current live-test notes are unavailable. Field checks use source and tests. Live completeness is unknown.
 
 ## Record kinds
 
@@ -47,20 +47,27 @@ The [status record](../output/status-record.md) section describes this record. T
 
 ### `excluded_entry`
 
-One record for each path that macOS protects. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+One record for each path that macOS protects. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects):
+
+| Path | `data.reason` | Counter |
+|---|---|---|
+| A path with the `UF_DATAVAULT` flag: a data vault | "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it" | `data_vaults_excluded` |
+| A path with no flag, when Kangal runs as root with Full Disk Access: protected by macOS | "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it" | `protected_by_macos_excluded` |
 
 Kangal applies these rules at these steps:
 
 - The no-follow stat of a `/Users` entry in home discovery. `data.path` is the entry, and `data.read_error` is `lstat: lstat <path>: operation not permitted`. The record has no `username`.
 - The open of a root. `data.path` is the root, and `data.read_error` is `open: <error>`. `username` is the account of the root. For a user root, when Kangal cannot read the file flags of the root and the home has the `UF_DATAVAULT` flag, `data.path` is the home. The root also keeps its `source_status` record, with `data.status` `protected_by_macos`.
 
-The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. The record has no `file`. Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry. A protected home has no `home_discovery` issue and no `home_discovery` `source_status` record, and it does not count in `home_discovery_errors`. A protected root does not count in `source_read_errors`.
+The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. The record has no `file`.
+
+Such a path does not set `partial`. It has no `collection_error` record and no `source_errors` entry. A protected home has no `home_discovery` issue and no `home_discovery` `source_status` record, and it does not count in `home_discovery_errors`. A protected root does not count in `source_read_errors`.
 
 In all other cases, EPERM stays a failure and sets `partial`.
 
 ### `collection_status`
 
-The last record of the module tells you how the run ended and if some evidence is missing. The [status record](../output/status-record.md) section describes the standard fields.
+The last record of the module. It shows how the run ended and whether some evidence is missing. The [status record](../output/status-record.md) section describes the standard fields.
 
 This module adds:
 
@@ -78,16 +85,16 @@ This module adds:
 | `source_read_errors` | Root open, identity, read, close or integrity failures. Each failed root is also in `source_errors` under its path, with the stage at the start of the text. |
 | `home_discovery_errors` | Home discovery issues and failed home discovery sources. A failed source is in `source_errors["home_discovery"]` with a `collection_error` record. An issue with one account or one home is in `source_issues` with kind `home_discovery`. |
 | `event_time_fallback_count` | Bundles without an entry modification time. These records use collection time. |
-| `enrichment_failed_count` | `bundle` records whose executable hash, code signing, Apple signature or notarization check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count: the record then has `evidence_partial: true`. |
+| `enrichment_failed_count` | `bundle` records whose executable hash, code signing, Apple signature or notarisation check failed. The error text is in `data.errors`. These checks are enrichment, so this counter does not set `partial`. A check that a cancellation stopped does not count. The record then has `evidence_partial: true`. |
 | `symlinks_excluded` | Bundle entries that are symbolic links. Kangal does not follow them, by design. Each one has a `bundle` record whose `source_entry.file` has `object_type: symlink` and the `symlink_target`. A value above 0 does not set `partial`. |
 | `data_vaults_excluded` | Homes and roots with the `UF_DATAVAULT` flag that gave EPERM. Each one has an `excluded_entry` record. Present also when it is 0. It does not set `partial`. See [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). |
 | `protected_by_macos_excluded` | Homes and roots with no `UF_DATAVAULT` flag that gave EPERM while Kangal ran as root with Full Disk Access. Each one has an `excluded_entry` record. Present also when it is 0. It does not set `partial`. |
 
-A run without errors and with zero bundles means that no matching entry was found in the selected roots.
+A run without errors and with zero bundles means that Kangal found no matching entry in the selected roots.
 
 ## Data formatting
 
-Plist keys keep their spelling and nested structure. Unknown keys stay included. Plist data bytes use JSON base64 strings.
+Plist keys keep their spelling and nested structure. Kangal includes unknown keys. Plist data bytes use JSON base64 strings.
 Non-finite reals use an object with string fields `type: "plist_real"`, `value`, and either `ieee754_binary64` or `ieee754_binary32`.
 The bit string keeps the decoded IEEE-754 representation. Finite reals are JSON numbers.
 Plist dates outside years 0000–9999 use an object with string fields `type: "plist_date"` and `value`.
@@ -95,11 +102,11 @@ Plist dates outside years 0000–9999 use an object with string fields `type: "p
 
 Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a large record into [linked chunk records](../guide/output.md#large-output-records).
 
-`info_plist_raw` has only `length`, `sha1`, and `base64`. These describe the kept bytes: the whole file, or after a read failure the bytes read before the failure.
+`info_plist_raw` has only `length`, `sha1`, and `base64`. These fields describe the kept bytes: the whole file or, after a read failure, the bytes read before the failure.
 `info_plist_sha1` describes the full stream only after a full read and successful integrity checks. Decode failure alone does not remove this digest.
-SHA-1 supports content comparison; it does not prove authenticity.
+SHA-1 supports content comparison. It does not prove authenticity.
 
-File times are in the file metadata objects, as `<name>_time` (UTC, RFC3339Nano) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). Zero is a value that is not missing.
+File times are in the file metadata objects, as `<name>_time` (UTC, RFC3339Nano) and `<name>_time_raw` (`"<seconds>.<nanoseconds>"`). Zero is a valid value. It does not mean that the time is missing.
 
 Output order is unspecified.
 
@@ -133,7 +140,7 @@ Host name; can be empty without a run.
 
 **Source:** Record construction
 
-Account for a user root, or observed owner for a bundle in another root. This is not actor attribution. The `collection_status` record has no username.
+Account for a user root, or observed owner for a bundle in another root. The field does not identify the actor. The `collection_status` record has no username.
 
 ### `collected`
 
@@ -201,13 +208,20 @@ It has `name`, `observation_error`, `file`, `entry_type` when the stat failed an
 
 **Source:** Acquisition checks
 
-Included on bundles; true when acquisition or parsing is not full. A failed executable hash, a failed signing or notarization check, a bundle symbolic link that Kangal does not follow, or a bundle component that does not exist (see `data.bundle_incomplete`) does not set it. Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
+Included on bundles; true when acquisition or parsing is not full. These conditions do not set it:
+
+- A failed executable hash.
+- A failed signing or notarisation check.
+- A bundle symbolic link that Kangal does not follow.
+- A bundle component that does not exist (see `data.bundle_incomplete`).
+
+Each record with `true` counts in `evidence_partial_emitted` and makes the status record partial.
 
 ### `data.bundle_incomplete`
 
 **Source:** Plist and executable open
 
-`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact, not lost evidence, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component.
+`true` when a bundle component does not exist on disk: `Contents`, `Contents/Info.plist`, `Contents/MacOS` or the declared executable. A missing component is an observed fact. It is not lost evidence, so it does not set `evidence_partial`. The error text is in `data.errors`. Absent when Kangal finds every component.
 
 ### `data.errors`
 
@@ -219,7 +233,7 @@ Different bundle diagnostics, including signing and policy failures.
 
 **Source:** Contents/Info.plist
 
-Full decoded source value, including unknown keys. A non-dictionary root is kept with an error. Source keys such as `CFBundleIdentifier`, `CFBundleVersion`, and `CFBundleExecutable` keep their artifact meaning. Null before a decoded value is available.
+Full decoded source value, including unknown keys. Kangal keeps a non-dictionary root and reports an error. Source keys such as `CFBundleIdentifier`, `CFBundleVersion`, and `CFBundleExecutable` keep their artifact meaning. Null before a decoded value is available.
 
 ### `data.info_plist_file`
 
@@ -237,7 +251,7 @@ Full-stream SHA-1 after a full read and integrity checks that pass. Decode failu
 
 **Source:** Decoder retry
 
-Optional `relaxed_apple_xml`; only the header changes for decoding, not source bytes or body values.
+Optional `relaxed_apple_xml`. For decoding, Kangal changes only the header. Source bytes and body values do not change.
 
 ### `data.info_plist_observation`
 
@@ -249,7 +263,7 @@ Optional diagnostic object; shape below. No target read.
 
 **Source:** Shared SHA-1 observation
 
-The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is the `readlink` error text. It is `"not read"` only when Kangal did not try a `readlink`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
+The [file metadata object](../output/record-schema.md#file-metadata-object) of the executable. An observed executable has source `fstat`: the descriptor that the shared SHA-1 service opened. A refused final link has source `fstatat`, `object_type: symlink` and its link text in `symlink_target`. When `readlink` failed, `symlink_target` is `null` and `symlink_target_error` is the `readlink` error text. `symlink_target_error` is `"not read"` only when Kangal did not try a `readlink`. An object with source `not_observed` when the service gave no identity, for example for a refused ancestor link (see `data.executable_observation`). `null` until Kangal tries to observe the executable. `sha1` in the object is the same value as `data.executable_sha1`, only when that digest is present.
 
 ### `data.executable_original_path`
 
@@ -285,19 +299,19 @@ Reported signing data; display alone does not verify a signature. Null before in
 
 **Source:** Policy assessment
 
-Current execute-policy result, not proof of a historical ticket. A policy rejection does not prove malicious code. The container can be null before assessment.
+Current execute-policy result. It does not prove a historical ticket. A policy rejection does not prove malicious code. The container can be null before assessment.
 
 ### `data.enrichment_integrity_valid`
 
 **Source:** Final generation checks
 
-True when bundle, plist, and executable association checks pass. Not signature verification. The checks use the file identity, not the hash: the value can be `true` when `executable_sha1` is null because the hash failed.
+True when bundle, plist, and executable association checks pass. This is not signature verification. The checks use the file identity and do not use the hash. Thus the value can be `true` when `executable_sha1` is null because the hash failed.
 
 ### `data.enrichment_skipped`
 
 **Source:** Acquisition checks
 
-Optional `incomplete_primary_evidence`. Full stable plist and executable evidence are necessary for commands. Early failure or cancellation can omit this field; absence does not mean success.[^impl].
+Optional `incomplete_primary_evidence`. The commands need full, stable plist and executable evidence. Early failure or cancellation can omit this field. Its absence does not mean success.[^impl]
 
 ### `data.info_plist_raw`
 
@@ -321,7 +335,7 @@ Digest of these bytes; can differ from the full-stream digest.
 
 **Source:** Kept bytes
 
-Base64 text that you can decode.
+Decodable base64 text.
 
 ### `data.bundle_path`
 
@@ -333,13 +347,13 @@ Unresolved bundle path on bundle records.
 
 **Source:** CFBundleDocumentTypes[].LSItemContentTypes
 
-Included when plist root is a dictionary. Keeps strings in source order; Kangal keeps values with incorrect types in `info_plist`. These values cause errors.
+Included when plist root is a dictionary. Kangal keeps strings in source order. Kangal keeps values with incorrect types in `info_plist`. These values cause errors.
 
 ### `data.apple_signature`
 
 **Source:** Apple signature verification
 
-Apple trust result. Null before verification is available; an unknown result is not evidence of Apple origin.
+Apple trust result. Null before verification is available. An unknown result is not evidence of Apple origin.
 
 ### `data.system_location_anomaly`
 
@@ -351,7 +365,7 @@ True for verified non-Apple signing in the system root; false for verified Apple
 
 **Source:** Home discovery issue
 
-Only home-discovery status duplicates the affected source path here.
+Only home-discovery status records copy the affected source path to this field.
 
 ### `data.source_entry.name`
 
@@ -381,7 +395,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Refused ancestor
 
-Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed). It belongs to the ancestor, not to the requested entry. Kangal does not read the link target.
+Only when a symbolic link in a parent folder stopped the observation: the [file metadata object](../output/record-schema.md#file-metadata-object) of that link (source `fstatat`, `object_type: symlink`, with `symlink_target`, or `symlink_target: null` and `symlink_target_error` with the `readlink` error text when `readlink` failed). The object belongs to the ancestor. It does not belong to the requested entry. Kangal does not read the link target.
 
 ### `data.info_plist_observation.path`
 
@@ -477,7 +491,7 @@ Failure text; can be empty.
 
 **Source:** Verification and integrity checks
 
-True only after the final integrity checks; false changes effective status to unknown.
+True only after the final integrity checks. When false, the effective status becomes unknown.
 
 ### `data.apple_signature.observed_verification`
 
@@ -513,7 +527,7 @@ Included when non-empty.
 
 **Source:** Assessment result
 
-Included when non-empty; also added to data.errors.
+Included when non-empty. Kangal also adds it to `data.errors`.
 
 ### `data.status`
 

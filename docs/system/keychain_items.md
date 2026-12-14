@@ -14,7 +14,7 @@ Keychain metadata can identify accounts, services, certificates and key capabili
 
 ### What Kangal collects
 
-Kangal requests attributes for five item classes through Security.framework.[^2][^3] It does not request secret data or references, and it rejects results with secret-data or reference keys. Binary attributes have length and digest metadata, without raw bytes.
+Kangal requests attributes for five item classes through Security.framework.[^2][^3] It does not request secret data or references, and it rejects results with secret-data or reference keys. Kangal records binary attributes as length and digest metadata, without the raw bytes.
 
 For each user, Kangal also reads the configured keychain search list from `~/Library/Preferences/com.apple.security.plist` and writes one `search_list` record. Each keychain in the list is a store candidate. Kangal reads the file directly as root. No process runs as the user. See [Configured search list](#configured-search-list).
 
@@ -50,7 +50,7 @@ One unsupported store that Kangal does not query by design: a data-protection or
 
 This record does not set `partial`.
 
-A discovery path that macOS protects also gets an `excluded_entry` record. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A discovery path that macOS protects also gets an `excluded_entry` record. After EPERM, Kangal uses the rules in [Paths that macOS protects](../output/status-record.md#paths-that-macos-protects). A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. When Kangal runs as root with Full Disk Access, a path with no flag is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
 Kangal applies these rules at these steps:
 
@@ -58,7 +58,7 @@ Kangal applies these rules at these steps:
 - The listing of a `~/Library/Keychains` directory. `data.read_error` is `list: <error>`.
 - The `lstat` of a data-protection `keychain-2.db` store. `data.read_error` is `lstat: <error>`.
 
-`path` is the path that got EPERM. Sometimes Kangal cannot read the file flags of a path in a home. If the home has the `UF_DATAVAULT` flag, `path` is then the home. The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the store owner, when discovery knows it. The record has no `file`.
+`path` is the path that got EPERM. If Kangal cannot read the file flags of a path in a home, and the home has the `UF_DATAVAULT` flag, `path` is the home. The record also has `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. `username` is the account of the store owner, when discovery knows it. The record has no `file`.
 
 Such a path does not set `partial`. It has no `discovery_issue` record, no `collection_error` record, no `source_issues` entry, and it does not count in `discovery_errors`. A protected home does not set `user_discovery_complete` to `false`. In all other cases, EPERM stays a discovery failure and sets `partial`.
 
@@ -100,15 +100,15 @@ The Field reference below describes each field.
 - **Dynamic attributes:** source keys without a reserved prefix keep their names under `data.attributes`. Arrays and dictionaries keep their structure after safe conversion.
   Reserved source keys and non-string keys use wrappers. Conversion failures can leave values unavailable. See the wrapper reference below.
 - **Dates:** Core Foundation dates become an object with `value` and UTC `formatted` values. `event_time` prefers `mdat`, then `cdat`, then collection time.
-- **Binary attributes:** emitted as `{"type":"data","length":N,"sha1":"…","raw_value_emitted":false}`. Password data, key material, certificate DER, and arbitrary binary bytes are never emitted.
-- **Unknown values:** arrays and dictionaries are traversed recursively. Unsupported Core Foundation values and non-string dictionary keys are represented structurally and accompanied by a `collection_partial` record. The item record then has `evidence_partial: true`.
+- **Binary attributes:** Kangal emits these as `{"type":"data","length":N,"sha1":"…","raw_value_emitted":false}`. Kangal never emits password data, key material, certificate DER or arbitrary binary bytes.
+- **Unknown values:** Kangal traverses arrays and dictionaries recursively. Kangal represents unsupported Core Foundation values and non-string dictionary keys structurally, and adds a `collection_partial` record. The item record then has `evidence_partial: true`.
 - **Four-character values:** legacy file-based keychains can return short strings such as `htps`, `genp`, and `priv`. Kangal preserves them exactly. `endpoint.url` expands only a small known protocol set.
 
 ### Configured search list
 
 Security.framework reads the user-domain search list from `$HOME/Library/Preferences/com.apple.security.plist` itself. It does not use `cfprefsd` or managed preferences for this file. Kangal reads the same file of each user and applies the same rules.
 
-The source of these rules is a test on macOS 26 by the Kangal developers. The test recorded the file calls of `SecKeychainCopyDomainSearchList`. It also compared the Kangal list with `security list-keychains -d user` for many temporary homes.
+The Kangal developers found these rules in a test on macOS 26. The test recorded the file calls of `SecKeychainCopyDomainSearchList`. It also compared the Kangal list with `security list-keychains -d user` for many temporary homes.
 
 - **Entries:** each dictionary in `DLDBSearchList` with a string `DbName`, a GUID string and, when present, a numeric `SubserviceType` is one entry. The GUID string must start with a canonical GUID in braces, in the form `{8-4-4-4-12}` hexadecimal digits. Text after the closing brace is permitted. Security.framework ignores other entries. Kangal lists them in `invalid_entries`.
 - **Empty list:** an empty `DLDBSearchList` array gives an empty list, and `search_list_source` is `preferences`.
@@ -122,7 +122,7 @@ The source of these rules is a test on macOS 26 by the Kangal developers. The te
 
 Kangal does not follow symbolic links in any path component of the file path. A symbolic link is a `read_error`, with `symlink_component_path` and `symlink_target`. A file that is absent is not an error.
 
-Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. A large record is written as [linked chunk records](../guide/output.md#large-output-records). A file that Kangal cannot open, read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, if any, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
+Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. The output writer writes a large record as [linked chunk records](../guide/output.md#large-output-records). A file that Kangal cannot open, read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, if any, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
 
 Kangal and Security.framework can give different lists in these conditions:
 
@@ -135,17 +135,17 @@ The record shows the search list on disk. When a process changes its search list
 
 ### Source snapshots and authentication
 
-Each discovered file-based keychain is opened read-only with symlink and identity checks. Kangal creates a mode-`0600` data-and-metadata snapshot inside a mode-`0700` temporary directory because a byte-only copy does not preserve Security.framework enumeration behavior.
+Kangal opens each discovered file-based keychain read-only, with symlink and identity checks. Kangal creates a mode-`0600` data-and-metadata snapshot inside a mode-`0700` temporary directory. A byte-only copy does not keep the enumeration behaviour of Security.framework.
 
-Kangal checks source identity, timestamps, size, and SHA-1 before and after the query. It attempts final checks and snapshot removal before record release.
+Kangal checks source identity, timestamps, size, and SHA-1 before and after the query. Before it releases records, Kangal attempts the final checks and the snapshot removal.
 After a finalisation error, Kangal can release buffered records with `source_integrity_verified: false`.
 It then emits a `collection_error` record and continues with the next store.
 
-Cancellation or a callback error can interrupt this sequence. False can mean a cleanup failure or an integrity failure. The original keychain is never unlocked or modified.
+Cancellation or a callback error can interrupt this sequence. `source_integrity_verified: false` can mean a cleanup failure or an integrity failure. Kangal never unlocks or modifies the original keychain.
 
-Authentication UI is disabled with `kSecUseAuthenticationUIFail`. Kangal retains this deprecated file-keychain control because an out-of-contract `LAContext`-only forced-secret probe displayed password UI and exceeded a 10-second timeout. The native guard also rejects secret and reference requests before it opens a keychain.
+Kangal disables authentication UI with `kSecUseAuthenticationUIFail`. Kangal keeps this deprecated file-keychain control because an out-of-contract `LAContext`-only forced-secret probe displayed password UI and exceeded a 10-second timeout. The native guard also rejects secret and reference requests before it opens a keychain.
 
-Apple specifies that the fail mode returns `errSecInteractionNotAllowed` when authentication would be required.[^4] Such failures become `class_query` records with `evidence_partial: true`; Kangal never prompts. ACL metadata is excluded because its safety proof-of-concept triggered interactive authorization. Data-protection/iCloud `keychain-2.db` stores are also outside this file-based collection path. Kangal writes an `excluded_entry` record for each one.
+Apple specifies that the fail mode returns `errSecInteractionNotAllowed` when authentication would be required.[^4] Such failures become `class_query` records with `evidence_partial: true`. Kangal never prompts. Kangal excludes ACL metadata because its safety proof-of-concept triggered interactive authorisation. Data-protection/iCloud `keychain-2.db` stores are also outside this file-based collection path. Kangal writes an `excluded_entry` record for each one.
 
 ## Field reference
 
@@ -165,7 +165,7 @@ Non-zero `mdat` date, then non-zero `cdat`, then collection time. A `search_list
 
 **Source:** Security.framework attributes or source-store observation; `com.apple.security.plist` on `search_list` records
 
-Original store path, not the snapshot. On `search_list` records: the path of `com.apple.security.plist`. Empty source paths can be missing from JSON, including status records.
+Original store path, not the snapshot. On `search_list` records: the path of `com.apple.security.plist`. An empty source path can be absent from the JSON, including on status records.
 
 ### `data.preferences_present`
 
@@ -283,11 +283,11 @@ Derived kind. See Record kinds.
 
 **keychain_item conditions**
 
-This does not prove secret access or secret usability.
+A `keychain_item` record does not prove secret access or secret usability.
 
 **collection_status conditions**
 
-A callback failure can prevent its release. Zero items alone does not prove there are no items. `partial`, the `_errors` and `_skipped` counters, and class outcomes show gaps in collection. A status that is not partial covers API-visible metadata within this module's scope. It does not cover secrets, ACLs, or data-protection stores.
+A callback failure can prevent the release of the status record. Zero items alone does not prove there are no items. `partial`, the `_errors` and `_skipped` counters, and class outcomes show gaps in collection. A status that is not partial covers API-visible metadata within this module's scope. It does not cover secrets, ACLs, or data-protection stores.
 
 ### `data.item_class`
 
@@ -331,17 +331,17 @@ Safe conversion of the returned attribute dictionary. Only on item records. Sour
 | `desc` / `icmt` | description/comment | Author-supplied context |
 | `crtr` / `type` | creator/type | Four-character creator and type values |
 | `invi` / `nega` | invisible/negative | Visibility and password-validity flags |
-| `gena` | `kSecAttrGeneric` | Application-defined generic attribute; binary content is summarized, not emitted |
+| `gena` | `kSecAttrGeneric` | Application-defined generic attribute; binary content is summarised, not emitted |
 | `ctyp` / `cenc` | certificate type/encoding | Certificate format identifiers |
-| `subj` / `issr` | subject/issuer | Encoded certificate names; binary content is summarized |
-| `slnr` / `skid` / `pkhh` | serial/subject-key-ID/public-key-hash | Certificate correlation identifiers; binary content is summarized |
+| `subj` / `issr` | subject/issuer | Encoded certificate names; binary content is summarised |
+| `slnr` / `skid` / `pkhh` | serial/subject-key-ID/public-key-hash | Certificate correlation identifiers; binary content is summarised |
 | `kcls` | `kSecAttrKeyClass` | Public, private, or symmetric key class |
-| `klbl` / `atag` | application label/tag | Application key identifiers; binary content is summarized |
+| `klbl` / `atag` | application label/tag | Application key identifiers; binary content is summarised |
 | `bsiz` / `esiz` | key/effective size | Key sizes in bits |
 | `perm` | `kSecAttrIsPermanent` | Whether the key is permanent |
 | `encr`, `decr`, `drve`, `sign`, `vrfy`, `wrap`, `unwp` | key-usage attributes | Permitted cryptographic operations |
 
-These mappings follow Apple's item-attribute reference.[^6] Source applications control many string values; treat them as pivots, not trusted identity assertions.
+These mappings follow Apple's item-attribute reference.[^6] Source applications control many string values. Use them as pivots. Do not trust them as identity assertions.
 
 ### `data.secret_value_requested`
 
@@ -406,7 +406,7 @@ Unsupported values also produce `collection_partial` diagnostics with `attribute
 
 Kangal renames non-string keys to `__kangal_non_string_key_<index>` and stores `key_cf_type_id`, `key`, and `value` in the wrapper.
 Source keys beginning with `__kangal_` become `__kangal_escaped_source_key_<index>` with `key` and `value` wrappers.
-Thus, these source keys are not literal dictionary keys. A nested conversion failure uses `source_type` and `value_emitted`, not the whole-item marker.
+As a result, these source keys are not literal dictionary keys. A nested conversion failure uses `source_type` and `value_emitted`, not the whole-item marker.
 
 ### `data.attributes.<attribute>.value`
 
@@ -635,7 +635,7 @@ Each `data.class_outcomes[]` object contains:
 | `not_processed_context_canceled` | Query returned, but cancellation prevented result processing |
 | `partially_processed_context_canceled` | Cancellation interrupted item processing, possibly before the first item |
 
-A query can finish before cancellation prevents buffered record release. Thus, class outcomes and query counts can include items not released in `items_emitted`.
+A query can finish before cancellation prevents buffered record release. As a result, class outcomes and query counts can include items not released in `items_emitted`.
 A status that is not partial does not cover secrets, ACLs, or data-protection/iCloud stores.
 
 ### `hostname`
@@ -898,7 +898,7 @@ Whole-item conversion diagnostic. Kangal includes this field with the whole-item
 
 ## Retention period
 
-No fixed retention period is asserted. Items can remain until a user, application, administrator, synchronization process, or keychain replacement removes them. Treat the output as a point-in-time inventory; absence in a later collection does not establish when or why an item disappeared.
+This page asserts no fixed retention period. Items can remain until a user, application, administrator, synchronisation process or keychain replacement removes them. Treat the output as a point-in-time inventory. If an item is absent in a later collection, that absence does not show when or why the item disappeared.
 
 ## Example output
 

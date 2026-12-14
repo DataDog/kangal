@@ -34,7 +34,7 @@ See [Descriptor storage and overflow](#descriptor-storage-and-overflow) for the 
 
 ### `parser_diagnostic`
 
-A parser or join diagnostic for one item of `ps` or `lsof` output, or for an unterminated tail of a failed tool. `source`, `class`, and `message` identify it. When the raw value stays in a record, the diagnostic counts in [`parse_unparsed_count`](#dataparse_unparsed_count) and does not set `partial`. This is different when the raw value is not kept or when the diagnostic is for the tail of a failed tool. Then the diagnostic has `evidence_partial: true`, counts in [`parse_errors`](#dataparse_errors) and gets a `source_issues` entry.
+A parser or join diagnostic for one item of `ps` or `lsof` output, or for an unterminated tail of a failed tool. `source`, `class`, and `message` identify it. When the raw value stays in a record, the diagnostic counts in [`parse_unparsed_count`](#dataparse_unparsed_count) and does not set `partial`. Two cases are different: Kangal does not keep the raw value, or the diagnostic is for the tail of a failed tool. In these cases, the diagnostic has `evidence_partial: true`, counts in [`parse_errors`](#dataparse_errors) and gets a `source_issues` entry.
 
 ### `collection_error`
 
@@ -58,17 +58,19 @@ A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` o
 
 ## Data formatting
 
-- `ps lstart` is parsed in the collecting host's local time zone and emitted as
-  RFC3339-nanosecond UTC in `process_start_time` and `event_time`. During a
-  repeated DST hour, `ps etime` selects the occurrence consistent with the
-  snapshot time. If elapsed time cannot resolve an ambiguous wall time, the raw
-  value and `process_start_time_ambiguous: true` are emitted with a diagnostic.
-  The original string is also retained when parsing fails.
-- lsof descriptor values other than numeric `fd` remain strings exactly as
-  lsof reported them. Optional fields are omitted when lsof did not supply a
-  non-empty value; source values such as `"0"` remain strings.
-- `file_descriptors` is a JSON array of objects. It is never flattened into
-  repeated process fields, truncated, or split within one descriptor object.
+- Kangal parses `ps lstart` in the local time zone of the collecting host. It
+  writes the value as RFC3339-nanosecond UTC in `process_start_time` and
+  `event_time`. During a repeated DST hour, `ps etime` selects the occurrence
+  that agrees with the snapshot time. If elapsed time cannot resolve an
+  ambiguous wall time, Kangal emits the raw value and
+  `process_start_time_ambiguous: true` with a diagnostic. When parsing fails,
+  Kangal also keeps the original string.
+- lsof descriptor values other than numeric `fd` stay strings, exactly as lsof
+  reported them. Kangal omits an optional field when lsof did not supply a
+  non-empty value. Source values such as `"0"` stay strings.
+- `file_descriptors` is a JSON array of objects. Kangal never flattens it into
+  repeated process fields, never truncates it, and never splits a descriptor
+  object.
 - A diagnostic `raw` value is the full source line or token. Kangal does not
   truncate it.
 - JSON output changes bytes that are not valid UTF-8 to U+FFFD. Every text
@@ -78,38 +80,40 @@ A failed `ps` or `lsof` invocation gets an entry in `source_errors` under `ps` o
 **Collection and coverage**
 
 `ps` is setuid root on macOS and normally lists every process. `lsof` is not
-setuid: an unprivileged Kangal run usually sees descriptors only for the
-caller's processes. Kangal does not elevate privileges. Kangal keeps lsof warnings and
-failures in `collection_status` (`source_issues` and `source_errors`).
-Thus an analyst does not mistake partial descriptor coverage for a complete host view.
+setuid, so an unprivileged Kangal run usually sees descriptors only for the
+caller's processes. Kangal does not raise its privileges. Kangal keeps lsof
+warnings and failures in `collection_status` (`source_issues` and
+`source_errors`). Thus an analyst does not mistake partial descriptor coverage
+for a complete host view.
 
-Only TCP and UDP descriptors are excluded because the
+Kangal excludes only TCP and UDP descriptors, because the
 `network_connections` module[^3] owns those endpoint records. Unix sockets,
-ICMP, raw IP, SCTP, and descriptors whose protocol is unavailable remain in
-the process evidence. Excluded TCP/UDP descriptors are counted in
-`socket_fds_excluded`. Non-numeric pseudo-descriptors such as `txt` are counted
-in `pseudo_fds_excluded`; `cwd` is consumed as working-directory evidence.
+ICMP, raw IP, SCTP, and descriptors whose protocol is unavailable stay in the
+process evidence. `socket_fds_excluded` counts the excluded TCP/UDP
+descriptors. `pseudo_fds_excluded` counts non-numeric pseudo-descriptors such
+as `txt`. Kangal uses `cwd` as working-directory evidence.
 
-Both tools run with `LC_ALL=C`. `TZ` is left unchanged so the local wall-clock
-time printed by `ps lstart` and Go's local-time parser use the same zone.
-Darwin renders the `nobody` UID (`UINT32_MAX-1`) as signed `-2` in both tools;
-the module preserves and compares that value as valid identity evidence.
+Both tools run with `LC_ALL=C`. Kangal does not change `TZ`, so the local
+wall-clock time from `ps lstart` and the Go local-time parser use the same zone.
+Darwin shows the `nobody` UID (`UINT32_MAX-1`) as signed `-2` in both tools.
+The module keeps and compares that value as valid identity evidence.
 
-When a tool fails after writing usable stdout, the module keeps the complete records.
-The parsers do not get an unterminated tail. The tail bytes go into `raw` of a
-`parser_diagnostic` of class `ps_truncated_tail`, `ps_args_truncated_tail`, or
-`lsof_truncated_tail`. The diagnostic has `evidence_partial: true` because the
-tool failed and the rest of that line is lost. The module accepts the CR/LF framing after
-the final NUL-delimited field of lsof as framing, not truncation.
+When a tool fails after it writes usable stdout, the module keeps the complete
+records. The parsers do not get an unterminated tail. The tail bytes go into
+`raw` of a `parser_diagnostic` of class `ps_truncated_tail`,
+`ps_args_truncated_tail`, or `lsof_truncated_tail`. The diagnostic has
+`evidence_partial: true` because the tool failed and the rest of that line is
+lost. After the final NUL-delimited field of lsof, the module accepts CR/LF as
+framing. It does not count the CR/LF as truncation.
 
-The structured and command-line `ps` snapshots are also concurrent. The args
-snapshot includes effective UID and `lstart`; a command line is attached to a
-structured process only when PID, effective UID, and raw start time all match.
-A same-PID UID or start-time mismatch becomes an independent args-only
-`process` with `association_state: mismatch`. A PID absent from the structured
-snapshot is retained independently with `association_state: unverified`. The
-`ps_args_unjoinable_pid` diagnostic records complete-snapshot churn without
-discarding the command line.
+The structured and command-line `ps` snapshots also run at the same time. The
+args snapshot includes effective UID and `lstart`. Kangal attaches a command
+line to a structured process only when PID, effective UID, and raw start time
+all match. A same-PID UID or start-time mismatch becomes an independent
+args-only `process` with `association_state: mismatch`. When a PID is absent
+from the structured snapshot, Kangal keeps it as an independent record with
+`association_state: unverified`. The `ps_args_unjoinable_pid` diagnostic
+records complete-snapshot churn and keeps the command line.
 
 ### Process and descriptor association
 
@@ -117,7 +121,7 @@ Use [`data.association_state`](#dataassociation_state) and [`data.association_re
 
 ### Descriptor storage and overflow
 
-Normally the parent carries:
+Normally, the parent has these fields:
 
 ```json
 {
@@ -131,9 +135,9 @@ Normally the parent carries:
 ```
 
 The module JSON-encodes the inline parent with its final envelope, including
-`collection_id`. If the result is larger than 920 KiB, the parent instead
-has these fields. The 920 KiB value is not a limit on evidence. It makes each
-descriptor group a separate event that you can search:
+`collection_id`. If the result is larger than 920 KiB, the parent has these
+fields instead. The 920 KiB value is not a limit on evidence. It makes each
+descriptor group a separate, searchable event:
 
 ```json
 {
@@ -144,9 +148,9 @@ descriptor group a separate event that you can search:
 }
 ```
 
-It is immediately followed by the linked `file_descriptor_chunk` records for
-that set. The set ID is unique within the collection and must be joined with
-the envelope `collection_id`. Chunks carry:
+The linked `file_descriptor_chunk` records for that set come immediately after
+the parent. The set ID is unique within the collection. Join it with the
+envelope `collection_id`. Each chunk has these fields:
 
 - `descriptor_set_id`
 - `owner_record_kind` (`process` or `descriptor_owner`)
@@ -158,13 +162,13 @@ the envelope `collection_id`. Chunks carry:
 - `chunk_file_descriptor_count`
 - `file_descriptors`
 
-Chunks are contiguous and deterministic. Sorting by `descriptor_chunk_index`
-and concatenating `file_descriptors` reconstructs the parent's complete array;
-`descriptor_start_index` and the count fields provide independent continuity
-checks. Process and lsof context are not repeated on chunks.
+Chunks are contiguous and deterministic. To rebuild the complete array of the
+parent, sort by `descriptor_chunk_index` and concatenate `file_descriptors`.
+`descriptor_start_index` and the count fields give independent continuity
+checks. Chunks do not repeat process and lsof context.
 
-Each chunk has at least one descriptor. A descriptor larger than 920 KiB is
-kept whole in its own chunk. The output writer splits any large record without
+Each chunk has at least one descriptor. Kangal keeps a descriptor larger than
+920 KiB whole in its own chunk. The output writer splits any large record without
 loss. As with any stream, an external callback failure after emission starts
 can still interrupt delivery. A callback failure stops the run immediately.
 The module does not try to send a status record through the failed callback.
@@ -197,23 +201,27 @@ A completed run can have source errors. Then `partial` is `true`. Check `source_
 
 UTC timestamp selected as described below
 
-For a full `process`, `event_time` is the kernel-reported `ps lstart`, parsed in
-the host's local zone and normalized to UTC. `ps etime` disambiguates repeated
-DST wall times. If parsing fails, `process_start_time_raw` preserves the source
-string, a diagnostic is emitted, and `event_time` falls back to snapshot start.
-If a repeated wall time cannot be resolved, one possible instant is emitted
-with the raw value, `process_start_time_ambiguous: true`, and an explicit event
-description. Minimal args-only processes use snapshot start because their
-start-time field is association evidence, not a safely joined process time.
+For a full `process`, `event_time` is the kernel-reported `ps lstart`. Kangal
+parses it in the local zone of the host and normalises it to UTC. `ps etime`
+disambiguates repeated DST wall times. If parsing fails,
+`process_start_time_raw` keeps the source string, Kangal emits a diagnostic,
+and `event_time` falls back to snapshot start. If Kangal cannot resolve a
+repeated wall time, it emits one possible instant with the raw value,
+`process_start_time_ambiguous: true`, and an explicit event description.
+Minimal args-only processes use snapshot start. Their start-time field is
+association evidence only. It is not a safely joined process time.
 
 `descriptor_owner`, `file_descriptor_chunk`, `parser_diagnostic`,
-`collection_error`, and `collection_status` use the snapshot-start time. For `collection_status`,
-`event_time` is equal to `collected`. The
-matching `event_time_desc` states those semantics explicitly.
+`collection_error`, and `collection_status` use the snapshot-start time. For
+`collection_status`, `event_time` is equal to `collected`. The matching
+`event_time_desc` states this meaning.
 
-The envelope `username` is the ps real username for `process`, the lsof login
-for `descriptor_owner`, inherited from the parent for chunks, and empty when no
-owner is proven.
+The envelope `username` has these values:
+
+- `process`: the ps real username.
+- `descriptor_owner`: the lsof login.
+- Chunks: the value of the parent.
+- Empty when no owner is proven.
 
 ### `event_time_desc`
 
@@ -238,9 +246,10 @@ Victim PID when attribution is supported
 All field paths below start at the record root. Fields for another record kind are not present.
 Optional source fields are not present when the source did not supply the required value.
 
-Numeric identity fields are omitted, not zeroed, when conversion fails. The raw token is in `<field>_raw`. One
-per-field `ps_unparseable_field` diagnostic keeps the field name, occurrence
-count, and first raw token.
+When conversion fails, Kangal omits a numeric identity field. It does not set
+the field to zero. The raw token is in `<field>_raw`. One per-field
+`ps_unparseable_field` diagnostic keeps the field name, occurrence count, and
+first raw token.
 
 ### `data.parent_process_id`
 
@@ -383,8 +392,8 @@ Zero-based lsof source-block ordinal
 Observation index when available
 
 These fields appear on a `process` only when the association is `matched`.
-Otherwise they appear on `descriptor_owner`. A mismatched or unverified cwd is
-never attached to the same-PID ps process.
+Otherwise they appear on `descriptor_owner`. Kangal never attaches a
+mismatched or unverified cwd to the same-PID ps process.
 
 ### `data.lsof_command`
 
@@ -430,23 +439,23 @@ Result of the process-identity comparison:
 
 - `matched`: PID is present in both snapshots, lsof's numeric UID matches the
   real or effective UID from `ps`, and lsof's command exactly matches the
-  basename of `ps comm`. Only this state permits lsof cwd and descriptors to be
-  attached to the `process` record.
-- `mismatch`: lsof reports a numeric UID other than its unavailable `-1`
-  sentinel that matches neither the real nor effective UID from `ps`, or a
-  same-PID args row disagrees with the
-  structured UID/start identity. The observations remain separate. An lsof
-  mismatch carries `uid_mismatch: true`.
+  basename of `ps comm`. Kangal attaches lsof cwd and descriptors to the
+  `process` record only in this state.
+- `mismatch`: lsof reports a numeric UID that matches neither the real nor the
+  effective UID from `ps`. The unavailable `-1` sentinel does not count. A
+  same-PID args row that disagrees with the structured UID/start identity is
+  also a mismatch. The observations stay separate. An lsof mismatch has
+  `uid_mismatch: true`.
 - `unverified`: evidence is absent or ambiguous. An lsof block becomes a
   `descriptor_owner` with no copied `ps` fields. An independent args-only
   process keeps only its PID and command line, with no structured-ps or lsof
-  context attached.
+  context.
 
-Even `matched` is corroboration, not atomic proof. The lsof join cannot detect
-same-user, same-command PID reuse because lsof supplies no process start time.
-The ps-to-ps join can still miss reuse by the same UID within `lstart`'s
-one-second resolution. Use `process_start_time` when correlating records over
-time, not PID alone.
+Even `matched` is only corroboration. It is not atomic proof. The lsof join
+cannot detect same-user, same-command PID reuse, because lsof supplies no
+process start time. The ps-to-ps join can still miss reuse by the same UID
+within the one-second resolution of `lstart`. To correlate records over time,
+use `process_start_time`, not PID alone.
 
 ### `data.association_reason`
 
@@ -484,26 +493,23 @@ Number of descriptors in the full parent descriptor set, before division into ch
 
 ### `data.file_descriptors`
 
-**Source:** Derived storage metadata plus descriptor objects from the lsof
-
-source block<br>
+**Source:** Derived storage metadata plus descriptor objects from the lsof source block
 
 `file_descriptor_storage` is `inline` or `chunked`.
 `file_descriptor_count` is the exact descriptor total for the parent.
 `file_descriptors` is present on an inline parent and on each chunk, but not on
 a chunked parent.
 
-Each entry in `file_descriptors` contains only descriptor evidence:
-
-No command, user identity, association, cwd, or process-start fields are
-repeated inside descriptor objects.
+Each entry in `file_descriptors` contains only descriptor evidence. Descriptor
+objects do not repeat command, user identity, association, cwd, or
+process-start fields.
 
 ### `data.descriptor_set_id`
 
 **Source:** Derived — collection-local overflow linkage
 
 These fields appear on a chunked parent and its chunks. Join
-`descriptor_set_id` with the envelope `collection_id`;
+`descriptor_set_id` with the envelope `collection_id`.
 `descriptor_chunk_count` states how many linked chunks must be present.
 
 ### `data.descriptor_chunk_count`
@@ -511,7 +517,7 @@ These fields appear on a chunked parent and its chunks. Join
 **Source:** Derived — collection-local overflow linkage
 
 These fields appear on a chunked parent and its chunks. Join
-`descriptor_set_id` with the envelope `collection_id`;
+`descriptor_set_id` with the envelope `collection_id`.
 `descriptor_chunk_count` states how many linked chunks must be present.
 
 ### `data.owner_record_kind`
@@ -663,23 +669,24 @@ Kangal-derived reconciliation or coverage metadata.
 
 For a completed run:
 
-Eligible descriptors equal matched plus mismatched plus unverified descriptors. Emitted descriptors equal inline plus chunked descriptors.
-Unemitted descriptors equal eligible minus emitted descriptors; a completed run has zero unemitted descriptors.
+- Eligible descriptors equal matched plus mismatched plus unverified descriptors.
+- Emitted descriptors equal inline plus chunked descriptors.
+- Unemitted descriptors equal eligible minus emitted descriptors. A completed run has zero unemitted descriptors.
 
-`processes_not_in_ps_snapshot_count` counts unique lsof PIDs absent from a complete
-structured ps snapshot. `processes_ps_snapshot_truncated_count` counts unique lsof
-PIDs beyond salvaged structured ps output instead. `orphaned_cwd_count` counts lsof
-source-block observations with a parseable PID and cwd evidence, where structured ps
-does not have the PID. The cwd stays on the related
-`descriptor_owner`.
+`processes_not_in_ps_snapshot_count` counts unique lsof PIDs absent from a
+complete structured ps snapshot. `processes_ps_snapshot_truncated_count` counts
+unique lsof PIDs beyond salvaged structured ps output instead.
+`orphaned_cwd_count` counts lsof source-block observations with a parseable PID
+and cwd evidence, where structured ps does not have the PID. The cwd stays on
+the related `descriptor_owner`.
 
 `source_errors["ps"]`, `source_errors["lsof"]`, and the `stderr` issues
 describe source coverage. A source failure with usable salvaged evidence can
 still finish with `termination: completed` and `partial: true`. A structured ps
 invocation with no usable process row fails even when the command exited
-successfully. It emits a `collection_error` with the `ps structured` stage, sets `ps_snapshot_truncated: true`,
-and still salvages independent args/lsof evidence. Cancellation also
-stops the run.
+successfully. In that case, the module emits a `collection_error` with the
+`ps structured` stage and sets `ps_snapshot_truncated: true`. The module still
+salvages independent args/lsof evidence. Cancellation also stops the run.
 
 ### `data.processes_listed_count`
 
@@ -835,7 +842,7 @@ Source parse failures whose raw value is not kept, and unterminated tails of fai
 
 **Source:** Kangal record construction
 
-Source parse failures whose raw value stays in a record. The raw value is in the `process` record (`<field>_raw`, `process_start_time_raw`, `ps_args_effective_uid_raw`) or in the full diagnostic `raw` value. A join that loses no value also counts here. Each one has a `parser_diagnostic` record. It does not set `partial`.
+Source parse failures whose raw value stays in a record. The raw value is in the `process` record (`<field>_raw`, `process_start_time_raw`, `ps_args_effective_uid_raw`) or in the full diagnostic `raw` value. A join that loses no value also counts here. Each one has a `parser_diagnostic` record. This counter does not set `partial`.
 
 ### `data.concurrent_invocation`
 

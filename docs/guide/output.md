@@ -2,25 +2,26 @@
 
 ## Output destinations
 
-Records are always line-delimited JSON (JSONL) before transport encoding. File
-output is gzip-compressed by default. The destination is chosen by these flags:
+Before transport encoding, records are always line-delimited JSON (JSONL).
+File output is gzip-compressed by default. These flags select the destination:
 
-- neither destination flag: gzip-compressed `.json.gz` files in a timestamped directory organized by module category, packed into one uncompressed `<timestamp>-<host>-kangal.tar` file at the end of the run (default)
+- no destination flag (default): gzip-compressed `.json.gz` files in a timestamped directory, with one subdirectory for each module category. At the end of the run, Kangal packs the directory into one uncompressed `<timestamp>-<host>-kangal.tar` file.
 - `--out <path>`: one gzip-compressed JSONL file
 - `--no-compression`: plain `.json` files in default mode, or plain JSONL with `--out`
 - `--no-archive`: keep the timestamped directory instead of the `.tar` file
-- `--split-size <size>`: divide the `.tar` file into parts of this size, e.g. `500M` or `2G` (default mode only)
-- `--s3-upload`: upload the `.tar` file, or the `--out` file, to the presigned S3 PUT URL in `KANGAL_S3_PUT_URL`, then delete the local file (not with `--tcp`, `--no-archive` or `--split-size`; at most 5 GiB). Kangal takes the URL only from the environment, so it is not in the process list. Use `sudo -E`.
+- `--split-size <size>`: divide the `.tar` file into parts of this size, for example `500M` or `2G` (default mode only)
+- `--s3-upload`: upload the `.tar` file, or the `--out` file, to the presigned S3 PUT URL in `KANGAL_S3_PUT_URL`, then delete the local file. The maximum size is 5 GiB. Not with `--tcp`, `--no-archive` or `--split-size`. Kangal takes the URL only from the environment, so the URL is not in the process list. Use `sudo -E`.
 - `--keep-local`: keep the local file after the upload
 - `--tcp <port>`: plain JSONL over a single TCP connection to localhost (no TLS yet)
 
 `--tcp` takes precedence over `--out`. Compression options do not affect TCP.
 With `--tcp`, Kangal connects before the run and stops if no receiver
 listens. If the receiver stops reading for 30 seconds, Kangal stops sending.
-It reports the minimum number of records that it did not send, and exits with status 1.
+Kangal then reports the minimum number of records that it did not send, and exits with status 1.
+
 To extract split parts, run `cat <timestamp>-<host>-kangal.tar.* | tar -x`.
 
-Kangal deletes the local file only when S3 confirms it stored the same bytes.
+Kangal deletes the local file only when S3 confirms that it stored the same bytes.
 
 A run that succeeds prints nothing. With `-v`, Kangal logs one Debug line
 for each output file or directory when the run ends. For an uploaded file,
@@ -66,12 +67,17 @@ exits with status 1, and writes no output.
 ### Progress display
 
 `--progress` (`-p`) shows the run details and the live state of each
-module on stderr. When the terminal can draw images, the header also shows
-the Kangal logo. When the terminal cannot draw images and is wide enough, the
-header shows the Kangal name in large text characters. When the terminal is
-not wide enough, or its width is not known, the header shows only the run
-details. The display works only when stderr is
-a terminal. It does not change the records, stdout or the exit code.
+module on stderr. The display works only when stderr is a terminal. It does
+not change the records, stdout or the exit code.
+
+The header depends on the terminal:
+
+- When the terminal can draw images, the header also shows the Kangal logo.
+- When the terminal cannot draw images and is wide enough, the header shows
+  the Kangal name in large text characters.
+- When the terminal is not wide enough, or its width is not known, the
+  header shows only the run details.
+
 `NO_COLOR` turns off the colour and the logo image. The text logo stays.
 
 - Each row shows a symbol: `○` pending, `◐` running (the circle turns),
@@ -82,9 +88,9 @@ a terminal. It does not change the records, stdout or the exit code.
   row shows the number of records that Kangal wrote for it.
 - While the display runs, Kangal prints no log lines on stderr outside the
   display. Kangal keeps the lines at error level and above, and prints them
-  below the summary, so they are not lost. The heading
-  `Errors during collection:` comes above them. When there is no kept line,
-  there is no heading. The debug log keeps the lines from before the
+  below the summary so that they are not lost. The heading
+  `Errors during collection:` comes above them. When Kangal kept no line,
+  it prints no heading. The debug log keeps the lines from before the
   output closes. With `-v`, the last log lines show in the display, above
   the bar, when the terminal is tall enough.
 - At the end, a summary gives the counts, each partial or failed module,
@@ -104,16 +110,16 @@ a terminal. It does not change the records, stdout or the exit code.
 
 ### Debug log
 
-`collect` writes its log lines to its output, with or without `-v`. Lines
-that Kangal logs while or after it closes the output are not in the debug
-log. Each line becomes one record with module `kangal_debug` and category
+`collect` writes its log lines to its output, with or without `-v`. The debug
+log does not contain the lines that Kangal logs while or after it closes the
+output. Each line becomes one record with module `kangal_debug` and category
 `collection_meta`. When the message starts with `<name>: `,
 `data.log_source` holds that name: the module, or the package of a helper
 that several modules share. To get the lines of one module, filter on
 `data.log_source`, for example `cron_jobs`.
 
-The `level` and `message` of the line are top-level fields of the record,
-and are not in `data`. The record `data` holds all other fields of the line.
+The `level` and `message` of the line are top-level fields of the record.
+They are not in `data`. The record `data` holds all other fields of the line.
 A level or message that is empty or not a string stays in `data`. Log tools
 such as Datadog read the top-level `level` and `message` as the status and
 message of the event. To get all lines of the debug log, filter on
@@ -121,9 +127,9 @@ message of the event. To get all lines of the debug log, filter on
 for example `status:debug` or `status:error`.
 
 `event_time` is the time of the line, and `event_time_desc` is `log_time`.
-A line without a time that Kangal can read gets the record's `collected`
-time instead.
-Its `event_time_desc` is `collection_time (log line has no parseable time field)`.
+When a line has no time that Kangal can read, `event_time` is the `collected`
+time of the record. Its `event_time_desc` is then
+`collection_time (log line has no parseable time field)`.
 A line that is not valid JSON keeps its text in `data.raw` and the parser
 error in `data.parse_error`. This record has no top-level `level` or
 `message`.
@@ -151,13 +157,16 @@ See [large output records](#large-output-records) for chunk fields and reassembl
 
 ## Output strategies
 
-File output is streaming gzip by default; `--no-compression` selects plain JSONL.
+File output is streaming gzip by default. `--no-compression` selects plain
+JSONL. `--out` selects one file for all records. Without `--out` or `--tcp`,
+Kangal makes a timestamped directory with category subdirectories and files
+for each module.
+
 TCP uses plain JSONL. Kangal sends TCP records in batches, so it can keep a
 record in a buffer for up to 200 ms before it sends the record. Kangal must
 send each batch in 30 seconds or less. If it cannot, Kangal sends no more
-records on the connection. `--out`
-selects one file for all records. Without `--out` or `--tcp`, Kangal makes a
-timestamped directory with category subdirectories and files for each module.
+records on the connection.
+
 The directory name is `YYYYMMDD-HHMMSS-<host>-kangal`: the UTC start time and
 a file-safe form of the hostname (lowercase, no `.local`, other characters
 changed to `-`, at most 63 characters). Two hostnames can give the same
@@ -166,28 +175,35 @@ changed to `-`, at most 63 characters). Two hostnames can give the same
 In the default mode, Kangal packs the directory into one uncompressed tar
 archive at the end of the run. Then it deletes the directory. `--split-size`
 cuts the tar stream into parts of a fixed byte size. `--no-archive` keeps the
-directory. Kangal makes the archive only when all module files closed without
-an error. If the archive step fails, Kangal keeps the directory and removes
-the incomplete archive files. Kangal makes the archive after it writes the
-final manifest. Thus the archive contains the final manifest, but the manifest
-cannot record an archive failure. Kangal does not handle signals, so Ctrl+C
-or a killed process stops Kangal before the archive step. The directory stays,
-and incomplete archive files can stay next to it. Each run reserves a new
-directory: if the timestamped name, or its archive, already exists, Kangal adds
-a numeric suffix (`-2`, `-3`, ...). Split parts are limited to
-999, so `cat <dir>.tar.*` joins them in the correct order. See
+directory.
+
+Kangal makes the archive only when all module files closed without an error.
+If the archive step fails, Kangal keeps the directory and removes the
+incomplete archive files. Kangal makes the archive after it writes the final
+manifest. Thus the archive contains the final manifest, but the manifest
+cannot record an archive failure.
+
+Kangal does not handle signals, so Ctrl+C or a killed process stops Kangal
+before the archive step. The directory stays, and incomplete archive files can
+stay next to it.
+
+Each run reserves a new directory. If the timestamped name, or its archive,
+already exists, Kangal adds a numeric suffix (`-2`, `-3`, ...). The maximum
+number of split parts is 999, so `cat <dir>.tar.*` joins them in the correct
+order. See
 [output destinations](#output-destinations) for usage.
 
 With `--s3-upload`, Kangal uploads the archive, or the `--out` file, at the
-end of the run, with up to three attempts. It deletes the local file only when
-the CRC-64/NVME checksum that S3 returns matches the file, unless `--keep-local`
-is set. If the upload fails, the file stays and Kangal exits with an error.
-The upload runs after the final manifest and after the debug log closes, so
-the output does not record its result. With `-v`, stderr shows the result
-line, and with `--progress` the summary shows it. Stderr always shows an
-upload error.
-Kangal removes `KANGAL_S3_PUT_URL` from its environment at startup, so the
-commands it runs do not inherit the URL.
+end of the run, with up to three attempts. Unless `--keep-local` is set,
+Kangal deletes the local file only when the CRC-64/NVME checksum that S3
+returns matches the file. If the upload fails, the file stays and Kangal exits
+with an error. The upload runs after the final manifest and after the debug
+log closes, so the output does not record the upload result. With `-v`, stderr
+shows the result line. With `--progress`, the summary shows it. Stderr always
+shows an upload error.
+
+At startup, Kangal removes `KANGAL_S3_PUT_URL` from its environment, so the
+commands that it runs do not inherit the URL.
 
 Manifests use their own file in multi-file mode. Single-file and TCP output
 put manifests and module records in one stream.
@@ -245,7 +261,7 @@ A failed write or cancellation can leave an incomplete chunk group.
 Do not treat that group as a full record. Kangal returns the output error.
 The Agent receives separate events. It does not join the chunks automatically.
 Downstream searches must build large records from their chunks before they can use the fields of that record.
-Module record counts count source records, not these transport events.
+Module record counts include only source records. They do not include these transport events.
 
 Source: [`jsonwriter.go`](https://github.com/DataDog/kangal/blob/main/internal/output/jsonwriter.go)
 and [`tcpwriter.go`](https://github.com/DataDog/kangal/blob/main/internal/output/tcpwriter.go).

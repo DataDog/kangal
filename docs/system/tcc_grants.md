@@ -36,7 +36,7 @@ The module copies each component file whole, at any size.
 
 ## Record kinds
 
-`data.evidence_kind` names the kind, except status, errors and excluded entries use `record_kind`. Run-level `collection_meta` records are separate.
+`data.evidence_kind` names the kind. Status, error and excluded-entry records use `record_kind` instead. Run-level `collection_meta` records are separate.
 
 ### `tcc_grant`
 
@@ -62,7 +62,7 @@ A home or a database that macOS protects. Kangal uses the rules in [Paths that m
 - The no-follow walk of a home before the module opens its database. `data.path` is the path that the walk error names: the home or one of its parent directories.
 - The first `lstat` of a database (stage `lstat`), or the read of a database (the failure stage is the `<stage>` in `data.read_error`). `data.path` is the database, or the path that the error names. For a user database, `data.path` is the home when Kangal cannot read the file flags of the entry and the home has the `UF_DATAVAULT` flag.
 
-A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path with the `UF_DATAVAULT` flag is a data vault. Its `data.reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. When Kangal runs as root with Full Disk Access, a path with no flag is protected by macOS. Its `data.reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
 The record has `data.read_error` (`<stage>: <error>`) and `data.uf_datavault`. When Kangal could not read the file flags, `data.uf_datavault` is `null` and the record has `data.uf_datavault_error`. After a read failure, the record also has `data.file`, the [file metadata object](../output/record-schema.md#file-metadata-object) of the database from its first `lstat`. `username` is the account of the home or the scope, when there is one.
 
@@ -347,7 +347,7 @@ The [file metadata object](../output/record-schema.md#file-metadata-object) of t
 
 **Source:** Derived
 
-How the database was read. Included on TCC rows and scope outcomes when acquisition started. Rows omit the `tables` key.
+How the module read the database. Included on TCC rows and scope outcomes when acquisition started. Rows omit the `tables` key.
 
 To read a TCC database, the process that runs Kangal needs Full Disk Access.[^5] The module observes the database and its `-wal`, `-shm` and `-journal` files. It does not follow links. It refuses a symbolic link or a non-regular file anywhere on the path, and it records the refusal.
 
@@ -357,7 +357,7 @@ Each staged file adds `<file>_sha1` and `<file>_original_length` to the `tcc_gra
 
 The staged copy is not an atomic snapshot. A concurrent writer can change it during collection.
 
-`acquisition` is absent when the module did not start to read the files. This happens in these cases:
+`acquisition` is absent when the module did not start to read the files. These are the cases:
 
 - The scope is `absent`.
 - The first `lstat` fails, and the scope is `blocked` or `protected_by_macos`.
@@ -478,7 +478,7 @@ Error text of the observation. Only when `state` is `observe_error`.
 
 **Source:** `lstat` of each directory on the path
 
-Objects with `path` and `link_target`, both strings, for a symlinked directory on the path. A root-owned link directly under `/` to `private/<name>` is listed but not refused.
+Objects with `path` and `link_target`, both strings, for a symlinked directory on the path. The module lists a root-owned link directly under `/` to `private/<name>`, but does not refuse it.
 
 ### `data.acquisition.tables`
 
@@ -529,7 +529,7 @@ The `scope_state` values are:
 - `read`: the module read every table and emitted every row.
 - `partial`: a table failed, or a component changed during staging.
 - `absent`: no database exists.
-- `blocked`: the first `lstat` failed, or the module was denied access. This is typically a lack of Full Disk Access.
+- `blocked`: the first `lstat` failed, or the module was denied access. The usual cause is a lack of Full Disk Access.
 - `malformed`: the file is present but unreadable, or every table failed. A failure to check the staging parent, or to make or check the staging directory, also gives this state. A permission error in these steps gives `blocked`. Such a failure does not show damage to the database.
 - `symlink_refused`: the database, a sidecar or a directory on the path is a link.
 - `non_regular_refused`: a component is not a regular file.
@@ -563,7 +563,7 @@ Scope outcome: Tables read with no error.
 
 Scope outcome: User scopes only. `directory_services`, `unusable_uid` or `unlisted_home`.
 
-The module finds user scopes with `dscl`. `dscl` lists each account with its `RecordName`, UniqueID and every `NFSHomeDirectory` value. Each home value is a home, and spellings of one path, such as `/var/root` and `/private/var/root`, are one home. A `dscl` run that takes longer than 5 seconds is a failed `dscl` source. The scope user name is the first `RecordName` value, and `username_kind` is `directory_services`. A record with no `RecordName` value stays `unresolved`, with the error `the directory-service record has no RecordName value`.
+The module finds user scopes with `dscl`. `dscl` lists each account with its `RecordName`, UniqueID and every `NFSHomeDirectory` value. Each home value is a home. Different spellings of one path, such as `/var/root` and `/private/var/root`, are one home. A `dscl` run that takes longer than 5 seconds is a failed `dscl` source. The scope user name is the first `RecordName` value, and `username_kind` is `directory_services`. A record with no `RecordName` value stays `unresolved`, with the error `the directory-service record has no RecordName value`.
 
 Accounts with a UID from 1 to 499 use `directory_services`, like other named accounts. The other `scope_origin` values are:
 - `unusable_uid`: an account with a home and a UID that does not parse.
@@ -735,7 +735,7 @@ Join the records at query time. Use these rules.
 - Compare only absolute paths that have no `..` component.
 - Join `username` only when it is not empty. A system-scope grant has an empty `username`.
 
-When you sort the grant time (`last_modified`, shown as `event_time`) and the sudo `event_time` together, a grant followed by a sudo event shows the order of the two. A match does not prove that the granted binary ran.
+In a combined sort of the grant time (`last_modified`, shown as `event_time`) and the sudo `event_time`, a grant followed by a sudo event shows the order of the two. A match does not prove that the granted binary ran.
 
 ## Retention period
 

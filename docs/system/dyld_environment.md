@@ -10,7 +10,7 @@
 
 ### Evidence context
 
-DYLD variables can change dynamic loader behaviour.[^dyld] Configured library paths do not prove injection; SIP and Hardened Runtime can restrict their effect.[^sip][^runtime]
+DYLD variables can change dynamic loader behaviour.[^dyld] Configured library paths do not prove injection. SIP and Hardened Runtime can restrict their effect.[^sip][^runtime]
 
 ### What Kangal collects
 
@@ -46,7 +46,7 @@ The error text starts with the stage. See [`data.error`](#dataerror). Each failu
 
 ### `malformed_environment`
 
-One source environment block that is not a dictionary. The record has `source_type`, `path`, `error`, and the raw value in `environment_variables_raw` (launchd) or `ls_environment_raw` (app). The raw value is kept, so the record does not set `partial`.
+One source environment block that is not a dictionary. The record has `source_type`, `path`, `error`, and the raw value in `environment_variables_raw` (launchd) or `ls_environment_raw` (app). The record keeps the raw value, so it does not set `partial`.
 
 ### `excluded_entry`
 
@@ -63,7 +63,7 @@ A path that macOS protects also gets an `excluded_entry` record. Kangal uses the
 
 Kangal does not write the protected paths of the nested shell startup scan again in this module. The `shell_startup_files` module writes these records. The nested scan cannot read these paths, so this module does not lose DYLD evidence. When `shell_startup_files` does not run, the counts of these paths are only in `shell_startup_status`. See [Shell startup files](shell_startup_files.md#excluded_entry).
 
-A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. A path with no flag, when Kangal runs as root with Full Disk Access, is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
+A path with the `UF_DATAVAULT` flag is a data vault. Its `reason` is "protected by macOS (data vault, UF_DATAVAULT flag); only its Apple service can read it", and it counts in `data_vaults_excluded`. When Kangal runs as root with Full Disk Access, a path with no flag is protected by macOS. Its `reason` is "protected by macOS (no UF_DATAVAULT flag); root with Full Disk Access cannot read it", and it counts in `protected_by_macos_excluded`.
 
 The record also has `uf_datavault`. When Kangal could not read the file flags, `uf_datavault` is `null` and the record has `uf_datavault_error`. `username` is the account of the home, when the directory service gives one. Such a path does not set `partial`. It has no `collection_error` record, no `source_errors` entry and no `home_unreadable` issue. In all other cases, EPERM stays a failure and sets `partial`. When Kangal could not read the file flags, the failure record then has `uf_datavault_error`.
 
@@ -102,18 +102,20 @@ Large error records use [linked chunk events](../guide/output.md#large-output-re
 
 - **DYLD variables:** one `record_kind: dyld_variable` record per discovered `DYLD_*` variable in file-backed carriers. Live `launchctl_environment` records require a successful lookup with a non-empty value. Lookups use the known insertion/search-path list in each available bootstrap scope.
 - **Status:** the last record is the standard `collection_status` record, with the scan counters of this module.
-- **Paths:** known path-list variables are split on `:`. Each parsed element records the raw segment, resolved path when possible, and a `resolution_error` when it cannot be resolved at rest. Empty path-list segments are preserved with `resolution_error: empty path`.
-- **Dylib enrichment:** only `DYLD_INSERT_LIBRARIES` paths are enriched with file metadata, SHA-1, `signing`, and `notarization`.
-- **Anomaly flagging:** inserted dylibs are marked anomalous when they are missing, unresolved, unsigned, confirmed as not notarized, directories, or cannot be statted/checksummed. An observation failure can produce false signing and notarisation values and both related anomaly flags. These values do not prove the assessments ran. Any emitted DYLD key with an explicitly empty value is marked with `empty_value`.
+- **Paths:** Kangal splits known path-list variables on `:`. Each parsed element records the raw segment, the resolved path when possible, and a `resolution_error` when Kangal cannot resolve the path at rest. Kangal keeps empty path-list segments, with `resolution_error: empty path`.
+- **Dylib enrichment:** Kangal enriches only `DYLD_INSERT_LIBRARIES` paths, with file metadata, SHA-1, `signing` and `notarization`.
+- **Anomaly flagging:** Kangal marks an inserted dylib as anomalous when it is missing, unresolved, unsigned, confirmed as not notarised or a directory. Kangal also marks it when Kangal cannot stat or checksum it. An observation failure can produce false signing and notarisation values and both related anomaly flags. These values do not prove the assessments ran. Kangal marks any emitted DYLD key that has an explicitly empty value with `empty_value`.
 
 Forensic considerations and limitations:
 
-- The app scan is intentionally bounded to common app roots. It does not perform a full-filesystem search for arbitrary `Info.plist` files.
-- Shell parsing covers direct assignments such as `export DYLD_INSERT_LIBRARIES=...` and `launchctl setenv DYLD_LIBRARY_PATH ...`. Complex shell expansion, command substitution, and runtime-only values are surfaced as unresolved paths rather than executed.
-- `launchctl getenv` records current live bootstrap state, not necessarily a persisted artifact. The collector checks the current bootstrap and discovered `gui/<uid>` bootstraps; inactive GUI bootstraps are counted in status and skipped.
+- By design, the app scan covers only common app roots. It does not search the full file system for arbitrary `Info.plist` files.
+- Shell parsing covers direct assignments such as `export DYLD_INSERT_LIBRARIES=...` and `launchctl setenv DYLD_LIBRARY_PATH ...`. Kangal does not run complex shell expansion, command substitution or runtime-only values. Kangal shows them as unresolved paths.
+- `launchctl getenv` records the current live bootstrap state. This state is not necessarily a persisted artifact. The collector checks the current bootstrap and discovered `gui/<uid>` bootstraps. It skips inactive GUI bootstraps and counts them in the status.
 - SIP removes DYLD variables from protected process launches.[^sip] Hardened Runtime can restrict library loading.[^runtime] Configured values do not prove successful injection.
 
-Kangal reads only regular plist files and follows symlinks that point to regular files. It reads each plist whole. A device or FIFO gives a `collection_error` record. A read can fail after some bytes. Then Kangal writes a `plist_error` record with the prefix, the file size from `Fstat` and a prefix hash. The status gets a `read` issue. Kangal does not parse those bytes. The app walk does not follow symbolic links. Thus it needs no depth limit. Large output records use [linked chunk events](../guide/output.md#large-output-records).
+Kangal reads only regular plist files and follows symlinks that point to regular files. It reads each plist whole. A device or FIFO gives a `collection_error` record. If a read fails after some bytes, Kangal writes a `plist_error` record with the prefix, the file size from `Fstat` and a prefix hash. The status gets a `read` issue. Kangal does not parse those bytes.
+
+The app walk does not follow symbolic links, so it needs no depth limit. Large output records use [linked chunk events](../guide/output.md#large-output-records).
 
 ## Field reference
 
@@ -583,7 +585,7 @@ Info.plist files inspected.
 
 **Source:** Source DYLD carrier or Kangal derivation
 
-Shell files with all of their content. A nested record with `read_error` is not counted, also when it keeps a prefix in `content_base64`. That file is a failed source: one `collection_error` record of stage `read`.
+Shell files with all of their content. This count does not include a nested record with `read_error`, also when that record keeps a prefix in `content_base64`. That file is a failed source: one `collection_error` record of stage `read`.
 
 ### `data.launchctl_variables_checked_count`
 
@@ -862,13 +864,13 @@ Malformed non-null app environment block, when available. Values that JSON canno
 
 These fields use full JSON paths. Fields apply only to the stated record or parent object.[^implementation]
 
-If file observation fails, signing and notarisation checks do not run. Both objects contain `false` and an error; notarisation has no `assessment_status`. The record can also have `dylib_unsigned` and `dylib_not_notarized`. Read `checksum_error` and both assessment errors before you interpret these values. A digest failure after successful observation lets both checks run. An assessment can use the containing bundle as `assessment_target`.[^implementation]
+If file observation fails, signing and notarisation checks do not run. Both objects contain `false` and an error. The notarisation object has no `assessment_status`. The record can also have `dylib_unsigned` and `dylib_not_notarized`. Read `checksum_error` and both assessment errors before you interpret these values. A digest failure after successful observation lets both checks run. An assessment can use the containing bundle as `assessment_target`.[^implementation]
 
 All counters below occur on status records, including zero values.
 
 ## Retention period
 
-File-backed DYLD carriers persist until the source plist, application bundle, or shell startup file is removed or edited. `launchctl getenv` values are live state and generally last only for the relevant bootstrap/session lifetime unless re-established by a persisted carrier.
+File-backed DYLD carriers persist until the source plist, application bundle, or shell startup file is removed or edited. `launchctl getenv` values are live state. They generally last only for the lifetime of the related bootstrap or session, unless a persisted carrier sets them again.
 
 ## Example output
 
