@@ -65,7 +65,7 @@ This module adds:
   A date outside JSON years 0000–9999 becomes an object with string `type: plist_date` and string `value`.
 - Timestamps use UTC and RFC3339Nano. File times are in the file metadata objects, as `<name>_time` and `<name>_time_raw`.
 - SHA-1 values use lowercase hexadecimal for evidence correlation. SHA-1 does not prove authenticity.
-- Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a very large record into [linked chunk records](../guide/output.md#large-output-records).
+- Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a large record into [linked chunk records](../guide/output.md#large-output-records).
 - Non-finite plist reals use a tagged `plist_real` map with the reported value and decoded IEEE-754 bit pattern. `ieee754_binary64` or `ieee754_binary32` identifies the representation. Finite values keep their numeric form.
 - Unavailable values are `null`. An available zero is still zero. Output order is unspecified.
 

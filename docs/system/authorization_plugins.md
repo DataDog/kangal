@@ -310,7 +310,7 @@ Command provenance, usually `codesign --display --verbose=4`. Kangal does not in
 Kangal includes this field only when the result is not empty.
 
 Present on `signing-check-failed` and on `unsigned` from `codesign --display`: why codesign could not
-conclude — or concluded unsigned — including any joined
+conclude, or concluded unsigned, including any joined
 directory-integrity failure. After a failed Apple anchor check, it also has
 the `codesign` output that Kangal read.
 
@@ -364,8 +364,8 @@ Registrations on referenced bundles; shape below.
 
 parsed mechanism strings (fallback)
 One entry per registration of this plugin: `right`, `plugin` (original
-registered spelling), `mechanism`, `privileged`, and — when the source
-carries them — `ord` (evaluation order
+registered spelling), `mechanism`, `privileged`, and, when the source
+carries them, `ord` (evaluation order
 within the right: auth.db `mechanisms_map.ord` or the zero-based CLI array
 position) and the right's `right_created` /
 `right_modified` timestamps (omitted when zero). Installed,
@@ -836,7 +836,7 @@ SecurityAgentPlugins directory and is not a known builtin provider
 (`builtin`, whose mechanisms run inside authd). `loginwindow` mechanisms are
 served by `SecurityAgentPlugins/loginwindow.bundle`, so they correlate with
 that bundle and orphan when it is missing. Suggests a plugin was deleted after
-registration — or a provider this build does not recognize; `basis` states
+registration, or a provider this build does not recognize; `basis` states
 the reasoning so the record is auditable. Only a genuine, non-symlink
 `.bundle` directory counts as installed: a plain file or directory merely
 named like a plugin does not suppress the orphan signal. When a

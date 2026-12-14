@@ -351,7 +351,7 @@ Integer byte count after decoding the little-endian header value, including the 
 
 **Source:** Derived — bytes read for the declared page
 
-Header plus payload bytes actually available. Compare with `declared_size` when `complete` is false.
+Header plus payload bytes available. Compare with `declared_size` when `complete` is false.
 
 ### `data.events`
 

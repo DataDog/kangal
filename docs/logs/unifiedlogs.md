@@ -160,7 +160,7 @@ UUID of the process's Mach-O image, tying the entry to a specific binary build.
 
 **Source:** `log show` — `senderImagePath`
 
-Path of the image (often a library/framework) that actually contained the logging call site — may differ from `processImagePath` when the log originates in a loaded dylib.
+Path of the image (often a library/framework) that contained the logging call site. It may differ from `processImagePath` when the log originates in a loaded dylib.
 
 ### `data.senderImageUUID`
 

@@ -122,7 +122,7 @@ The source of these rules is a test on macOS 26 by the Kangal developers. The te
 
 Kangal does not follow symbolic links in any path component of the file path. A symbolic link is a `read_error`, with `symlink_component_path` and `symlink_target`. A file that is absent is not an error.
 
-Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. A very large record is written as [linked chunk records](../guide/output.md#large-output-records). A file that Kangal cannot open, read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, if any, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
+Kangal reads and decodes the whole file, with no size limit. A large file cannot hide its entries. A large record is written as [linked chunk records](../guide/output.md#large-output-records). A file that Kangal cannot open, read or decode increases `search_list_errors`, which sets `partial`. The record then keeps the bytes that Kangal read, if any, and the module uses no configured entry for that user. The filesystem scan of `~/Library/Keychains` still finds the stores in that folder.
 
 Kangal and Security.framework can give different lists in these conditions:
 

@@ -235,7 +235,7 @@ The workflow reports one readiness state:
 `merge-candidate` still requires normal human review and repository approval.
 
 !!! tip "Stay forensically factual"
-    Parse what the artifact actually contains — don't infer, guess, or omit fields. If something is unclear, flag it in the docs with a "Further research needed" chip rather than silently skipping it.
+    Parse what the artifact contains. Do not infer, guess, or omit fields. If something is unclear, flag it in the docs with a "Further research needed" chip rather than silently skipping it.
 
 ### Using the AI skills
 

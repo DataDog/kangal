@@ -74,7 +74,7 @@ The last record of the run. The [status record](../../output/status-record.md) s
 - **Kangal envelope keys** use `snake_case`. Source keys can use the same names. If a source entry uses one, **the source value wins**. Kangal then moves its own value to a `kangal_`-prefixed key, and repeats the prefix if necessary. The run counts the collision in `envelope_key_collisions_count`.
 - **Large integers** are decoded with `json.Number`, so token counts and identifiers are never rounded by floating-point coercion.
 - **Nested structures** — `message.content` blocks (`text`, `thinking`, `tool_use`, `tool_result`, `image`), `toolUseResult` (which may be an object, a list, or a string) — are preserved with their full structure.
-- **Non-UTF-8 tool-output files** additionally carry `content_b64` plus a `content_encoding_note`, because JSON encoding would otherwise replace invalid bytes with the replacement character.
+- **Non-UTF-8 tool-output files** also carry `content_b64` plus a `content_encoding_note`, because JSON encoding would otherwise replace invalid bytes with the replacement character.
 
 **Interpretation limits**
 

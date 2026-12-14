@@ -93,7 +93,7 @@ The bit string keeps the decoded IEEE-754 representation. Finite reals are JSON 
 Plist dates outside years 0000–9999 use an object with string fields `type: "plist_date"` and `value`.
 `value` contains the formatted RFC3339Nano date. Other dates use JSON timestamp strings.
 
-Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a very large record into [linked chunk records](../guide/output.md#large-output-records).
+Kangal reads and decodes the whole `Info.plist`, with no size limit. A large file cannot hide its keys, and a large valid file is not partial. Kangal writes each record whole. The output writer splits a large record into [linked chunk records](../guide/output.md#large-output-records).
 
 `info_plist_raw` has only `length`, `sha1`, and `base64`. These describe the kept bytes: the whole file, or after a read failure the bytes read before the failure.
 `info_plist_sha1` describes the full stream only after a full read and successful integrity checks. Decode failure alone does not remove this digest.

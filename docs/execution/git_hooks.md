@@ -409,13 +409,13 @@ The field is not present when the config origin is not a symlink.
 
 **Source:** Derived — winning config scope
 
-The config scope whose `[core] hooksPath` value **won** the repo-local > global > system precedence merge: one of **`repo_local`**, **`global`**, or **`system`**. Emitted **only when `core.hooksPath` is actually defined** in at least one consulted scope. It is absent when no scope sets the key. The other `core_hooks_path_*` fields (**`core_hooks_path_raw`**, **`core_hooks_path_resolved`**, **`core_hooks_path_config_origin`**) reflect that winning scope. To know which scopes were *consulted* (vs. which one won), see **`core_hooks_path_scopes_searched`**. Use this field with the **`active_by_git_uncertain_reasons`** reason **`config_includes_env_not_evaluated`**. Together they show whether Git will definitely execute a reported hook path on that host. The module does not read environment, `include`/`includeIf`, and per-worktree config.
+The config scope whose `[core] hooksPath` value **won** the repo-local > global > system precedence merge: one of **`repo_local`**, **`global`**, or **`system`**. Emitted **only when `core.hooksPath` is defined** in at least one consulted scope. It is absent when no scope sets the key. The other `core_hooks_path_*` fields (**`core_hooks_path_raw`**, **`core_hooks_path_resolved`**, **`core_hooks_path_config_origin`**) reflect that winning scope. To know which scopes were *consulted* (vs. which one won), see **`core_hooks_path_scopes_searched`**. Use this field with the **`active_by_git_uncertain_reasons`** reason **`config_includes_env_not_evaluated`**. Together they show whether Git will definitely execute a reported hook path on that host. The module does not read environment, `include`/`includeIf`, and per-worktree config.
 
 ### `data.core_hooks_path_scopes_searched`
 
 **Source:** Derived — string array
 
-The config scopes the module actually consulted while it resolved the effective `core.hooksPath`, in precedence order (lowest to highest), for example `["system","global","repo_local"]`. **Always present** on repository records, whether or not `core.hooksPath` is defined. **`global`** is **omitted** when the module could not resolve the home directory of the work-tree owner. Then the array is `["system","repo_local"]`. The **`Debug`** log in [Git directory resolution](#git-directory-resolution) makes that gap auditable. This field is an honest record of what the module examined.
+The config scopes the module consulted while it resolved the effective `core.hooksPath`, in precedence order (lowest to highest), for example `["system","global","repo_local"]`. **Always present** on repository records, whether or not `core.hooksPath` is defined. **`global`** is **omitted** when the module could not resolve the home directory of the work-tree owner. Then the array is `["system","repo_local"]`. The **`Debug`** log in [Git directory resolution](#git-directory-resolution) makes that gap auditable.
 
 ### `data.hooks_disabled_by_core_hooks_path`
 
@@ -633,7 +633,7 @@ Present and `true` when the name of the hook file ends in `.sample`, a Git hook 
 
 **Source:** Derived — I/O failure
 
-Present when an inventoried hook file — executable or not — could not be fully processed (its stat, open, read, or hash step failed). Human-readable error string from Go.
+Present when an inventoried hook file, executable or not, could not be fully processed (its stat, open, read, or hash step failed). Human-readable error string from Go.
 
 On a directory placeholder, the hooks directory could not be read or inspected. The record has no hook file content.
 
@@ -739,7 +739,7 @@ Exact count of `*.sample` template files inventoried in hook directories (each a
 
 **Source:** Derived — scan counters
 
-Number of inventoried hook records — executable or not — whose stat, open, read, or hash failed (each carries a `read_error` field). Per-directory read errors are counted separately by `hooks_dir_read_error_count`. Omitted when zero.
+Number of inventoried hook records, executable or not, whose stat, open, read, or hash failed (each carries a `read_error` field). Per-directory read errors are counted separately by `hooks_dir_read_error_count`. Omitted when zero.
 
 ### `data.hooks_dir_read_error_count`
 
@@ -1001,7 +1001,7 @@ Hook record (the `pre-commit` hook above):
 }
 ```
 
-The `pre-commit` body in this example is exactly `#!/bin/bash\necho hi\n` (20 bytes), and `sha1` `e3cf5b39bc793e8151d1893fb3992ebdad89c0d2` is the SHA-1 of that body — it matches `printf '#!/bin/bash\necho hi\n' | sha1sum`. `sha1` is at the hook record's top level and also in `file.sha1`. `content_preview` and `shebang` are hook record keys, not file object keys. For real-world hook abuse patterns on macOS, see CrowdStrike’s write-ups on CVE-2025-48384 and developer supply chains[^1][^2].
+The `pre-commit` body in this example is exactly `#!/bin/bash\necho hi\n` (20 bytes), and `sha1` `e3cf5b39bc793e8151d1893fb3992ebdad89c0d2` is the SHA-1 of that body. It matches `printf '#!/bin/bash\necho hi\n' | sha1sum`. `sha1` is at the hook record's top level and also in `file.sha1`. `content_preview` and `shebang` are hook record keys, not file object keys. For real-world hook abuse patterns on macOS, see CrowdStrike’s write-ups on CVE-2025-48384 and developer supply chains[^1][^2].
 
 This illustrative status excerpt shortens the envelope. Its `data` object
 shows the status fields of a clean run with small illustrative counts:
