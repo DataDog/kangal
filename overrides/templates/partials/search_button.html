@@ -1,0 +1,11 @@
+{# Kangal change: add a search icon and an accessible name. On a narrow screen the
+   button shows only the icon, because the header has no room for the label.
+   assets/css/mobile-search.css shows the icon only below 48rem, so the desktop
+   button does not change. #}
+<button onclick="onSearchBarClick(event)" data-slot="dialog-trigger" data-variant="outline" data-size="default"
+    class="search secondary" type="button" aria-haspopup="dialog" aria-controls="search-dialog" data-state="closed"
+    aria-label="{{ _('Search documentation') }}">
+    <span class="kangal-search-icon">{% include "templates/icons/search.svg" %}</span>
+    <span class="kangal-search-text hidden lg:inline-flex">{{ _("Search documentation...") }}</span>
+    <span class="kangal-search-text inline-flex lg:hidden">{{ _("Search...") }}</span>
+</button>

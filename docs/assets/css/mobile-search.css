@@ -1,0 +1,61 @@
+/*
+ * Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+ * This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+ */
+
+/* The theme hides search below 48rem: the header wrapper and the search.html
+   wrapper both use "hidden md:flex", and the search dialog is inside them.
+   On a narrow screen, show an icon-only search button and fit the dialog to
+   the screen. Wider screens keep the theme layout. */
+
+.kangal-search-icon {
+  display: none;
+}
+
+@media (max-width: 47.999rem) {
+  header .hidden:has(#search-dialog),
+  header .hidden:has(> button.search) {
+    display: flex;
+    width: auto;
+    flex: none;
+  }
+
+  /* Make room for the search icon: the vertical separators between the header
+     icons do not help on a phone, so the theme switch stays on screen. */
+  header .ml-auto > [data-slot="separator"] {
+    display: none;
+  }
+
+  header .ml-auto {
+    gap: calc(var(--spacing) * 1);
+  }
+
+  header button.search {
+    width: auto;
+    padding-left: calc(var(--spacing) * 2);
+    padding-right: calc(var(--spacing) * 2);
+  }
+
+  header button.search .kangal-search-icon {
+    display: inline-flex;
+  }
+
+  header button.search .kangal-search-text {
+    display: none;
+  }
+
+  /* The theme gives the dialog a fixed 32rem width. */
+  #search-dialog > div {
+    width: calc(100vw - 2rem);
+    max-width: 32rem;
+  }
+}
+
+/* On a phone, the header is still too narrow for the search icon, the GitHub
+   link and the theme switch. Hide the visible "Menu" word next to the burger
+   icon. The button keeps its "Toggle Menu" screen-reader label. */
+@media (max-width: 29.999rem) {
+  #burger-button > span:last-child {
+    display: none;
+  }
+}

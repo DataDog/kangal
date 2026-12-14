@@ -40,6 +40,7 @@ extra_css:
   - assets/css/header-logo.css
   - assets/css/sidebar.css
   - assets/css/tables.css
+  - assets/css/mobile-search.css
 
 extra_javascript:
   - assets/js/permalink-copy.js
