@@ -4,11 +4,15 @@ on:
   push:
     branches:
       - main
+    # Changes only to the documentation site do not change the binary.
     paths-ignore:
       - '**.md'
       - 'docs/**'
+      - 'overrides/**'
       - '.gitignore'
       - 'mkdocs.yml'
+      - 'pyproject.toml'
+      - 'uv.lock'
       - 'requirements-docs.txt'
 
 permissions: {}
